@@ -20,10 +20,12 @@ Every pedal starts off, and with all of them off the sound passes through unchan
    gain-reduction ladder of lights over its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md)).
 2. **Octaver**: Direct, +1 Oct, −1 Oct and −2 Oct levels. Plays one note at a time
    ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md)).
-3. **Overdrive**: Drive, Tone, Level and a Blend knob that keeps clean bass beside the distortion.
-4. **Envelope filter**: a filter that opens (UP) or closes (DOWN) with how hard you play. Sens,
-   Range, Res and Mix.
-5. **Chorus**: Rate, Depth and Mix. The lows stay out of the chorus.
+3. **Amp drive**: Level, Blend, Presence and Drive, and a Bass, Mid and Treble tone stack with
+   switches that move Bass (80/40 Hz) and Mid (500 Hz/1 kHz) ([ADR 0016](docs/adr/0016-amp-drive-with-a-tone-stack.md)).
+4. **Envelope filter**: Dry, FX, Decay, Q and Sens, opening (UP) or closing (DOWN) with how hard you
+   play ([ADR 0015](docs/adr/0015-envelope-filter-with-dry-fx-and-decay.md)).
+5. **Chorus**: E.Level, Low Filter (how much low end goes into the chorus, Cut to Flat), Rate and
+   Depth ([ADR 0017](docs/adr/0017-chorus-low-filter.md)).
 6. **Delay**: Time (up to 1 s), Repeats and Mix. Each repeat is darker.
 7. **Graphic EQ**: seven sliders at 50, 120, 400, 500, 800 Hz, 4.5 and 10 kHz, ±15 dB each, and
    a Level slider, with the response drawn behind them ([ADR 0010](docs/adr/0010-seven-band-graphic-eq.md)).

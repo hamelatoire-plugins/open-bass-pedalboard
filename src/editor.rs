@@ -5,7 +5,7 @@ use crate::chain::{moved, Order, Pedal as Kind, DEFAULT_ORDER, PEDALS};
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pedals::{
-    comp_gain_db, drive_curve, eq_band, drive_gain, filter_max_hz, filter_q, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
+    comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
 };
 use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, FLOOR_DB};
@@ -427,32 +427,33 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         octave_display(ui, display, p);
         }
         Kind::Drive => {
-        let display = pedal(ui, setter, r, &Pedal { number, name: "OVERDRIVE", color: DRIVE, on: &p.drive.on, hover: "Warm tube-like distortion" });
-        let zero = p.drive.level.preview_normalized(0.0);
+        let display = pedal(ui, setter, r, &Pedal { number, name: "AMP DRIVE", color: DRIVE, on: &p.drive.on, hover: "An amp-style drive and tone stack, from clean warmth to grit" });
         knobs(ui, setter, r, DRIVE, &[
-            Knob::new(&p.drive.drive, "DRIVE", "How hard the signal is pushed into distortion", 0.0),
-            Knob::new(&p.drive.tone, "TONE", "Darker to brighter. Turn it down to tame the fizz", 0.0),
-            Knob::new(&p.drive.blend, "BLEND", "Clean bass mixed in beside the drive, so the low end stays solid", 0.0),
-            Knob::new(&p.drive.level, "LEVEL", "The level of the distorted signal", zero),
+            Knob::new(&p.drive.level, "LEVEL", "The level of the driven signal", p.drive.level.preview_normalized(0.0)),
+            Knob::new(&p.drive.blend, "BLEND", "Clean bass mixed in beside the drive, so the low end stays solid", 0.0).short("BLND"),
+            Knob::new(&p.drive.presence, "PRESENCE", "Upper-mid bite around 5 kHz, for growl and attack", p.drive.presence.preview_normalized(0.0)).short("PRES"),
+            Knob::new(&p.drive.drive, "DRIVE", "How hard the amp is pushed, from warm to gritty", 0.0).short("DRV"),
         ]);
-        drive_display(ui, display, p);
+        drive_tone_panel(ui, setter, display, p);
         }
         Kind::Filter => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "ENV FILTER", color: FILTER, on: &p.filter.on, hover: "A filter that opens and closes with how hard you play (auto-wah)" });
         knobs(ui, setter, r, FILTER, &[
-            Knob::new(&p.filter.sens, "SENS", "How much of your playing strength moves the filter", 0.0),
-            Knob::new(&p.filter.range, "RANGE", "How high the filter opens", 0.0),
-            Knob::new(&p.filter.res, "RES", "The peak at the cutoff: the quacky vowel sound", 0.0),
-            Knob::new(&p.filter.mix, "MIX", "Filtered against the clean bass", 0.0),
+            Knob::new(&p.filter.dry, "DRY", "The level of the unfiltered bass", 0.0),
+            Knob::new(&p.filter.fx, "FX", "The level of the filtered bass", 0.0),
+            Knob::new(&p.filter.decay, "DECAY", "How long the filter takes to close after each note", 0.0).short("DEC"),
+            Knob::new(&p.filter.res, "Q", "The peak at the cutoff: from smooth to quacky and vocal", 0.0),
+            Knob::new(&p.filter.sens, "SENS", "How much of your playing strength opens the filter", 0.0),
         ]);
         filter_display(ui, setter, display, p, shared);
         }
         Kind::Chorus => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CHORUS", color: CHORUS, on: &p.chorus.on, hover: "Thickens the note. The lows stay out of the chorus, so the bass stays solid" });
         knobs(ui, setter, r, CHORUS, &[
+            Knob::new(&p.chorus.mix, "E.LEVEL", "The level of the chorus beside the dry bass", 0.0).short("LEVEL"),
+            Knob::new(&p.chorus.low_filter, "LOW FILTER", "How much low end goes into the chorus. CUT keeps the lows dry and solid, FLAT chorus the whole note", 0.0).short("LOW"),
             Knob::new(&p.chorus.rate, "RATE", "The speed of the sweep", 0.0),
             Knob::new(&p.chorus.depth, "DEPTH", "How far the pitch wobbles", 0.0),
-            Knob::new(&p.chorus.mix, "MIX", "The level of the chorus", 0.0),
         ]);
         chorus_display(ui, display, p, shared);
         }
@@ -615,7 +616,10 @@ fn knobs(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, color: Color32, ro
     let size = (width - 10.0).clamp(26.0, 40.0);
     for (i, k) in row.iter().enumerate() {
         let area = Rect::from_min_size(Pos2::new(rect.left() + 6.0 + i as f32 * width, rect.top() + 38.0), Vec2::new(width, 80.0));
-        let label = if width < 52.0 { k.short.unwrap_or(k.label) } else { k.label };
+        // The short label only when the full one wouldn't fit beside its neighbours.
+        let label_size = if width < 46.0 { 9.5 } else { 11.0 };
+        let full = ui.painter().layout_no_wrap(k.label.to_owned(), FontId::proportional(label_size), TEXT).size().x;
+        let label = if full > width - 8.0 { k.short.unwrap_or(k.label) } else { k.label };
         knob(ui, setter, k.param, label, k.hover, color, k.origin, size, area);
     }
 }
@@ -712,30 +716,54 @@ fn octave_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     painter.add(Path::line(wave(&mixed), Stroke::new(2.0, color)));
 }
 
-/// The clipping curve for the Drive setting, with the clean blend added.
-fn drive_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
-    let (painter, color) = screen(ui, rect, DRIVE, p.drive.on.value());
-    caption(&painter, rect, "CLIPPING");
-    value_text(&painter, rect, format!("x{:.0}", drive_gain(p.drive.drive.value())), color);
-    let plot = Rect::from_center_size(rect.center() + Vec2::new(0.0, 8.0), Vec2::splat((rect.height() - 22.0).min(rect.width() - 16.0)));
-    if plot.height() < 12.0 {
-        return;
-    }
-    let (gain, blend) = (drive_gain(p.drive.drive.value()), p.drive.blend.value());
-    let to_pos = |x: f32, y: f32| Pos2::new(plot.center().x + x * plot.width() * 0.5, plot.center().y - y.clamp(-1.0, 1.0) * plot.height() * 0.5);
-    painter.line_segment([to_pos(-1.0, 0.0), to_pos(1.0, 0.0)], Stroke::new(1.0, GRID));
-    painter.line_segment([to_pos(0.0, -1.0), to_pos(0.0, 1.0)], Stroke::new(1.0, GRID));
-    painter.line_segment([to_pos(-1.0, -1.0), to_pos(1.0, 1.0)], Stroke::new(1.0, GRID));
-    // A full-scale input of 0.5 across, so the whole knob range shows.
-    let norm = 1.0 / (0.7 + blend * 0.5);
+/// The amp drive's tone stack: Bass, Mid and Treble knobs over a screen showing the curve
+/// they make, with switches that move the Bass and Mid bands (ADR 0016).
+fn drive_tone_panel(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
+    let on = p.drive.on.value();
+    let (painter, color) = screen(ui, rect, DRIVE, on);
+    // The tone curve, faint, behind the knobs.
+    let s = p.settings().drive;
+    let stack = drive_tone_stack(DISPLAY_RATE, &s);
+    let (lo, hi) = (30f32.ln(), 12_000f32.ln());
+    let plot = rect.shrink(4.0);
+    let y_of = |db: f32| plot.center().y - (db / 15.0).clamp(-1.0, 1.0) * plot.height() * 0.45;
     let curve: Vec<Pos2> = (0..=100)
         .map(|i| {
-            let x = -1.0 + i as f32 / 50.0;
-            let y = (drive_curve(x * 0.5 * gain) * 0.7 + x * 0.5 * blend) * norm;
-            to_pos(x, y)
+            let f = (lo + (hi - lo) * i as f32 / 100.0).exp();
+            let db: f32 = stack.iter().map(|c| c.magnitude_db(DISPLAY_RATE, f)).sum();
+            Pos2::new(plot.left() + i as f32 / 100.0 * plot.width(), y_of(db))
         })
         .collect();
-    painter.add(Path::line(curve, Stroke::new(2.0, color)));
+    painter.line_segment([Pos2::new(plot.left(), y_of(0.0)), Pos2::new(plot.right(), y_of(0.0))], Stroke::new(1.0, Color32::from_gray(26)));
+    painter.add(Path::line(curve, Stroke::new(2.0, color.gamma_multiply(0.35))));
+
+    // The band switches along the top.
+    let half = (rect.width() - 12.0) / 2.0;
+    let switches = [
+        (&p.drive.bass_low, if s.bass_low { "BASS 40" } else { "BASS 80" }, "Moves the Bass knob between 80 Hz (punch) and 40 Hz (deep low end). Click to switch"),
+        (&p.drive.mid_high, if s.mid_high { "MID 1K" } else { "MID 500" }, "Moves the Mid knob between 500 Hz (body, growl) and 1 kHz (honk, definition). Click to switch"),
+    ];
+    for (i, (param, text, hover)) in switches.into_iter().enumerate() {
+        let button = Rect::from_min_size(Pos2::new(rect.left() + 4.0 + i as f32 * (half + 4.0), rect.top() + 4.0), Vec2::new(half, 16.0));
+        let label = egui::RichText::new(text).size(9.0).color(if on { TEXT } else { LABEL });
+        if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(34))).on_hover_text(hover).clicked() {
+            set(setter, param, !param.value());
+        }
+    }
+
+    // Bass, Mid and Treble, as big as the room allows.
+    let row = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 24.0), rect.max);
+    let width = row.width() / 3.0;
+    let size = (row.height() - 34.0).clamp(20.0, 36.0);
+    let knobs = [
+        (&p.drive.bass, "BASS", "Low end, as a shelf at the Bass switch's frequency"),
+        (&p.drive.mid, "MID", "The mids, at the Mid switch's frequency"),
+        (&p.drive.treble, "TREBLE", "The highs, as a shelf from about 2.5 kHz"),
+    ];
+    for (i, (param, label, hover)) in knobs.into_iter().enumerate() {
+        let area = Rect::from_min_size(Pos2::new(row.left() + i as f32 * width, row.top()), Vec2::new(width, row.height()));
+        knob(ui, setter, param, label, hover, DRIVE, param.preview_normalized(0.0), size, area);
+    }
 }
 
 /// The low-pass response at the live cutoff, over the range the filter sweeps.
@@ -743,7 +771,7 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
     let on = p.filter.on.value();
     let (painter, color) = screen(ui, rect, FILTER, on);
     let down = p.filter.down.value();
-    let f_max = filter_max_hz(p.filter.range.value());
+    let f_max = FILTER_MAX_HZ;
     let live = shared.filter_cutoff_hz.load(Ordering::Relaxed);
     let cutoff = if on && live > 0.0 { live } else if down { f_max } else { FILTER_MIN_HZ };
     caption(&painter, rect, "SWEEP");
@@ -756,18 +784,18 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
     painter.rect_filled(Rect::from_x_y_ranges(x_of(FILTER_MIN_HZ)..=x_of(f_max), plot.y_range()), 0.0, color.gamma_multiply(0.10));
     painter.line_segment([Pos2::new(plot.left(), y_of(0.0)), Pos2::new(plot.right(), y_of(0.0))], Stroke::new(1.0, GRID));
     let q = filter_q(p.filter.res.value());
-    let mix = p.filter.mix.value();
+    let (dry, fx) = (p.filter.dry.value(), p.filter.fx.value());
     let curve: Vec<Pos2> = (0..=120)
         .map(|i| {
             let f = (lo + (hi - lo) * i as f32 / 120.0).exp();
             let r = f / cutoff;
             // The analog prototype of the engine's state-variable low-pass, with its level
-            // compensation and the dry mix.
+            // compensation and the dry level beside it.
             let (re, im) = (1.0 - r * r, r / q);
             let den = re * re + im * im;
             let comp = 1.0 / q.sqrt().max(1.0);
             let (wet_re, wet_im) = (re / den * comp, -im / den * comp);
-            let (out_re, out_im) = (1.0 - mix + mix * wet_re, mix * wet_im);
+            let (out_re, out_im) = (dry + fx * wet_re, fx * wet_im);
             let db = 10.0 * (out_re * out_re + out_im * out_im).max(1e-9).log10();
             Pos2::new(plot.left() + i as f32 / 120.0 * plot.width(), y_of(db))
         })

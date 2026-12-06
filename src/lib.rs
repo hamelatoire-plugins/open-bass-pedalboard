@@ -147,12 +147,25 @@ pub struct DriveParams {
     pub on: BoolParam,
     #[id = "drive"]
     pub drive: FloatParam,
-    #[id = "tone"]
-    pub tone: FloatParam,
     #[id = "blend"]
     pub blend: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    #[id = "bass"]
+    pub bass: FloatParam,
+    #[id = "mid"]
+    pub mid: FloatParam,
+    #[id = "treble"]
+    pub treble: FloatParam,
+    #[id = "presence"]
+    pub presence: FloatParam,
+    #[id = "mid_high"]
+    pub mid_high: BoolParam,
+    #[id = "bass_low"]
+    pub bass_low: BoolParam,
+    /// v0.1.0's Tone, kept so old sessions load. Hidden and unused (ADR 0016).
+    #[id = "tone"]
+    pub legacy_tone: FloatParam,
 }
 
 #[derive(Params)]
@@ -161,14 +174,22 @@ pub struct FilterParams {
     pub on: BoolParam,
     #[id = "sens"]
     pub sens: FloatParam,
-    #[id = "range"]
-    pub range: FloatParam,
+    /// Shown as Q.
     #[id = "res"]
     pub res: FloatParam,
     #[id = "down"]
     pub down: BoolParam,
+    #[id = "dry"]
+    pub dry: FloatParam,
+    #[id = "fx"]
+    pub fx: FloatParam,
+    #[id = "decay"]
+    pub decay: FloatParam,
+    /// v0.1.0's Range and Mix, kept so old sessions load. Hidden and unused (ADR 0015).
+    #[id = "range"]
+    pub legacy_range: FloatParam,
     #[id = "mix"]
-    pub mix: FloatParam,
+    pub legacy_mix: FloatParam,
 }
 
 #[derive(Params)]
@@ -179,8 +200,11 @@ pub struct ChorusParams {
     pub rate: FloatParam,
     #[id = "depth"]
     pub depth: FloatParam,
+    /// Shown as E.Level.
     #[id = "mix"]
     pub mix: FloatParam,
+    #[id = "low_filter"]
+    pub low_filter: FloatParam,
 }
 
 #[derive(Params)]
@@ -288,17 +312,26 @@ impl Default for BassPedalboardParams {
             drive: DriveParams {
                 on: BoolParam::new("Overdrive", d.drive.on),
                 drive: percent("Drive", d.drive.drive),
-                tone: percent("Tone", d.drive.tone),
                 blend: percent("Clean blend", d.drive.blend),
                 level: db_param("Drive level", d.drive.level_db, -18.0, 12.0),
+                bass: db_param("Drive bass", d.drive.bass_db, -12.0, 12.0),
+                mid: db_param("Drive mid", d.drive.mid_db, -12.0, 12.0),
+                treble: db_param("Drive treble", d.drive.treble_db, -12.0, 12.0),
+                presence: db_param("Presence", d.drive.presence_db, -12.0, 12.0),
+                mid_high: BoolParam::new("Mid at 1 kHz", d.drive.mid_high),
+                bass_low: BoolParam::new("Bass at 40 Hz", d.drive.bass_low),
+                legacy_tone: percent("Tone (v0.1.0)", 0.5).hide(),
             },
             filter: FilterParams {
                 on: BoolParam::new("Envelope filter", d.filter.on),
                 sens: percent("Sensitivity", d.filter.sens),
-                range: percent("Range", d.filter.range),
-                res: percent("Resonance", d.filter.res),
+                res: percent("Q", d.filter.res),
                 down: BoolParam::new("Filter down", d.filter.down),
-                mix: percent("Filter mix", d.filter.mix),
+                dry: percent("Filter dry", d.filter.dry),
+                fx: percent("Filter FX", d.filter.fx),
+                decay: time_param("Decay", d.filter.decay_ms, 20.0, 1_000.0),
+                legacy_range: percent("Range (v0.1.0)", 0.5).hide(),
+                legacy_mix: percent("Filter mix (v0.1.0)", 0.8).hide(),
             },
             chorus: ChorusParams {
                 on: BoolParam::new("Chorus", d.chorus.on),
@@ -310,7 +343,12 @@ impl Default for BassPedalboardParams {
                 .with_unit(" Hz")
                 .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
                 depth: percent("Chorus depth", d.chorus.depth),
-                mix: percent("Chorus mix", d.chorus.mix),
+                mix: percent("Chorus level", d.chorus.mix),
+                low_filter: FloatParam::new("Low filter", d.chorus.low_filter, FloatRange::Linear { min: 0.0, max: 1.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0))
+                    .with_value_to_string(Arc::new(|v| {
+                        if v >= 0.999 { "flat".to_owned() } else { format!("{:.0} Hz", pedals::chorus_low_cut_hz(v)) }
+                    })),
             },
             delay: DelayParams {
                 on: BoolParam::new("Delay", d.delay.on),
@@ -367,23 +405,30 @@ impl BassPedalboardParams {
             drive: DriveSettings {
                 on: self.drive.on.value(),
                 drive: self.drive.drive.value(),
-                tone: self.drive.tone.value(),
                 blend: self.drive.blend.value(),
                 level_db: self.drive.level.value(),
+                bass_db: self.drive.bass.value(),
+                mid_db: self.drive.mid.value(),
+                treble_db: self.drive.treble.value(),
+                presence_db: self.drive.presence.value(),
+                mid_high: self.drive.mid_high.value(),
+                bass_low: self.drive.bass_low.value(),
             },
             filter: FilterSettings {
                 on: self.filter.on.value(),
                 sens: self.filter.sens.value(),
-                range: self.filter.range.value(),
                 res: self.filter.res.value(),
                 down: self.filter.down.value(),
-                mix: self.filter.mix.value(),
+                dry: self.filter.dry.value(),
+                fx: self.filter.fx.value(),
+                decay_ms: self.filter.decay.value(),
             },
             chorus: ChorusSettings {
                 on: self.chorus.on.value(),
                 rate_hz: self.chorus.rate.value(),
                 depth: self.chorus.depth.value(),
                 mix: self.chorus.mix.value(),
+                low_filter: self.chorus.low_filter.value(),
             },
             delay: DelaySettings {
                 on: self.delay.on.value(),
@@ -554,7 +599,7 @@ mod tests {
     fn the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden() {
         let params = BassPedalboardParams::default();
         let map = params.param_map();
-        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain"] {
+        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain", "drive_tone", "filter_range", "filter_mix"] {
             let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
             assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
         }
