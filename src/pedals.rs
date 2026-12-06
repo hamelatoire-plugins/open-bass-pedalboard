@@ -2,6 +2,7 @@
 //! compressor, octaver, overdrive, envelope filter, chorus, delay, EQ (ADR 0003).
 
 use crate::chain::{Order, Pedal, DEFAULT_ORDER};
+pub use crate::effects::*;
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use std::f32::consts::TAU;
 
@@ -102,6 +103,16 @@ pub struct Settings {
     pub chorus: ChorusSettings,
     pub delay: DelaySettings,
     pub eq: EqSettings,
+    pub tuner: TunerSettings,
+    pub synth: SynthSettings,
+    pub fuzz: FuzzSettings,
+    pub gate: GateSettings,
+    pub phaser: PhaserSettings,
+    pub flanger: FlangerSettings,
+    pub tremolo: TremoloSettings,
+    pub reverb: ReverbSettings,
+    pub wah: WahSettings,
+    pub freeze: FreezeSettings,
 }
 
 impl Default for Settings {
@@ -116,11 +127,22 @@ impl Default for Settings {
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
+            tuner: TunerSettings { on: false, mute: true },
+            synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
+            fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0 },
+            gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0 },
+            phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0 },
+            flanger: FlangerSettings { on: false, rate_hz: 0.25, depth: 0.6, feedback: 0.5, mix: 0.6 },
+            tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
+            // A low cut around 190 Hz, so the reverb doesn't muddy the low end.
+            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25 },
+            wah: WahSettings { on: false, position: 0.5, q: 0.4, mix: 1.0 },
+            freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
         }
     }
 }
 
-type Frame = [f32; MAX_CHANNELS];
+pub(crate) type Frame = [f32; MAX_CHANNELS];
 
 // ---------------------------------------------------------------- compressor
 
@@ -688,6 +710,16 @@ impl Eq {
 pub struct Readout {
     pub comp_reduction_db: f32,
     pub filter_cutoff_hz: f32,
+    /// The tuner's note in Hz, or 0 with none.
+    pub tuner_hz: f32,
+    pub synth_hz: f32,
+    pub gate_open: bool,
+    pub gate_level_db: f32,
+    pub freeze_holding: bool,
+    /// Where each modulation effect's LFO is, 0 to 1.
+    pub phaser_phase: f32,
+    pub flanger_phase: f32,
+    pub tremolo_phase: f32,
 }
 
 pub struct Board {
@@ -701,6 +733,16 @@ pub struct Board {
     chorus: Chorus,
     delay: Delay,
     eq: Eq,
+    tuner: Tuner,
+    synth: Synth,
+    fuzz: Fuzz,
+    gate: Gate,
+    phaser: Phaser,
+    flanger: Flanger,
+    tremolo: Tremolo,
+    reverb: Reverb,
+    wah: Wah,
+    freeze: Freeze,
     /// The order the pedals run in, and the one to change to (ADR 0013).
     order: Order,
     next: Order,
@@ -726,6 +768,16 @@ impl Board {
             chorus: Chorus::new(sample_rate),
             delay: Delay::new(sample_rate),
             eq: Eq::new(sample_rate),
+            tuner: Tuner::new(sample_rate),
+            synth: Synth::new(sample_rate),
+            fuzz: Fuzz::new(sample_rate),
+            gate: Gate::new(sample_rate),
+            phaser: Phaser::new(sample_rate),
+            flanger: Flanger::new(sample_rate),
+            tremolo: Tremolo::new(sample_rate),
+            reverb: Reverb::new(sample_rate),
+            wah: Wah::new(sample_rate),
+            freeze: Freeze::new(sample_rate),
             order: DEFAULT_ORDER,
             next: DEFAULT_ORDER,
             swap_gain: 1.0,
@@ -743,6 +795,16 @@ impl Board {
         self.chorus.reset();
         self.delay.reset();
         self.eq.reset();
+        self.tuner.reset();
+        self.synth.reset();
+        self.fuzz.reset();
+        self.gate.reset();
+        self.phaser.reset();
+        self.flanger.reset();
+        self.tremolo.reset();
+        self.reverb.reset();
+        self.wah.reset();
+        self.freeze.reset();
     }
 
     /// Applies the controls for the next block. Cheap, and allocation free.
@@ -757,6 +819,16 @@ impl Board {
         self.chorus.set(&s.chorus);
         self.delay.set(&s.delay);
         self.eq.set(sr, &s.eq);
+        self.tuner.set(&s.tuner);
+        self.synth.set(&s.synth);
+        self.fuzz.set(&s.fuzz);
+        self.gate.set(&s.gate);
+        self.phaser.set(&s.phaser);
+        self.flanger.set(&s.flanger);
+        self.tremolo.set(&s.tremolo);
+        self.reverb.set(&s.reverb);
+        self.wah.set(&s.wah);
+        self.freeze.set(&s.freeze);
     }
 
     /// Runs one frame of `channels` (1 or 2) samples through the chain, in place.
@@ -774,10 +846,31 @@ impl Board {
         self.order
     }
 
+    fn fade(&self, pedal: Pedal) -> &Fade {
+        match pedal {
+            Pedal::Comp => &self.comp.fade,
+            Pedal::Oct => &self.oct.fade,
+            Pedal::Drive => &self.drive.fade,
+            Pedal::Filter => &self.filter.fade,
+            Pedal::Chorus => &self.chorus.fade,
+            Pedal::Delay => &self.delay.fade,
+            Pedal::Eq => &self.eq.fade,
+            Pedal::Tuner => &self.tuner.fade,
+            Pedal::Synth => &self.synth.fade,
+            Pedal::Fuzz => &self.fuzz.fade,
+            Pedal::Gate => &self.gate.fade,
+            Pedal::Phaser => &self.phaser.fade,
+            Pedal::Flanger => &self.flanger.fade,
+            Pedal::Tremolo => &self.tremolo.fade,
+            Pedal::Reverb => &self.reverb.fade,
+            Pedal::Wah => &self.wah.fade,
+            Pedal::Freeze => &self.freeze.fade,
+        }
+    }
+
+    /// True when nothing on the board or about to be on it would change the sound.
     fn all_off(&self) -> bool {
-        [&self.comp.fade, &self.oct.fade, &self.drive.fade, &self.filter.fade, &self.chorus.fade, &self.delay.fade, &self.eq.fade]
-            .iter()
-            .all(|f| f.off())
+        self.order.iter().chain(&self.next).all(|&p| self.fade(p).off())
     }
 
     /// Runs one frame of `channels` (1 or 2) samples through the chain, in place.
@@ -796,6 +889,16 @@ impl Board {
                 Pedal::Chorus => self.chorus.process(&mut frame, n),
                 Pedal::Delay => self.delay.process(&mut frame, n),
                 Pedal::Eq => self.eq.process(&mut frame, n),
+                Pedal::Tuner => self.tuner.process(&mut frame, n),
+                Pedal::Synth => self.synth.process(&mut frame, n),
+                Pedal::Fuzz => self.fuzz.process(&mut frame, n),
+                Pedal::Gate => self.gate.process(&mut frame, n),
+                Pedal::Phaser => self.phaser.process(&mut frame, n),
+                Pedal::Flanger => self.flanger.process(&mut frame, n),
+                Pedal::Tremolo => self.tremolo.process(&mut frame, n),
+                Pedal::Reverb => self.reverb.process(&mut frame, n),
+                Pedal::Wah => self.wah.process(&mut frame, n),
+                Pedal::Freeze => self.freeze.process(&mut frame, n),
             }
         }
         // Fade out to a pending order change, swap, and fade back in.
@@ -815,7 +918,18 @@ impl Board {
     }
 
     pub fn readout(&self) -> Readout {
-        Readout { comp_reduction_db: self.comp.reduction_db, filter_cutoff_hz: self.filter.cutoff }
+        Readout {
+            comp_reduction_db: self.comp.reduction_db,
+            filter_cutoff_hz: self.filter.cutoff,
+            tuner_hz: self.tuner.freq(),
+            synth_hz: self.synth.freq(),
+            gate_open: self.gate.is_open(),
+            gate_level_db: self.gate.level_db(),
+            freeze_holding: self.freeze.holding(),
+            phaser_phase: self.phaser.phase(),
+            flanger_phase: self.flanger.phase(),
+            tremolo_phase: self.tremolo.phase(),
+        }
     }
 }
 

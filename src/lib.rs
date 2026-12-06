@@ -1,17 +1,21 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod editor;
+pub mod analyzer;
 pub mod chain;
+pub mod effects;
+pub mod pitch;
 pub mod layout;
 pub mod dsp;
 pub mod pedals;
 
 use pedals::{
-    Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, OctSettings, Settings,
-    COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS,
+    Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings,
+    FreezeSettings, FuzzSettings, GateSettings, OctSettings, PhaserSettings, ReverbSettings, Settings, SynthSettings,
+    TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS,
 };
 
 /// The meters' floor, in dB.
@@ -35,6 +39,12 @@ pub struct Shared {
     /// The envelope filter's cutoff at the end of the last block, in Hz.
     pub filter_cutoff_hz: AtomicF32,
     pub channels: AtomicUsize,
+    /// What the new effects show (ADR 0018), at the end of the last block.
+    pub tuner_hz: AtomicF32,
+    pub synth_hz: AtomicF32,
+    pub gate_open: AtomicBool,
+    pub gate_level_db: AtomicF32,
+    pub freeze_holding: AtomicBool,
 }
 
 impl Default for Shared {
@@ -45,6 +55,11 @@ impl Default for Shared {
             comp_reduction_db: AtomicF32::new(0.0),
             filter_cutoff_hz: AtomicF32::new(0.0),
             channels: AtomicUsize::new(2),
+            tuner_hz: AtomicF32::new(0.0),
+            synth_hz: AtomicF32::new(0.0),
+            gate_open: AtomicBool::new(false),
+            gate_level_db: AtomicF32::new(FLOOR_DB),
+            freeze_holding: AtomicBool::new(false),
         }
     }
 }
@@ -257,6 +272,158 @@ impl EqParams {
 }
 
 #[derive(Params)]
+pub struct TunerParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "mute"]
+    pub mute: BoolParam,
+}
+
+/// The synth's voices (ADR 0018). The variant ids are saved in sessions; add new ones at the
+/// end, in the same order as `effects::VOICES`.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthVoice {
+    #[id = "saw"]
+    #[name = "Saw"]
+    Saw,
+    #[id = "square"]
+    #[name = "Square"]
+    Square,
+    #[id = "sub_pulse"]
+    #[name = "Sub pulse"]
+    SubPulse,
+    #[id = "twin_saw"]
+    #[name = "Twin saw"]
+    TwinSaw,
+    #[id = "octave_stack"]
+    #[name = "Octave stack"]
+    OctaveStack,
+    #[id = "squelch"]
+    #[name = "Squelch"]
+    Squelch,
+    #[id = "wobble"]
+    #[name = "Wobble"]
+    Wobble,
+    #[id = "chip"]
+    #[name = "Chip"]
+    Chip,
+    #[id = "sweep_down"]
+    #[name = "Sweep down"]
+    SweepDown,
+    #[id = "glide"]
+    #[name = "Glide"]
+    Glide,
+    #[id = "ghost"]
+    #[name = "Ghost"]
+    Ghost,
+}
+
+#[derive(Params)]
+pub struct SynthParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "dry"]
+    pub dry: FloatParam,
+    #[id = "synth"]
+    pub synth: FloatParam,
+    #[id = "sens"]
+    pub sens: FloatParam,
+    #[id = "ctrl"]
+    pub ctrl: FloatParam,
+    #[id = "voice"]
+    pub voice: EnumParam<SynthVoice>,
+}
+
+#[derive(Params)]
+pub struct FuzzParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "fuzz"]
+    pub fuzz: FloatParam,
+    #[id = "tone"]
+    pub tone: FloatParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
+#[derive(Params)]
+pub struct GateParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "threshold"]
+    pub threshold: FloatParam,
+    #[id = "release"]
+    pub release: FloatParam,
+}
+
+/// The parameters every sweeping modulation effect has.
+#[derive(Params)]
+pub struct ModParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+}
+
+#[derive(Params)]
+pub struct TremoloParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "square"]
+    pub square: BoolParam,
+}
+
+#[derive(Params)]
+pub struct ReverbParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "decay"]
+    pub decay: FloatParam,
+    #[id = "tone"]
+    pub tone: FloatParam,
+    #[id = "low_cut"]
+    pub low_cut: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+}
+
+#[derive(Params)]
+pub struct WahParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "position"]
+    pub position: FloatParam,
+    #[id = "q"]
+    pub q: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+}
+
+#[derive(Params)]
+pub struct FreezeParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "level"]
+    pub level: FloatParam,
+    #[id = "dry"]
+    pub dry: FloatParam,
+    #[id = "swell"]
+    pub swell: FloatParam,
+}
+
+#[derive(Params)]
 pub struct BassPedalboardParams {
     /// The order of the pedals, saved with the session but not a parameter (ADR 0013).
     #[persist = "order"]
@@ -282,6 +449,26 @@ pub struct BassPedalboardParams {
     pub delay: DelayParams,
     #[nested(id_prefix = "eq", group = "EQ")]
     pub eq: EqParams,
+    #[nested(id_prefix = "tuner", group = "Tuner")]
+    pub tuner: TunerParams,
+    #[nested(id_prefix = "synth", group = "Synth")]
+    pub synth: SynthParams,
+    #[nested(id_prefix = "fuzz", group = "Fuzz")]
+    pub fuzz: FuzzParams,
+    #[nested(id_prefix = "gate", group = "Noise gate")]
+    pub gate: GateParams,
+    #[nested(id_prefix = "phaser", group = "Phaser")]
+    pub phaser: ModParams,
+    #[nested(id_prefix = "flanger", group = "Flanger")]
+    pub flanger: ModParams,
+    #[nested(id_prefix = "trem", group = "Tremolo")]
+    pub tremolo: TremoloParams,
+    #[nested(id_prefix = "reverb", group = "Reverb")]
+    pub reverb: ReverbParams,
+    #[nested(id_prefix = "wah", group = "Wah")]
+    pub wah: WahParams,
+    #[nested(id_prefix = "freeze", group = "Freeze")]
+    pub freeze: FreezeParams,
 }
 
 impl Default for BassPedalboardParams {
@@ -376,11 +563,102 @@ impl Default for BassPedalboardParams {
                 legacy_mid: db_param("Mid (v0.1.0)", 0.0, -12.0, 12.0).hide(),
                 legacy_high: db_param("High (v0.1.0)", 0.0, -12.0, 12.0).hide(),
             },
+            tuner: TunerParams { on: BoolParam::new("Tuner", d.tuner.on), mute: BoolParam::new("Tuner mute", d.tuner.mute) },
+            synth: SynthParams {
+                on: BoolParam::new("Synth", d.synth.on),
+                dry: percent("Synth dry", d.synth.dry),
+                synth: percent("Synth level", d.synth.synth),
+                sens: percent("Synth sens", d.synth.sens),
+                ctrl: percent("Synth ctrl", d.synth.ctrl),
+                voice: EnumParam::new("Synth type", SynthVoice::Saw),
+            },
+            fuzz: FuzzParams {
+                on: BoolParam::new("Fuzz", d.fuzz.on),
+                fuzz: percent("Fuzz", d.fuzz.fuzz),
+                tone: percent("Fuzz tone", d.fuzz.tone),
+                blend: percent("Fuzz clean lows", d.fuzz.blend),
+                level: db_param("Fuzz level", d.fuzz.level_db, -18.0, 12.0),
+            },
+            gate: GateParams {
+                on: BoolParam::new("Noise gate", d.gate.on),
+                threshold: db_param("Gate threshold", d.gate.threshold_db, -90.0, -20.0).with_step_size(1.0),
+                release: time_param("Gate release", d.gate.release_ms, 10.0, 500.0),
+            },
+            phaser: ModParams {
+                on: BoolParam::new("Phaser", d.phaser.on),
+                rate: FloatParam::new("Phaser rate", d.phaser.rate_hz, FloatRange::Skewed { min: 0.05, max: 8.0, factor: FloatRange::skew_factor(-1.0) })
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                depth: percent("Phaser depth", d.phaser.depth),
+                feedback: percent("Phaser resonance", d.phaser.feedback),
+                mix: percent("Phaser mix", d.phaser.mix),
+            },
+            flanger: ModParams {
+                on: BoolParam::new("Flanger", d.flanger.on),
+                rate: FloatParam::new("Flanger rate", d.flanger.rate_hz, FloatRange::Skewed { min: 0.05, max: 5.0, factor: FloatRange::skew_factor(-1.0) })
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                depth: percent("Flanger depth", d.flanger.depth),
+                feedback: percent("Flanger regen", d.flanger.feedback),
+                mix: percent("Flanger mix", d.flanger.mix),
+            },
+            tremolo: TremoloParams {
+                on: BoolParam::new("Tremolo", d.tremolo.on),
+                rate: FloatParam::new("Tremolo rate", d.tremolo.rate_hz, FloatRange::Skewed { min: 0.5, max: 15.0, factor: FloatRange::skew_factor(-1.0) })
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                depth: percent("Tremolo depth", d.tremolo.depth),
+                square: BoolParam::new("Tremolo square", d.tremolo.square),
+            },
+            reverb: ReverbParams {
+                on: BoolParam::new("Reverb", d.reverb.on),
+                decay: percent("Reverb decay", d.reverb.decay),
+                tone: percent("Reverb tone", d.reverb.tone),
+                low_cut: FloatParam::new("Reverb low cut", d.reverb.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
+                    .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v)))),
+                mix: percent("Reverb mix", d.reverb.mix),
+            },
+            wah: WahParams {
+                on: BoolParam::new("Wah", d.wah.on),
+                position: percent("Wah position", d.wah.position).with_smoother(SmoothingStyle::None),
+                q: percent("Wah Q", d.wah.q),
+                mix: percent("Wah mix", d.wah.mix),
+            },
+            freeze: FreezeParams {
+                on: BoolParam::new("Freeze", d.freeze.on),
+                level: percent("Freeze level", d.freeze.level),
+                dry: percent("Freeze dry", d.freeze.dry),
+                swell: time_param("Freeze swell", d.freeze.swell_ms, 10.0, 2_000.0),
+            },
         }
     }
 }
 
 impl BassPedalboardParams {
+    /// Each effect's footswitch.
+    pub fn on(&self, pedal: chain::Pedal) -> &BoolParam {
+        use chain::Pedal as P;
+        match pedal {
+            P::Comp => &self.comp.on,
+            P::Oct => &self.oct.on,
+            P::Drive => &self.drive.on,
+            P::Filter => &self.filter.on,
+            P::Chorus => &self.chorus.on,
+            P::Delay => &self.delay.on,
+            P::Eq => &self.eq.on,
+            P::Tuner => &self.tuner.on,
+            P::Synth => &self.synth.on,
+            P::Fuzz => &self.fuzz.on,
+            P::Gate => &self.gate.on,
+            P::Phaser => &self.phaser.on,
+            P::Flanger => &self.flanger.on,
+            P::Tremolo => &self.tremolo.on,
+            P::Reverb => &self.reverb.on,
+            P::Wah => &self.wah.on,
+            P::Freeze => &self.freeze.on,
+        }
+    }
+
     /// The controls as the engine takes them, for the start of a block. The footswitches and
     /// knobs are read once per block; the engine fades the footswitches itself.
     pub fn settings(&self) -> Settings {
@@ -437,6 +715,57 @@ impl BassPedalboardParams {
                 mix: self.delay.mix.value(),
             },
             eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
+            tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value() },
+            synth: SynthSettings {
+                on: self.synth.on.value(),
+                dry: self.synth.dry.value(),
+                synth: self.synth.synth.value(),
+                sens: self.synth.sens.value(),
+                ctrl: self.synth.ctrl.value(),
+                voice: self.synth.voice.value() as usize,
+            },
+            fuzz: FuzzSettings {
+                on: self.fuzz.on.value(),
+                fuzz: self.fuzz.fuzz.value(),
+                tone: self.fuzz.tone.value(),
+                blend: self.fuzz.blend.value(),
+                level_db: self.fuzz.level.value(),
+            },
+            gate: GateSettings { on: self.gate.on.value(), threshold_db: self.gate.threshold.value(), release_ms: self.gate.release.value() },
+            phaser: PhaserSettings {
+                on: self.phaser.on.value(),
+                rate_hz: self.phaser.rate.value(),
+                depth: self.phaser.depth.value(),
+                feedback: self.phaser.feedback.value(),
+                mix: self.phaser.mix.value(),
+            },
+            flanger: FlangerSettings {
+                on: self.flanger.on.value(),
+                rate_hz: self.flanger.rate.value(),
+                depth: self.flanger.depth.value(),
+                feedback: self.flanger.feedback.value(),
+                mix: self.flanger.mix.value(),
+            },
+            tremolo: TremoloSettings {
+                on: self.tremolo.on.value(),
+                rate_hz: self.tremolo.rate.value(),
+                depth: self.tremolo.depth.value(),
+                square: self.tremolo.square.value(),
+            },
+            reverb: ReverbSettings {
+                on: self.reverb.on.value(),
+                decay: self.reverb.decay.value(),
+                tone: self.reverb.tone.value(),
+                low_cut: self.reverb.low_cut.value(),
+                mix: self.reverb.mix.value(),
+            },
+            wah: WahSettings { on: self.wah.on.value(), position: self.wah.position.value(), q: self.wah.q.value(), mix: self.wah.mix.value() },
+            freeze: FreezeSettings {
+                on: self.freeze.on.value(),
+                level: self.freeze.level.value(),
+                dry: self.freeze.dry.value(),
+                swell_ms: self.freeze.swell.value(),
+            },
         }
     }
 }
@@ -554,6 +883,11 @@ impl Plugin for OpenBassPedalboard {
         let readout = board.readout();
         shared.comp_reduction_db.store(readout.comp_reduction_db, Ordering::Relaxed);
         shared.filter_cutoff_hz.store(readout.filter_cutoff_hz, Ordering::Relaxed);
+        shared.tuner_hz.store(readout.tuner_hz, Ordering::Relaxed);
+        shared.synth_hz.store(readout.synth_hz, Ordering::Relaxed);
+        shared.gate_open.store(readout.gate_open, Ordering::Relaxed);
+        shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
+        shared.freeze_holding.store(readout.freeze_holding, Ordering::Relaxed);
         ProcessStatus::Normal
     }
 }
@@ -592,7 +926,10 @@ mod tests {
         assert_eq!(ids.len(), unique.len(), "{ids:?}");
         assert!(ids.iter().any(|i| i == "drive_drive") && ids.iter().any(|i| i == "comp_on"), "{ids:?}");
         let s = params.settings();
+        assert!(chain::Pedal::ALL.iter().all(|&p| !params.on(p).value()));
         assert!(![s.comp.on, s.oct.on, s.drive.on, s.filter.on, s.chorus.on, s.delay.on, s.eq.on].contains(&true));
+        // One synth type per voice.
+        assert_eq!(SynthVoice::variants().len(), effects::SYNTH_VOICES);
     }
 
     #[test]
@@ -623,7 +960,7 @@ mod tests {
     #[test]
     fn the_widths_are_saved_with_the_session() {
         let params = BassPedalboardParams::default();
-        let mut widths = [1.0; chain::PEDALS];
+        let mut widths = [1.0; chain::KINDS];
         widths[chain::Pedal::Eq as usize] = 2.0;
         params.widths.set(&widths);
         let saved = params.serialize_fields();
@@ -650,6 +987,37 @@ mod tests {
             board.set_order(&order);
             for i in 0..4_800 {
                 let mut x = [(i as f32 * 0.01).sin(), 0.0];
+                board.process(&mut x);
+            }
+        });
+
+        // And a board of the new effects, every one on, the tuner measuring several times.
+        use chain::Pedal as P;
+        let new_ones = [P::Tuner, P::Synth, P::Fuzz, P::Gate, P::Reverb, P::Wah, P::Freeze];
+        let more = [P::Phaser, P::Flanger, P::Tremolo, P::Gate, P::Fuzz, P::Synth, P::Reverb];
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        s.synth.on = true;
+        s.fuzz.on = true;
+        s.gate.on = true;
+        s.phaser.on = true;
+        s.flanger.on = true;
+        s.tremolo.on = true;
+        s.reverb.on = true;
+        s.wah.on = true;
+        s.freeze.on = true;
+        let mut board = Board::new(48_000.0);
+        board.set_order(&new_ones);
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            board.set_block(&s);
+            for i in 0..9_600 {
+                let mut x = [0.3 * (i as f32 * 0.007).sin(), 0.0];
+                board.process(&mut x);
+            }
+            board.set_order(&more);
+            for i in 0..4_800 {
+                let mut x = [0.3 * (i as f32 * 0.007).sin(), 0.0];
                 board.process(&mut x);
             }
         });
