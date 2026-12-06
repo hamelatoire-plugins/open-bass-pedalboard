@@ -16,7 +16,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
 - `src/pedals.rs`: the seven pedals and the `Board` that chains them (ADR 0003, ADR 0004). `Settings` holds the defaults every parameter takes.
-- `src/lib.rs`: parameters, one nested group per pedal, and what the editor reads. `src/editor.rs`: the window, a card per pedal.
+- `src/lib.rs`: parameters, one nested group per pedal, and what the editor reads. `src/editor.rs`: the window: a stompbox per pedal with its knobs, footswitch and a display drawn from the same helpers the engine uses (`comp_threshold_db`, `drive_curve`, `filter_q`, `Coeffs::magnitude_db`), wired by a cable in signal order. Check it at the minimum size (900 x 600) too.
 - A new pedal or control goes into `Settings`, the pedal, `BassPedalboardParams`, the editor and `param_defaults_match_the_engine_defaults`.
 
 ## Rules the code depends on
