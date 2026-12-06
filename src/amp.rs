@@ -1,0 +1,569 @@
+//! The NAM and Cab pedals (ADR 0021): a Neural Amp Modeler capture and a cabinet impulse
+//! response, each played from an engine the loader builds off the audio thread and hands over
+//! through the `Engines` mailboxes. A new engine crossfades with the old one, and the old one
+//! goes back to the loader to be freed, so the audio thread never allocates or frees.
+
+use crate::dsp::{db_to_gain, flush, Biquad, Coeffs, DelayLine, Fade};
+use crate::engine::{CabEngine, Mailbox, ModelEngine};
+use crate::loading::Engines;
+use crate::pedals::{Frame, MAX_CHANNELS};
+
+/// How many samples the board hands a pedal at once. The NAM network runs on blocks this big.
+pub const CHUNK: usize = crate::nam::layers::BLOCK;
+/// How long a new model or IR crossfades with the old one.
+const CROSSFADE_SECONDS: f32 = 0.03;
+/// The most latency the rate bridge can add, with room to spare.
+pub const MAX_LATENCY: usize = 4_096;
+
+/// An engine playing, and the one it replaced while they crossfade. Adapted from Open NAM
+/// Player's `lib.rs`.
+struct Slot<T> {
+    current: Option<Box<T>>,
+    fading: Option<Box<T>>,
+    /// An engine done with, waiting for the mailbox's retired slot to be free.
+    retiring: Option<Box<T>>,
+    fade_pos: usize,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self { current: None, fading: None, retiring: None, fade_pos: 0 }
+    }
+}
+
+impl<T> Slot<T> {
+    fn retire(&mut self, mailbox: &Mailbox<T>, engine: Box<T>) {
+        if let Err(engine) = mailbox.retire(engine) {
+            self.retiring = Some(engine);
+        }
+    }
+
+    /// Picks up a new engine, unless one is still fading out or waiting to be retired.
+    fn swap(&mut self, mailbox: &Mailbox<T>) -> bool {
+        if let Some(engine) = self.retiring.take() {
+            self.retire(mailbox, engine);
+        }
+        if self.fading.is_some() || self.retiring.is_some() {
+            return false;
+        }
+        let Some(new) = mailbox.take() else { return false };
+        if let Some(old) = self.current.replace(new) {
+            self.fading = Some(old);
+            self.fade_pos = 0;
+        }
+        true
+    }
+
+    /// Moves the crossfade on one sample and gives the new engine's share.
+    fn fade(&mut self, mailbox: &Mailbox<T>, len: usize) -> f32 {
+        if self.fading.is_none() {
+            return 1.0;
+        }
+        self.fade_pos += 1;
+        if self.fade_pos >= len {
+            if let Some(old) = self.fading.take() {
+                self.retire(mailbox, old);
+            }
+            return 1.0;
+        }
+        self.fade_pos as f32 / len as f32
+    }
+}
+
+// ------------------------------------------------------------------------- NAM
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NamSettings {
+    pub on: bool,
+    pub input_db: f32,
+    pub output_db: f32,
+    /// Clean bass beside the model, 0 to 1: a DI under the amp.
+    pub blend: f32,
+    /// Bring every capture to the same loudness, from the file's metadata.
+    pub normalize: bool,
+}
+
+pub struct NamPedal {
+    pub(crate) fade: Fade,
+    slot: Slot<ModelEngine>,
+    crossfade: usize,
+    /// The clean signal, delayed by the model's latency so the blend lines up.
+    dry: [DelayLine; MAX_CHANNELS],
+    s: NamSettings,
+    xs: [f32; CHUNK],
+    ys: [f32; CHUNK],
+    olds: [f32; CHUNK],
+}
+
+impl NamPedal {
+    pub fn new(sr: f32) -> Self {
+        Self {
+            fade: Fade::new(false, sr),
+            slot: Slot::default(),
+            crossfade: ((CROSSFADE_SECONDS * sr) as usize).max(1),
+            dry: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
+            s: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
+            xs: [0.0; CHUNK],
+            ys: [0.0; CHUNK],
+            olds: [0.0; CHUNK],
+        }
+    }
+
+    pub fn set(&mut self, s: &NamSettings) {
+        self.fade.set(s.on);
+        self.s = *s;
+    }
+
+    /// The delay the model adds at this sample rate: 0 unless it has to be resampled.
+    pub fn latency(&self) -> usize {
+        self.slot.current.as_ref().map_or(0, |m| m.latency()).min(MAX_LATENCY)
+    }
+
+    pub fn has_model(&self) -> bool {
+        self.slot.current.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    /// Takes the engine the loader built, if there's one waiting. At the start of a chunk.
+    pub fn swap(&mut self, engines: &Engines) {
+        self.slot.swap(&engines.models);
+    }
+
+    fn delayed(line: &mut DelayLine, x: f32, latency: usize) -> f32 {
+        line.push(x);
+        if latency == 0 {
+            x
+        } else {
+            // `read(1)` is the sample just pushed, so `latency` samples ago is `latency + 1`.
+            line.read((latency + 1) as f32)
+        }
+    }
+
+    pub fn process_chunk(&mut self, frames: &mut [Frame], n: usize, engines: &Engines) {
+        let latency = self.latency();
+        let len = frames.len().min(CHUNK);
+        if self.fade.off() {
+            // Off, it still delays by the model's latency, so the board's timing (and the
+            // latency the host compensates) doesn't change with the footswitch.
+            if latency > 0 {
+                for frame in frames[..len].iter_mut() {
+                    for (x, line) in frame[..n].iter_mut().zip(&mut self.dry) {
+                        *x = Self::delayed(line, *x, latency);
+                    }
+                }
+            } else {
+                for frame in frames[..len].iter() {
+                    for (x, line) in frame[..n].iter().zip(&mut self.dry) {
+                        line.push(*x);
+                    }
+                }
+            }
+            return;
+        }
+        let input = db_to_gain(self.s.input_db);
+        let output = db_to_gain(self.s.output_db);
+        for (x, frame) in self.xs[..len].iter_mut().zip(frames.iter()) {
+            // The model is mono: it plays the channels' average.
+            *x = frame[..n].iter().sum::<f32>() / n.max(1) as f32 * input;
+        }
+        let Some(model) = self.slot.current.as_mut() else { return };
+        model.process_block(&self.xs[..len], &mut self.ys[..len]);
+        let level = |m: &ModelEngine, normalize: bool| if normalize && !m.is_empty() { m.normalize_gain } else { 1.0 };
+        let new_level = level(model, self.s.normalize);
+        let fading = self.slot.fading.is_some();
+        let mut old_level = 1.0;
+        if let Some(old) = self.slot.fading.as_mut() {
+            old.process_block(&self.xs[..len], &mut self.olds[..len]);
+            old_level = level(old, self.s.normalize);
+        }
+        for t in 0..len {
+            let mut y = self.ys[t] * new_level;
+            if fading {
+                let share = self.slot.fade(&engines.models, self.crossfade);
+                let o = self.olds[t] * old_level;
+                y = o + (y - o) * share;
+            }
+            let fade = self.fade.next();
+            let frame = &mut frames[t];
+            for (x, line) in frame[..n].iter_mut().zip(&mut self.dry) {
+                let dry = Self::delayed(line, *x, latency);
+                let wet = flush(y * output + dry * self.s.blend);
+                *x = dry + (wet - dry) * fade;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(m) = self.slot.current.as_mut() {
+            m.reset();
+        }
+        for l in &mut self.dry {
+            l.reset();
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- Cab
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CabSettings {
+    pub on: bool,
+    /// The cabinet against the direct bass, 0 to 1: the DI blend.
+    pub mix: f32,
+    pub level_db: f32,
+    /// 0 to 1: 20 to 200 Hz.
+    pub low_cut: f32,
+    /// 0 to 1: 2 to 16 kHz.
+    pub high_cut: f32,
+}
+
+pub fn cab_low_cut_hz(low_cut: f32) -> f32 {
+    20.0 * 10f32.powf(low_cut.clamp(0.0, 1.0))
+}
+
+pub fn cab_high_cut_hz(high_cut: f32) -> f32 {
+    2_000.0 * 8f32.powf(high_cut.clamp(0.0, 1.0))
+}
+
+pub struct CabPedal {
+    pub(crate) fade: Fade,
+    sr: f32,
+    slot: Slot<CabEngine>,
+    crossfade: usize,
+    low: [Biquad; MAX_CHANNELS],
+    high: [Biquad; MAX_CHANNELS],
+    s: CabSettings,
+}
+
+impl CabPedal {
+    pub fn new(sr: f32) -> Self {
+        Self {
+            fade: Fade::new(false, sr),
+            sr,
+            slot: Slot::default(),
+            crossfade: ((CROSSFADE_SECONDS * sr) as usize).max(1),
+            low: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
+            high: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
+            s: CabSettings { on: false, mix: 1.0, level_db: 0.0, low_cut: 0.0, high_cut: 1.0 },
+        }
+    }
+
+    pub fn set(&mut self, s: &CabSettings) {
+        self.fade.set(s.on);
+        let (lo, hi) = (Coeffs::highpass(self.sr, cab_low_cut_hz(s.low_cut), 0.707), Coeffs::lowpass(self.sr, cab_high_cut_hz(s.high_cut), 0.707));
+        for c in 0..MAX_CHANNELS {
+            self.low[c].set(lo);
+            self.high[c].set(hi);
+        }
+        self.s = *s;
+    }
+
+    pub fn has_ir(&self) -> bool {
+        self.slot.current.as_ref().is_some_and(|c| !c.is_empty())
+    }
+
+    pub fn swap(&mut self, engines: &Engines) {
+        self.slot.swap(&engines.cabs);
+    }
+
+    pub fn process_chunk(&mut self, frames: &mut [Frame], n: usize, engines: &Engines) {
+        if self.fade.off() || self.slot.current.is_none() {
+            return;
+        }
+        let level = db_to_gain(self.s.level_db);
+        for frame in frames.iter_mut() {
+            let share = self.slot.fade(&engines.cabs, self.crossfade);
+            let fade = self.fade.next();
+            let Some(cab) = self.slot.current.as_mut() else { return };
+            let stereo = cab.is_stereo() || self.slot.fading.as_ref().is_some_and(|o| o.is_stereo());
+            // A mono IR plays the channels' average once; a stereo one plays each channel.
+            let mono = frame[..n].iter().sum::<f32>() / n.max(1) as f32;
+            let mut wet = [0.0f32; MAX_CHANNELS];
+            for c in 0..if stereo { n } else { 1 } {
+                let input = if stereo { frame[c] } else { mono };
+                let mut v = cab.process(c, input);
+                if let Some(old) = self.slot.fading.as_mut() {
+                    let o = old.process(c, input);
+                    v = o + (v - o) * share;
+                }
+                wet[c] = self.high[c].process(self.low[c].process(v)) * level;
+            }
+            for c in 0..n {
+                let w = if stereo { wet[c] } else { wet[0] };
+                let x = &mut frame[c];
+                let mixed = *x + (w - *x) * self.s.mix;
+                *x += (mixed - *x) * fade;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(c) = self.slot.current.as_mut() {
+            c.reset();
+        }
+        for b in self.low.iter_mut().chain(&mut self.high) {
+            b.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::{Layout, Pedal as P, DEFAULT_ORDER};
+    use crate::engine::{block_for, CabEngine, ModelEngine};
+    use crate::nam::NamFile;
+    use crate::pedals::{Board, Settings};
+    use serde_json::json;
+    use std::f32::consts::TAU;
+
+    const SR: f32 = 48_000.0;
+
+    /// A Linear model: a plain gain, trained at `rate`.
+    fn gain_model(gain: f32, rate: f32) -> NamFile {
+        NamFile::from_json(&json!({
+            "version": "0.5.4", "architecture": "Linear", "sample_rate": rate,
+            "config": {"receptive_field": 1, "bias": false}, "weights": [gain]
+        }))
+        .expect("a Linear model")
+    }
+
+    fn post_model(board: &Board, file: NamFile) {
+        board.engines().models.post(Box::new(ModelEngine::new(file.model, file.sample_rate, SR, None)));
+    }
+
+    fn sine(i: usize, hz: f32) -> f32 {
+        0.3 * (TAU * hz * i as f32 / SR).sin()
+    }
+
+    /// Runs `samples` mono samples through the board in chunks of `chunk`.
+    fn run(board: &mut Board, samples: usize, chunk: usize, input: impl Fn(usize) -> f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(samples);
+        let mut start = 0;
+        while start < samples {
+            let len = chunk.min(samples - start);
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (t, f) in frames[..len].iter_mut().enumerate() {
+                f[0] = input(start + t);
+            }
+            board.process_chunk(&mut frames[..len], 1);
+            out.extend(frames[..len].iter().map(|f| f[0]));
+            start += len;
+        }
+        out
+    }
+
+    #[test]
+    fn chunks_sound_the_same_as_one_sample_at_a_time() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.drive.on = true;
+        s.chorus.on = true;
+        s.delay.on = true;
+        s.eq.on = true;
+        s.eq.bands_db[1] = 6.0;
+        let render = |chunk: usize| {
+            let mut board = Board::new(SR);
+            board.set_block(&s);
+            run(&mut board, 9_600, chunk, |i| sine(i, 55.0))
+        };
+        assert_eq!(render(1), render(CHUNK));
+        assert_eq!(render(1), render(37));
+    }
+
+    #[test]
+    fn nam_plays_the_model_with_the_clean_blend_lined_up() {
+        let mut s = Settings::default();
+        s.nam.on = true;
+        s.nam.blend = 0.0;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        post_model(&board, gain_model(0.5, SR));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i, 110.0));
+        assert!(board.has_model());
+        assert_eq!(board.latency(), 0, "the same rate needs no resampling");
+        // Past the footswitch's fade, the model halves the level.
+        for i in 2_000..4_800 {
+            assert!((out[i] - 0.5 * sine(i, 110.0)).abs() < 1e-5, "{i}: {}", out[i]);
+        }
+        // Clean blend adds the dry bass back in step with the model.
+        s.nam.blend = 1.0;
+        board.set_block(&s);
+        let out = run(&mut board, 2_400, CHUNK, |i| sine(i + 4_800, 110.0));
+        for i in 0..2_400 {
+            assert!((out[i] - 1.5 * sine(i + 4_800, 110.0)).abs() < 1e-4, "{i}");
+        }
+    }
+
+    #[test]
+    fn a_resampled_model_reports_latency_and_keeps_it_when_switched_off() {
+        let mut s = Settings::default();
+        s.nam.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        post_model(&board, gain_model(1.0, 44_100.0));
+        // Long enough for the board to fade through to the new layout.
+        run(&mut board, 4_800, CHUNK, |_| 0.0);
+        let latency = board.latency();
+        assert!(latency > 0 && latency < MAX_LATENCY, "{latency}");
+        // Off, an impulse still comes out `latency` samples late.
+        s.nam.on = false;
+        board.set_block(&s);
+        run(&mut board, 4_800, CHUNK, |_| 0.0);
+        let out = run(&mut board, 4_800, CHUNK, |i| if i == 100 { 1.0 } else { 0.0 });
+        let peak = out.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert_eq!(peak, 100 + latency);
+        // A board without the NAM pedal has none.
+        board.set_order(&Layout::from(DEFAULT_ORDER));
+        run(&mut board, 4_800, CHUNK, |_| 0.0);
+        assert_eq!(board.latency(), 0);
+    }
+
+    #[test]
+    fn the_path_without_the_nam_pedal_waits_for_it() {
+        // Split to both paths, NAM (resampled, so it has latency) on path A only, then Merge.
+        let mut s = Settings::default();
+        s.split.on = true;
+        s.split.crossover = false;
+        s.merge.on = true;
+        s.nam.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        let layout = Layout::from([P::Split, P::Nam, P::Merge, P::Comp, P::Oct, P::Drive, P::Eq]);
+        board.set_order(&layout);
+        post_model(&board, gain_model(1.0, 44_100.0));
+        run(&mut board, 9_600, CHUNK, |_| 0.0);
+        let latency = board.latency();
+        assert!(latency > 0);
+        let out = run(&mut board, 9_600, CHUNK, |i| if i == 200 { 1.0 } else { 0.0 });
+        // One arrival, not two: path B came out at the same time as path A.
+        let peak = out.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert_eq!(peak, 200 + latency);
+        let early: f32 = out[..200 + latency - 8].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(early < 0.05, "path B arrived early: {early}");
+    }
+
+    #[test]
+    fn cab_convolves_and_mix_brings_back_the_dry_bass() {
+        let mut s = Settings::default();
+        s.cab.on = true;
+        s.cab.low_cut = 0.0;
+        s.cab.high_cut = 1.0;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Cab, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        // An IR that's a 10-sample delay at half level.
+        let mut ir = vec![0.0f32; 64];
+        ir[10] = 0.5;
+        board.engines().cabs.post(Box::new(CabEngine::new(&[ir], 2, block_for(SR))));
+        run(&mut board, 4_800, CHUNK, |_| 0.0);
+        assert!(board.has_ir());
+        let out = run(&mut board, 4_800, CHUNK, |i| if i == 1_000 { 1.0 } else { 0.0 });
+        let peak = out.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+        // The 16 kHz high cut adds under a sample of delay.
+        assert!((1_010..=1_011).contains(&peak.0), "{}", peak.0);
+        assert!(*peak.1 > 0.3, "{}", peak.1);
+        s.cab.mix = 0.0;
+        board.set_block(&s);
+        run(&mut board, 4_800, CHUNK, |_| 0.0);
+        let out = run(&mut board, 2_000, CHUNK, |i| if i == 500 { 1.0 } else { 0.0 });
+        assert_eq!(out[500], 1.0, "Mix at 0 is the dry bass");
+    }
+
+    #[test]
+    fn a_mono_ir_keeps_each_channel_s_own_dry() {
+        let mut s = Settings::default();
+        s.cab.on = true;
+        s.cab.mix = 0.5;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Cab, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        board.engines().cabs.post(Box::new(CabEngine::new(&[vec![0.0; 32]], 2, block_for(SR))));
+        // A silent IR: what's left is half of each channel's own input.
+        for _ in 0..200 {
+            let mut frames = [[0.4, -0.2]; CHUNK];
+            board.process_chunk(&mut frames, 2);
+        }
+        let mut frames = [[0.4, -0.2]; CHUNK];
+        board.process_chunk(&mut frames, 2);
+        assert!((frames[0][0] - 0.2).abs() < 1e-4 && (frames[0][1] + 0.1).abs() < 1e-4, "{:?}", frames[0]);
+    }
+
+    #[test]
+    fn the_loader_reads_a_model_and_reports_a_bad_file() {
+        use crate::loading::{Engines, Loader};
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("bass-pedalboard-nam-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("Clean DI.nam");
+        std::fs::write(&good, json!({
+            "version": "0.5.4", "architecture": "Linear", "sample_rate": 48000,
+            "config": {"receptive_field": 1, "bias": false}, "weights": [0.7],
+            "metadata": {"gear_make": "Acme", "gear_model": "B-100"}
+        }).to_string()).unwrap();
+        let bad = dir.join("Broken.nam");
+        std::fs::write(&bad, "{ not json").unwrap();
+
+        let engines = Arc::new(Engines::default());
+        let path = Arc::new(Mutex::new(good.to_string_lossy().into_owned()));
+        let loader = Loader::new(engines.clone(), path.clone(), Arc::new(Mutex::new(String::new())));
+        loader.build_model();
+        let status = loader.model_status.lock().unwrap().clone();
+        assert_eq!(status.name, "Clean DI.nam");
+        assert_eq!(status.metadata.gear_model.as_deref(), Some("B-100"));
+        assert!(engines.models.take().is_some_and(|m| !m.is_empty()));
+
+        // A bad file keeps what was playing and says why.
+        loader.set_model_path(bad.to_string_lossy().into_owned());
+        loader.build_model();
+        let status = loader.model_status.lock().unwrap().clone();
+        assert_eq!(status.name, "Broken.nam");
+        assert!(status.error.is_some());
+        assert!(engines.models.take().is_none(), "nothing new was posted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nam_and_cab_never_allocate_even_while_swapping_engines() {
+        let mut s = Settings::default();
+        s.nam.on = true;
+        s.cab.on = true;
+        s.split.on = true;
+        s.split.crossover = false;
+        s.merge.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Split, P::Nam, P::Cab, P::Merge, P::Comp, P::Oct, P::Eq]));
+        let file = NamFile::from_json(&json!({
+            "version": "0.5.0", "architecture": "WaveNet", "sample_rate": 44100,
+            "config": {
+                "layers": [{
+                    "input_size": 1, "condition_size": 1, "channels": 2, "head_size": 1,
+                    "kernel_size": 3, "dilations": [1, 2, 4], "activation": "Tanh", "gated": true, "head_bias": false
+                }],
+                "head_scale": 0.1
+            },
+            "weights": vec![0.1f32; 2 + 3 * (4 * 2 * 3 + 4 + 4 + 2 * 2 + 2) + 2 + 1]
+        }))
+        .expect("a small WaveNet");
+        let ir: Vec<f32> = (0..20_000).map(|i| (-(i as f32) / 2000.0).exp() * ((i * 7) % 13) as f32 / 13.0).collect();
+        board.engines().models.post(Box::new(ModelEngine::new(file.model.clone(), file.sample_rate, SR, None)));
+        board.engines().cabs.post(Box::new(CabEngine::new(&[ir.clone(), ir.clone()], 2, block_for(SR))));
+        run(&mut board, CHUNK, CHUNK, |_| 0.0);
+        // The next ones wait in the mailboxes, and get swapped in under the allocator check.
+        board.engines().models.post(Box::new(ModelEngine::new(file.model, file.sample_rate, SR, None)));
+        board.engines().cabs.post(Box::new(CabEngine::new(&[ir.clone(), ir], 2, block_for(SR))));
+        let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            for block in 0..200 {
+                for (t, f) in frames.iter_mut().enumerate() {
+                    let v = ((block * CHUNK + t) as f32 * 0.03).sin() * 0.3;
+                    *f = [v, v];
+                }
+                board.process_chunk(&mut frames, 2);
+            }
+        });
+        board.engines().collect();
+    }
+}

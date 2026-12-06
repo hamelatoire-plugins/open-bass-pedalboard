@@ -72,6 +72,22 @@ are drawn as two lanes under the Split.
 Split and Merge take slots, so a board with a split has up to five effects. Each effect appears once
 on the board, on either path. No latency, and sessions saved before this load as one path.
 
+## Amp and cab
+
+**NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp, and **Cab IR** plays a speaker
+cabinet from an impulse response (.wav) ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). Click **LOAD** to
+choose a file, or the arrows to step through the folder.
+
+- **NAM Amp**: Input, Output, **Clean** (dry bass under the capture, like a DI beside the amp), and NORM/RAW to bring
+  every capture to the same loudness or play it as captured.
+- **Cab IR**: **Mix** (the cabinet against the direct bass, the DI blend that keeps the low end tight), Low cut,
+  High cut and Level.
+
+The files are saved with the session. A capture trained at another sample rate than the session's is resampled,
+which adds a few samples of latency that the plugin reports to the host; at the capture's own rate there's none.
+
+<img src="docs/screenshots/nam-cab.png" alt="A board with the tuner, compressor, NAM Amp playing a capture called Tube Bass Head, Cab IR showing an 8x10 cabinet's frequency response, and the graphic EQ, chorus and delay">
+
 ## Presets
 
 The preset menu in the header saves the whole board: every knob, which effect is in each slot, the order
@@ -123,6 +139,31 @@ GitHub release with the plugins zipped per platform, a Windows installer and a m
 ([ADR 0006](docs/adr/0006-release-label-on-the-pull-request.md),
 [ADR 0007](docs/adr/0007-windows-installer-with-inno-setup.md),
 [ADR 0009](docs/adr/0009-macos-installer-with-pkgbuild.md)).
+
+## Credits
+
+Neural Amp Modeler and the .nam format are by Steven Atkinson. The network code in `src/nam/`
+follows [NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), which is
+MIT-licensed:
+
+> Copyright (c) 2023 Steven Atkinson
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+> and associated documentation files (the "Software"), to deal in the Software without
+> restriction, including without limitation the rights to use, copy, modify, merge, publish,
+> distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+> Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or
+> substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+> BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+> NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+> DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Open Bass Pedalboard isn't affiliated with or endorsed by the Neural Amp Modeler project.
 
 ## Licence
 

@@ -1,5 +1,5 @@
 ---
-status: accepted (built); the order is no longer fixed, see ADR 0013
+status: accepted (built); the order is no longer fixed, see ADR 0013; the NAM pedal may add latency, see ADR 0021
 ---
 
 # A fixed chain of seven pedals

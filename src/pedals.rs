@@ -2,6 +2,9 @@
 //! compressor, octaver, overdrive, envelope filter, chorus, delay, EQ (ADR 0003).
 
 use crate::chain::{Layout, Order, Pedal};
+pub use crate::amp::*;
+use crate::loading::Engines;
+use std::sync::Arc;
 pub use crate::effects::*;
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use std::f32::consts::TAU;
@@ -115,6 +118,8 @@ pub struct Settings {
     pub freeze: FreezeSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
+    pub nam: NamSettings,
+    pub cab: CabSettings,
 }
 
 impl Default for Settings {
@@ -142,6 +147,9 @@ impl Default for Settings {
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
+            nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
+            // A cabinet's low cut around 30 Hz and high cut around 5.7 kHz: a bass cab's range.
+            cab: CabSettings { on: false, mix: 1.0, level_db: 0.0, low_cut: 0.2, high_cut: 0.5 },
         }
     }
 }
@@ -882,6 +890,12 @@ pub struct Board {
     freeze: Freeze,
     splitter: Splitter,
     merger: Merger,
+    nam: NamPedal,
+    cab: CabPedal,
+    /// The NAM and Cab pedals' engines, shared with the loader (ADR 0021).
+    engines: Arc<Engines>,
+    /// Delays the other path by the NAM pedal's latency when it's on one path (ADR 0019, 0021).
+    compensate: [DelayLine; MAX_CHANNELS],
     /// What's running, and what to change to (ADR 0013).
     active: Setup,
     next: Setup,
@@ -896,6 +910,11 @@ pub const SWAP_FADE_MS: f32 = 5.0;
 
 impl Board {
     pub fn new(sample_rate: f32) -> Self {
+        Self::with_engines(sample_rate, Arc::new(Engines::default()))
+    }
+
+    /// A board that plays the engines `engines` receives, from the plugin's loader.
+    pub fn with_engines(sample_rate: f32, engines: Arc<Engines>) -> Self {
         let setup = Setup { layout: Layout::default(), split: false, crossover: true };
         let mut board = Self {
             sample_rate,
@@ -920,6 +939,10 @@ impl Board {
             freeze: Freeze::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
+            nam: NamPedal::new(sample_rate),
+            cab: CabPedal::new(sample_rate),
+            engines,
+            compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
             active: setup,
             next: setup,
             swap_gain: 1.0,
@@ -948,6 +971,33 @@ impl Board {
         self.wah.reset();
         self.freeze.reset();
         self.splitter.reset();
+        self.nam.reset();
+        self.cab.reset();
+        for l in &mut self.compensate {
+            l.reset();
+        }
+    }
+
+    pub fn engines(&self) -> &Arc<Engines> {
+        &self.engines
+    }
+
+    /// The delay the board adds: the NAM pedal's, when it's on the board and its model has to
+    /// be resampled; otherwise none (ADR 0003, ADR 0021).
+    pub fn latency(&self) -> usize {
+        if self.active.layout.order.contains(&Pedal::Nam) {
+            self.nam.latency()
+        } else {
+            0
+        }
+    }
+
+    pub fn has_model(&self) -> bool {
+        self.nam.has_model()
+    }
+
+    pub fn has_ir(&self) -> bool {
+        self.cab.has_ir()
     }
 
     /// Applies the controls for the next block. Cheap, and allocation free.
@@ -972,6 +1022,8 @@ impl Board {
         self.reverb.set(&s.reverb);
         self.wah.set(&s.wah);
         self.freeze.set(&s.freeze);
+        self.nam.set(&s.nam);
+        self.cab.set(&s.cab);
         self.splitter.set(sr, &s.split);
         self.merger.set(&s.merge);
         self.next.split = s.split.on;
@@ -1019,6 +1071,8 @@ impl Board {
             Pedal::Reverb => self.reverb.fade.off(),
             Pedal::Wah => self.wah.fade.off(),
             Pedal::Freeze => self.freeze.fade.off(),
+            Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
+            Pedal::Cab => self.cab.fade.off(),
             Pedal::Split | Pedal::Merge => true,
         }
     }
@@ -1050,72 +1104,148 @@ impl Board {
             Pedal::Reverb => self.reverb.process(frame, n),
             Pedal::Wah => self.wah.process(frame, n),
             Pedal::Freeze => self.freeze.process(frame, n),
-            Pedal::Split | Pedal::Merge => {}
+            // These run a chunk at a time, in `run_chunk`.
+            Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
         }
     }
 
-    /// Runs the board with the Split on. Before the first Split the pedals run on the frame;
-    /// between it and the Merge (or the end) each runs on its own path; after the Merge they
-    /// run on the joined frame again. A Merge only does something after a Split.
-    fn run_paths(&mut self, layout: &Layout, frame: &mut Frame, n: usize) {
+    /// Runs one pedal on a chunk of frames: the NAM and Cab pedals all at once, the others a
+    /// frame at a time.
+    fn run_chunk(&mut self, pedal: Pedal, frames: &mut [Frame], n: usize) {
+        match pedal {
+            Pedal::Nam => self.nam.process_chunk(frames, n, &self.engines),
+            Pedal::Cab => self.cab.process_chunk(frames, n, &self.engines),
+            Pedal::Split | Pedal::Merge => {}
+            _ => {
+                for frame in frames.iter_mut() {
+                    self.run(pedal, frame, n);
+                }
+            }
+        }
+    }
+
+    /// Runs the board with the Split on, a chunk at a time. Before the first Split the pedals
+    /// run on the frames; between it and the Merge (or the end) each runs on its own path; after
+    /// the Merge they run on the joined frames again. A Merge only does something after a Split.
+    /// When the NAM pedal is on one path, the other path is delayed by its latency before they
+    /// join, so the two stay in line (ADR 0019, ADR 0021).
+    fn run_paths(&mut self, layout: &Layout, frames: &mut [Frame], n: usize) {
         #[derive(PartialEq)]
         enum Stage {
             Main,
             Paths,
             Joined,
         }
+        let len = frames.len();
         let mut stage = Stage::Main;
-        let mut a: Frame = *frame;
-        let mut b: Frame = *frame;
+        let mut a = [[0.0f32; MAX_CHANNELS]; CHUNK];
+        let mut b = [[0.0f32; MAX_CHANNELS]; CHUNK];
+        // Which path the NAM pedal's latency is on: +1 for A, -1 for B.
+        let mut nam_path = 0i32;
         for (slot, &pedal) in layout.order.iter().enumerate() {
             match (pedal, &stage) {
                 (Pedal::Split, Stage::Main) => {
-                    self.splitter.split(frame, n, &mut a, &mut b);
+                    for (t, frame) in frames.iter().enumerate() {
+                        self.splitter.split(frame, n, &mut a[t], &mut b[t]);
+                    }
                     stage = Stage::Paths;
                 }
                 (Pedal::Merge, Stage::Paths) => {
-                    self.merger.merge(&a, &b, n, frame);
+                    self.join(&mut a[..len], &mut b[..len], nam_path, frames, n);
                     stage = Stage::Joined;
                 }
-                (_, Stage::Paths) if layout.path_b[slot] => self.run(pedal, &mut b, n),
-                (_, Stage::Paths) => self.run(pedal, &mut a, n),
-                _ => self.run(pedal, frame, n),
+                (_, Stage::Paths) if layout.path_b[slot] => {
+                    if pedal == Pedal::Nam {
+                        nam_path = -1;
+                    }
+                    self.run_chunk(pedal, &mut b[..len], n);
+                }
+                (_, Stage::Paths) => {
+                    if pedal == Pedal::Nam {
+                        nam_path = 1;
+                    }
+                    self.run_chunk(pedal, &mut a[..len], n);
+                }
+                _ => self.run_chunk(pedal, frames, n),
             }
         }
         if stage == Stage::Paths {
-            self.merger.merge(&a, &b, n, frame);
+            self.join(&mut a[..len], &mut b[..len], nam_path, frames, n);
+        }
+    }
+
+    /// Lines the two paths up, then merges them into `frames`.
+    fn join(&mut self, a: &mut [Frame], b: &mut [Frame], nam_path: i32, frames: &mut [Frame], n: usize) {
+        let latency = self.nam.latency();
+        // The path without the NAM pedal waits for the one with it.
+        let other = match nam_path {
+            1 => Some(&mut *b),
+            -1 => Some(&mut *a),
+            _ => None,
+        };
+        if let Some(other) = other {
+            for frame in other.iter_mut() {
+                for (x, line) in frame[..n].iter_mut().zip(&mut self.compensate) {
+                    line.push(*x);
+                    if latency > 0 {
+                        // `read(1)` is the sample just pushed.
+                        *x = line.read((latency + 1) as f32);
+                    }
+                }
+            }
+        }
+        for ((frame, a), b) in frames.iter_mut().zip(a.iter()).zip(b.iter()) {
+            self.merger.merge(a, b, n, frame);
+        }
+    }
+
+    /// Runs up to `CHUNK` frames of `n` channels (1 or 2) through the board, in place.
+    pub fn process_chunk(&mut self, frames: &mut [Frame], n: usize) {
+        let n = n.min(MAX_CHANNELS);
+        let len = frames.len().min(CHUNK);
+        let frames = &mut frames[..len];
+        // New engines from the loader, whether or not their pedals are on the board, so the
+        // old ones go back to be freed.
+        self.nam.swap(&self.engines);
+        self.cab.swap(&self.engines);
+        for frame in frames.iter_mut() {
+            for x in &mut frame[..n] {
+                *x = if x.is_finite() { *x * self.input } else { 0.0 };
+            }
+        }
+        let setup = self.active;
+        if setup.split {
+            self.run_paths(&setup.layout, frames, n);
+        } else {
+            for pedal in setup.layout.order {
+                self.run_chunk(pedal, frames, n);
+            }
+        }
+        for frame in frames.iter_mut() {
+            // Fade out to a pending change, make it, and fade back in. A change is made at the
+            // end of a chunk, so the silence between can be up to a chunk long.
+            if self.next != self.active {
+                self.swap_gain = (self.swap_gain - self.swap_step).max(0.0);
+            } else if self.swap_gain < 1.0 {
+                self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
+            }
+            let gain = self.output * self.swap_gain;
+            for x in &mut frame[..n] {
+                *x = flush(*x * gain);
+            }
+        }
+        if self.next != self.active && self.swap_gain == 0.0 {
+            self.active = self.next;
         }
     }
 
     /// Runs one frame of `channels` (1 or 2) samples through the board, in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         let n = samples.len().min(MAX_CHANNELS);
-        let mut frame: Frame = [0.0; MAX_CHANNELS];
-        for (f, s) in frame.iter_mut().zip(samples.iter()) {
-            *f = if s.is_finite() { *s * self.input } else { 0.0 };
-        }
-        let setup = self.active;
-        if setup.split {
-            self.run_paths(&setup.layout, &mut frame, n);
-        } else {
-            for pedal in setup.layout.order {
-                self.run(pedal, &mut frame, n);
-            }
-        }
-        // Fade out to a pending change, make it, and fade back in.
-        if self.next != self.active {
-            self.swap_gain -= self.swap_step;
-            if self.swap_gain <= 0.0 {
-                self.swap_gain = 0.0;
-                self.active = self.next;
-            }
-        } else if self.swap_gain < 1.0 {
-            self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
-        }
-        let gain = self.output * self.swap_gain;
-        for (s, f) in samples.iter_mut().zip(frame) {
-            *s = flush(f * gain);
-        }
+        let mut frames = [[0.0f32; MAX_CHANNELS]; 1];
+        frames[0][..n].copy_from_slice(&samples[..n]);
+        self.process_chunk(&mut frames, n);
+        samples[..n].copy_from_slice(&frames[0][..n]);
     }
 
     pub fn readout(&self) -> Readout {
