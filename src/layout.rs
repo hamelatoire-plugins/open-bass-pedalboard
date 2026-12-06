@@ -3,7 +3,7 @@
 //! leaving a pedal narrower than `MIN_PEDAL_WIDTH`. Only the editor reads this, but it's saved
 //! with the session, so it's kept in atomics like the order.
 
-use crate::chain::PEDALS;
+use crate::chain::KINDS;
 use nice_plug::params::persist::PersistentField;
 use nice_plug::prelude::AtomicF32;
 use std::sync::atomic::Ordering;
@@ -24,7 +24,7 @@ fn sanitize(w: f32) -> f32 {
 }
 
 /// Each pedal's relative width, indexed by `Pedal` (not by slot), 1 by default.
-pub struct PedalWidths([AtomicF32; PEDALS]);
+pub struct PedalWidths([AtomicF32; KINDS]);
 
 impl Default for PedalWidths {
     fn default() -> Self {
@@ -33,11 +33,11 @@ impl Default for PedalWidths {
 }
 
 impl PedalWidths {
-    pub fn get(&self) -> [f32; PEDALS] {
+    pub fn get(&self) -> [f32; KINDS] {
         std::array::from_fn(|i| sanitize(self.0[i].load(Ordering::Relaxed)))
     }
 
-    pub fn set(&self, weights: &[f32; PEDALS]) {
+    pub fn set(&self, weights: &[f32; KINDS]) {
         for (a, &w) in self.0.iter().zip(weights) {
             a.store(sanitize(w), Ordering::Relaxed);
         }
@@ -48,18 +48,21 @@ impl PedalWidths {
     }
 
     pub fn reset(&self) {
-        self.set(&[1.0; PEDALS]);
+        self.set(&[1.0; KINDS]);
     }
 }
 
-/// Saved as the list of relative widths by pedal. Anything but seven numbers loads as even
+/// Saved as the list of relative widths by effect. A list too long, or empty, loads as even
 /// widths.
 impl<'a> PersistentField<'a, Vec<f32>> for PedalWidths {
     fn set(&self, new_value: Vec<f32>) {
-        match <[f32; PEDALS]>::try_from(new_value.as_slice()) {
-            Ok(weights) => PedalWidths::set(self, &weights),
-            Err(_) => self.reset(),
+        // A board saved before there were more effects has fewer numbers; the rest start even.
+        if new_value.is_empty() || new_value.len() > KINDS {
+            self.reset();
+            return;
         }
+        let weights: [f32; KINDS] = std::array::from_fn(|i| new_value.get(i).copied().unwrap_or(1.0));
+        PedalWidths::set(self, &weights);
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -153,10 +156,13 @@ mod tests {
     fn saved_widths_load_and_bad_ones_load_as_even() {
         let widths = PedalWidths::default();
         assert!(widths.is_default());
+        // Seven numbers, from before there were more effects: the rest start even.
         PersistentField::set(&widths, vec![1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 0.5]);
         assert_eq!(widths.get()[1], 2.0);
-        assert_eq!(widths.map(|v| v.clone()), vec![1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 0.5]);
-        PersistentField::set(&widths, vec![1.0, 2.0]);
+        assert_eq!(widths.get()[6], 0.5);
+        assert_eq!(widths.get()[16], 1.0);
+        assert_eq!(widths.map(|v| v.len()), KINDS);
+        PersistentField::set(&widths, vec![1.0; KINDS + 1]);
         assert!(widths.is_default());
         PersistentField::set(&widths, vec![f32::NAN, 99.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(widths.get()[..3], [1.0, MAX_WEIGHT, MIN_WEIGHT]);

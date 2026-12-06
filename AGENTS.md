@@ -1,6 +1,6 @@
 # Open Bass Pedalboard
 
-A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: a compressor, octaver, amp drive, envelope filter, chorus, delay and graphic EQ in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
+A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: seven slots each holding one of seventeen bass-voiced effects (compressor, octaver, amp drive, envelope filter, chorus, delay, graphic EQ, tuner, synth, fuzz, noise gate, phaser, flanger, tremolo, reverb, wah, freeze) in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
 
 ## Commands
 
@@ -10,15 +10,17 @@ cargo xtask bundle bass-pedalboard --release          # target/bundled/OpenBassP
 cargo run --release --bin bass-pedalboard-standalone -- --input-device ""
 ```
 
-Check changes to the editor in a host or the standalone, since the tests only cover the processing. Listen to changes to a pedal on a real bass too: the tests check pitch, levels and stability, not how it sounds.
+Check changes to the editor in a host or the standalone, since the tests only cover the processing. Listen to changes to a pedal on a real bass too (ADR 0019 and ADR 0020, proposed, plan parallel paths and user presets): the tests check pitch, levels and stability, not how it sounds.
 
 ## Where things are
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
-- `src/chain.rs`: the pedals' order, saved with the session as one atomic word (ADR 0013). `Pedal`'s numbers are saved: never renumber them.
+- `src/chain.rs`: which effect is in each slot, saved with the session as one atomic word (ADR 0013, ADR 0018). `Pedal`'s numbers are saved: never renumber them, add new effects at the end.
 - `src/layout.rs`: each pedal's saved width and how a row shares its room (ADR 0014). The editor only.
+- `src/effects.rs`: the ten effects added in ADR 0018. `src/pitch.rs` and `src/analyzer.rs`: the tuner's pitch detection, copied unchanged from Open Guitar Tuner; a fix goes there too.
 - `src/pedals.rs`: the seven pedals and the `Board` that runs them in the saved order (ADR 0003, ADR 0004, ADR 0013). `Settings` holds the defaults every parameter takes.
 - `src/lib.rs`: parameters, one nested group per pedal, and what the editor reads. `src/editor.rs`: the window: a stompbox per pedal with its knobs, footswitch and a display drawn from the same helpers the engine uses (`comp_gain_db`, `drive_tone_stack`, `filter_q`, `eq_band`, `Coeffs::magnitude_db`), wired by a cable in signal order. Check it at the minimum size (900 x 600) too.
+- Every effect is voiced for bass guitar: keep the low end solid (crossovers, low cuts, clean-lows blends) and track down to 25 Hz.
 - A new pedal or control goes into `Settings`, the pedal, `BassPedalboardParams`, the editor and `param_defaults_match_the_engine_defaults`.
 
 ## Rules the code depends on

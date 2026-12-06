@@ -147,6 +147,22 @@ impl Svf {
         *self = Self::default();
     }
 
+    /// The band-pass output for a centre `freq` and resonance `q`, scaled to a peak gain of 1.
+    #[inline]
+    pub fn bandpass(&mut self, x: f32, sample_rate: f32, freq: f32, q: f32) -> f32 {
+        let g = (std::f32::consts::PI * freq.clamp(10.0, sample_rate * 0.45) / sample_rate).tan();
+        let k = 1.0 / q.max(0.1);
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let v3 = x - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = flush(2.0 * v1 - self.ic1);
+        self.ic2 = flush(2.0 * v2 - self.ic2);
+        v1 * k
+    }
+
     /// The low-pass output, for a cutoff `freq` and resonance `q`.
     #[inline]
     pub fn lowpass(&mut self, x: f32, sample_rate: f32, freq: f32, q: f32) -> f32 {

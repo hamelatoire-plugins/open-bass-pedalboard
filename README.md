@@ -30,6 +30,20 @@ Every pedal starts off, and with all of them off the sound passes through unchan
 7. **Graphic EQ**: seven sliders at 50, 120, 400, 500, 800 Hz, 4.5 and 10 kHz, ±15 dB each, and
    a Level slider, with the response drawn behind them ([ADR 0010](docs/adr/0010-seven-band-graphic-eq.md)).
 
+### More effects
+
+Click a pedal's name to pick another effect for its slot ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+Besides the seven above there are ten more, all voiced for bass guitar:
+
+- **Tuner**: down to a five-string's low B, muting the bass while you tune (or not).
+- **Synth**: follows your note with one of eleven voices, from Saw and Square to Wobble, Glide and Ghost.
+- **Fuzz**: with clean lows kept under it. **Noise gate**: threshold and release.
+- **Phaser** (above 120 Hz only), **flanger** (lows kept out) and **tremolo** (sine or square).
+- **Reverb**: with a low cut so it doesn't muddy the bass. **Wah**: a bass range, automatable.
+- **Freeze**: holds the note you just played.
+
+<img src="docs/screenshots/effect-picker.png" alt="The effect list open under a pedal's name, with all seventeen effects and the slot each is in">
+
 Each pedal has a footswitch and a light, and a screen that shows what it does as you play: the
 compressor's curve and gain-reduction lights, the octaves in the output wave, the clipping curve, the
 filter's live cutoff, the chorus sweep and the echoes; the EQ draws its curve behind its sliders. A cable runs from the input
