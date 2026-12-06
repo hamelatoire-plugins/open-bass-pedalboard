@@ -16,8 +16,9 @@ pub mod user_presets;
 
 use pedals::{
     Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings,
-    FreezeSettings, FuzzSettings, GateSettings, OctSettings, PhaserSettings, ReverbSettings, Settings, SynthSettings,
-    TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS,
+    FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
+    SplitSettings, SynthSettings, TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB,
+    MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ,
 };
 
 /// The meters' floor, in dB.
@@ -414,6 +415,32 @@ pub struct WahParams {
 }
 
 #[derive(Params)]
+pub struct SplitParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "crossover"]
+    pub crossover: BoolParam,
+    #[id = "freq"]
+    pub freq: FloatParam,
+}
+
+#[derive(Params)]
+pub struct MergeParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "level_a"]
+    pub level_a: FloatParam,
+    #[id = "level_b"]
+    pub level_b: FloatParam,
+    #[id = "pan_a"]
+    pub pan_a: FloatParam,
+    #[id = "pan_b"]
+    pub pan_b: FloatParam,
+    #[id = "flip_b"]
+    pub flip_b: BoolParam,
+}
+
+#[derive(Params)]
 pub struct FreezeParams {
     #[id = "on"]
     pub on: BoolParam,
@@ -475,6 +502,10 @@ pub struct BassPedalboardParams {
     pub wah: WahParams,
     #[nested(id_prefix = "freeze", group = "Freeze")]
     pub freeze: FreezeParams,
+    #[nested(id_prefix = "split", group = "Split")]
+    pub split: SplitParams,
+    #[nested(id_prefix = "merge", group = "Merge")]
+    pub merge: MergeParams,
 }
 
 impl Default for BassPedalboardParams {
@@ -637,6 +668,28 @@ impl Default for BassPedalboardParams {
                 dry: percent("Freeze dry", d.freeze.dry),
                 swell: time_param("Freeze swell", d.freeze.swell_ms, 10.0, 2_000.0),
             },
+            split: SplitParams {
+                on: BoolParam::new("Split", d.split.on),
+                crossover: BoolParam::new("Split crossover", d.split.crossover),
+                freq: FloatParam::new(
+                    "Split frequency",
+                    d.split.freq_hz,
+                    FloatRange::Skewed { min: SPLIT_MIN_HZ, max: SPLIT_MAX_HZ, factor: FloatRange::skew_factor(-1.0) },
+                )
+                .with_smoother(SmoothingStyle::Linear(30.0))
+                .with_unit(" Hz")
+                .with_value_to_string(Arc::new(|v| format!("{v:.0}"))),
+            },
+            merge: MergeParams {
+                on: BoolParam::new("Merge", d.merge.on),
+                level_a: db_param("Merge level A", d.merge.level_a_db, -60.0, 6.0),
+                level_b: db_param("Merge level B", d.merge.level_b_db, -60.0, 6.0),
+                pan_a: FloatParam::new("Merge pan A", d.merge.pan_a, FloatRange::Linear { min: -1.0, max: 1.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0)),
+                pan_b: FloatParam::new("Merge pan B", d.merge.pan_b, FloatRange::Linear { min: -1.0, max: 1.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0)),
+                flip_b: BoolParam::new("Merge B phase flip", d.merge.flip_b),
+            },
         }
     }
 }
@@ -663,6 +716,8 @@ impl BassPedalboardParams {
             P::Reverb => &self.reverb.on,
             P::Wah => &self.wah.on,
             P::Freeze => &self.freeze.on,
+            P::Split => &self.split.on,
+            P::Merge => &self.merge.on,
         }
     }
 
@@ -773,6 +828,19 @@ impl BassPedalboardParams {
                 dry: self.freeze.dry.value(),
                 swell_ms: self.freeze.swell.value(),
             },
+            split: SplitSettings {
+                on: self.split.on.value(),
+                crossover: self.split.crossover.value(),
+                freq_hz: self.split.freq.value(),
+            },
+            merge: MergeSettings {
+                on: self.merge.on.value(),
+                level_a_db: self.merge.level_a.value(),
+                level_b_db: self.merge.level_b.value(),
+                pan_a: self.merge.pan_a.value(),
+                pan_b: self.merge.pan_b.value(),
+                flip_b: self.merge.flip_b.value(),
+            },
         }
     }
 }
@@ -839,7 +907,7 @@ impl Plugin for OpenBassPedalboard {
         context.set_latency_samples(0);
         let mut board = Board::new(buffer_config.sample_rate);
         board.set_block(&self.params.settings());
-        board.set_order(&self.params.order.get());
+        board.set_order(&self.params.order.layout());
         self.board = Some(board);
         let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
         self.shared.channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
@@ -863,7 +931,7 @@ impl Plugin for OpenBassPedalboard {
         };
         let shared = &*self.shared;
         board.set_block(&self.params.settings());
-        board.set_order(&self.params.order.get());
+        board.set_order(&self.params.order.layout());
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
@@ -955,7 +1023,7 @@ mod tests {
     #[test]
     fn the_order_is_saved_with_the_session() {
         let params = BassPedalboardParams::default();
-        params.order.set(&chain::moved(&chain::DEFAULT_ORDER, 6, 0));
+        params.order.set(&chain::moved(&chain::DEFAULT_ORDER.into(), 6, 0).order);
         let saved = params.serialize_fields();
         assert!(saved.contains_key("order"), "{saved:?}");
         let loaded = BassPedalboardParams::default();
@@ -988,6 +1056,34 @@ mod tests {
     }
 
     #[test]
+    fn a_board_with_paths_is_saved_with_the_session() {
+        use chain::Pedal as P;
+        let params = BassPedalboardParams::default();
+        let mut layout: chain::Layout = [P::Comp, P::Split, P::Drive, P::Oct, P::Merge, P::Eq, P::Delay].into();
+        layout.path_b[2] = true;
+        params.order.set_layout(&layout);
+        let saved = params.serialize_fields();
+        let loaded = BassPedalboardParams::default();
+        loaded.deserialize_fields(&saved);
+        assert_eq!(loaded.order.layout(), layout);
+    }
+
+    #[test]
+    fn a_board_saved_before_paths_loads_as_one_straight_path() {
+        use chain::Pedal as P;
+        // Seven effects in the saved `order` and nothing else, as PR 6 and earlier saved it.
+        let params = BassPedalboardParams::default();
+        let mut saved = params.serialize_fields();
+        saved.insert("order".to_owned(), "[6,0,1,2,3,4,5]".to_owned());
+        let loaded = BassPedalboardParams::default();
+        loaded.deserialize_fields(&saved);
+        let layout = loaded.order.layout();
+        assert_eq!(layout.order[0], P::Eq);
+        assert_eq!(layout.path_b, [false; chain::SLOTS]);
+        assert!(chain::paths_of(&layout.order).is_none());
+    }
+
+    #[test]
     fn processing_never_allocates() {
         let mut board = Board::new(48_000.0);
         let mut s = Settings::default();
@@ -999,7 +1095,7 @@ mod tests {
         s.oct.on = true;
         s.drive.on = true;
         // `moved` allocates, but runs in the editor; the board only takes the result.
-        let order = chain::moved(&chain::DEFAULT_ORDER, 6, 0);
+        let order = chain::moved(&chain::DEFAULT_ORDER.into(), 6, 0);
         nice_assert_no_alloc::assert_no_alloc(|| {
             board.set_block(&s);
             board.set_order(&order);
@@ -1025,15 +1121,41 @@ mod tests {
         s.reverb.on = true;
         s.wah.on = true;
         s.freeze.on = true;
+        // A board with paths: the Split on, crossover, effects on both paths, the Merge on.
+        let mut split_settings = Settings::default();
+        split_settings.split.on = true;
+        split_settings.merge.on = true;
+        split_settings.merge.flip_b = true;
+        split_settings.drive.on = true;
+        split_settings.eq.on = true;
+        split_settings.delay.on = true;
+        split_settings.reverb.on = true;
+        let mut split_board = Board::new(48_000.0);
+        let mut paths: chain::Layout = [P::Comp, P::Split, P::Drive, P::Tuner, P::Merge, P::Eq, P::Delay].into();
+        paths.path_b[2] = true;
+        split_board.set_order(&paths);
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            split_board.set_block(&split_settings);
+            let mut frame = [0.0f32; 2];
+            for i in 0..9_600 {
+                frame = [0.3 * (i as f32 * 0.007).sin(), 0.2 * (i as f32 * 0.011).cos()];
+                split_board.process(&mut frame);
+            }
+            split_board.set_order(&chain::toggled(&paths, 2));
+            for _ in 0..4_800 {
+                split_board.process(&mut frame);
+            }
+        });
+
         let mut board = Board::new(48_000.0);
-        board.set_order(&new_ones);
+        board.set_order(&new_ones.into());
         nice_assert_no_alloc::assert_no_alloc(|| {
             board.set_block(&s);
             for i in 0..9_600 {
                 let mut x = [0.3 * (i as f32 * 0.007).sin(), 0.0];
                 board.process(&mut x);
             }
-            board.set_order(&more);
+            board.set_order(&more.into());
             for i in 0..4_800 {
                 let mut x = [0.3 * (i as f32 * 0.007).sin(), 0.0];
                 board.process(&mut x);

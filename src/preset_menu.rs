@@ -7,7 +7,7 @@
 //! `values` as plain numbers under keys no parameter has, which the shared code carries through
 //! and ignores.
 
-use crate::chain::{self, Order, KINDS, SLOTS};
+use crate::chain::{self, Layout, KINDS, SLOTS};
 use crate::user_presets::{default_dir, Store, UserPreset};
 use crate::{BassPedalboardParams, OpenBassPedalboard};
 use egui::RichText;
@@ -20,9 +20,11 @@ use std::sync::{Arc, RwLock};
 /// preset sounds right with any bass and any level into the host (ADR 0020).
 pub const KEPT: [&str; 2] = ["input", "output"];
 
-/// Keys for the board in a preset's values: `board_slot_<slot>` holds the effect's index, and
-/// `board_width_<effect index>` its relative width.
+/// Keys for the board in a preset's values: `board_slot_<slot>` holds the effect's index,
+/// `board_path_<slot>` 1 when that effect is on path B (ADR 0019), and `board_width_<effect index>`
+/// its relative width. A preset saved before paths has no path keys and loads as one path.
 const SLOT_KEY: &str = "board_slot_";
+const PATH_KEY: &str = "board_path_";
 const WIDTH_KEY: &str = "board_width_";
 
 /// The width a preset gives an effect it doesn't name, the same as a new board's.
@@ -36,19 +38,35 @@ fn whole(value: f32) -> Option<u8> {
 }
 
 /// The board as a preset holds it: each slot's effect, then each effect's relative width.
-pub fn board_values(order: &Order, widths: &[f32; KINDS]) -> BTreeMap<String, f32> {
-    let slots = order.iter().enumerate().map(|(slot, &pedal)| (format!("{SLOT_KEY}{slot}"), pedal as u8 as f32));
+pub fn board_values(layout: &Layout, widths: &[f32; KINDS]) -> BTreeMap<String, f32> {
+    let slots = layout.order.iter().enumerate().map(|(slot, &pedal)| (format!("{SLOT_KEY}{slot}"), pedal as u8 as f32));
+    let paths = layout.path_b.iter().enumerate().map(|(slot, &b)| (format!("{PATH_KEY}{slot}"), if b { 1.0 } else { 0.0 }));
     let widths = widths.iter().enumerate().map(|(i, &w)| (format!("{WIDTH_KEY}{i}"), w));
-    slots.chain(widths).collect()
+    slots.chain(paths).chain(widths).collect()
 }
 
 /// The board a preset holds: `None` if it holds no board, or one that isn't seven different
 /// effects. Missing widths are even, as a new board's are.
-pub fn board_from_values(values: &BTreeMap<String, f32>) -> Option<(Order, [f32; KINDS])> {
+pub fn board_from_values(values: &BTreeMap<String, f32>) -> Option<(Layout, [f32; KINDS])> {
     let indices = (0..SLOTS)
         .map(|slot| values.get(&format!("{SLOT_KEY}{slot}")).copied().and_then(whole))
         .collect::<Option<Vec<u8>>>()?;
-    let order = chain::from_indices(&indices)?;
+    // A missing path key is path A; anything but 0 or 1 is a damaged board.
+    let paths = (0..SLOTS)
+        .map(|slot| match values.get(&format!("{PATH_KEY}{slot}")) {
+            None => Some(false),
+            Some(&v) => whole(v).filter(|&b| b <= 1).map(|b| b == 1),
+        })
+        .collect::<Option<Vec<bool>>>()?;
+    // In the board's own saved form, so the same rules check it as a session's board.
+    let mut saved = vec![2u8];
+    for (&i, &b) in indices.iter().zip(&paths) {
+        if i as usize >= KINDS {
+            return None;
+        }
+        saved.push(if b { i + 32 } else { i });
+    }
+    let order = chain::from_indices(&saved)?;
     let widths = std::array::from_fn(|i| values.get(&format!("{WIDTH_KEY}{i}")).copied().unwrap_or(DEFAULT_WIDTH));
     Some((order, widths))
 }
@@ -57,15 +75,15 @@ pub fn board_from_values(values: &BTreeMap<String, f32>) -> Option<(Order, [f32;
 pub fn capture(name: &str, params: &BassPedalboardParams) -> UserPreset {
     let mut preset = UserPreset::capture(name, params);
     preset.values.retain(|id, _| !KEPT.contains(&id.as_str()));
-    preset.values.extend(board_values(&params.order.get(), &params.widths.get()));
+    preset.values.extend(board_values(&params.order.layout(), &params.widths.get()));
     preset
 }
 
 /// Puts the preset's board on the board, through the same path as a reorder: the engine fades
 /// to it. A preset with no board, or a damaged one, leaves the board as it is.
 pub fn apply_board(preset: &UserPreset, params: &BassPedalboardParams) {
-    if let Some((order, widths)) = board_from_values(&preset.values) {
-        params.order.set(&order);
+    if let Some((layout, widths)) = board_from_values(&preset.values) {
+        params.order.set_layout(&layout);
         params.widths.set(&widths);
     }
 }
@@ -73,8 +91,8 @@ pub fn apply_board(preset: &UserPreset, params: &BassPedalboardParams) {
 /// Whether the board is the preset's board, so the menu can still show the preset's name.
 pub fn board_matches(preset: &UserPreset, params: &BassPedalboardParams) -> bool {
     match board_from_values(&preset.values) {
-        Some((order, widths)) => {
-            params.order.get() == order && params.widths.get().iter().zip(&widths).all(|(a, b)| (a - b).abs() < TOLERANCE)
+        Some((layout, widths)) => {
+            params.order.layout() == layout && params.widths.get().iter().zip(&widths).all(|(a, b)| (a - b).abs() < TOLERANCE)
         }
         None => true,
     }
@@ -285,7 +303,7 @@ impl BoardPresets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::{moved, Pedal, DEFAULT_ORDER};
+    use crate::chain::{moved, Pedal};
     use std::fs;
 
     /// Sets a parameter the way a host does, without a host.
@@ -312,7 +330,7 @@ mod tests {
     /// A board with a different order, some knobs turned and some widths changed.
     fn changed() -> BassPedalboardParams {
         let params = BassPedalboardParams::default();
-        params.order.set(&moved(&DEFAULT_ORDER, 6, 0));
+        params.order.set_layout(&moved(&Layout::default(), 6, 0));
         let mut widths = [1.0; KINDS];
         widths[Pedal::Eq as usize] = 2.5;
         widths[Pedal::Tuner as usize] = 0.5;
@@ -345,7 +363,7 @@ mod tests {
         apply_parameters(&loaded[0], &target);
         apply_board(&loaded[0], &target);
         assert!(loaded[0].matches(&target, &KEPT));
-        assert_eq!(target.order.get(), source.order.get());
+        assert_eq!(target.order.layout(), source.order.layout());
         assert_eq!(target.widths.get(), source.widths.get());
         assert!((target.drive.drive.value() - 0.61).abs() < 1e-3);
         assert!((target.delay.time.value() - 420.0).abs() < 1e-2);
@@ -369,13 +387,13 @@ mod tests {
         apply_board(&loaded[0], &target);
         assert!((target.input.value() - 2.0).abs() < 1e-4, "input moved to {}", target.input.value());
         assert!((target.output.value() - -6.0).abs() < 1e-4, "output moved to {}", target.output.value());
-        assert_eq!(target.order.get(), source.order.get(), "the board still loads");
+        assert_eq!(target.order.layout(), source.order.layout(), "the board still loads");
         let _ = fs::remove_dir_all(store.dir());
     }
 
     #[test]
     fn a_board_is_saved_as_plain_numbers_and_comes_back_whole() {
-        let board = (moved(&DEFAULT_ORDER, 3, 0), {
+        let board = (moved(&Layout::default(), 3, 0), {
             let mut w = [1.0; KINDS];
             w[Pedal::Freeze as usize] = 0.3;
             w
@@ -386,23 +404,45 @@ mod tests {
     }
 
     #[test]
+    fn a_split_board_comes_back_with_its_paths() {
+        use Pedal as P;
+        let mut layout: Layout = [P::Comp, P::Split, P::Drive, P::Oct, P::Merge, P::Eq, P::Delay].into();
+        layout.path_b[2] = true;
+        let values = board_values(&layout, &[1.0; KINDS]);
+        assert_eq!(values.get("board_path_2"), Some(&1.0));
+        assert_eq!(board_from_values(&values).map(|b| b.0), Some(layout));
+    }
+
+    #[test]
+    fn a_preset_from_before_paths_loads_as_one_path() {
+        // The first presets have slots and widths but no path keys.
+        let values: BTreeMap<String, f32> =
+            board_values(&moved(&Layout::default(), 6, 0), &[1.0; KINDS]).into_iter().filter(|(k, _)| !k.starts_with("board_path_")).collect();
+        let (layout, _) = board_from_values(&values).unwrap();
+        assert_eq!(layout.order[0], Pedal::Eq);
+        assert_eq!(layout.path_b, [false; SLOTS]);
+    }
+
+    #[test]
     fn a_damaged_board_leaves_the_board_alone() {
         let params = changed();
-        let before = (params.order.get(), params.widths.get());
+        let before = (params.order.layout(), params.widths.get());
         let damaged: Vec<BTreeMap<String, f32>> = vec![
             // Two slots with the same effect.
             [("board_slot_0".to_owned(), 0.0), ("board_slot_1".to_owned(), 0.0)].into(),
             // A slot that isn't a whole number, one past the effects, and one missing.
             BTreeMap::from([("board_slot_0".to_owned(), 1.5)]),
-            board_values(&DEFAULT_ORDER, &[1.0; KINDS]).into_iter().map(|(k, v)| { let v = if k == "board_slot_3" { 99.0 } else { v }; (k, v) }).collect(),
-            board_values(&DEFAULT_ORDER, &[1.0; KINDS]).into_iter().filter(|(k, _)| k != "board_slot_6").collect(),
+            board_values(&Layout::default(), &[1.0; KINDS]).into_iter().map(|(k, v)| { let v = if k == "board_slot_3" { 99.0 } else { v }; (k, v) }).collect(),
+            board_values(&Layout::default(), &[1.0; KINDS]).into_iter().filter(|(k, _)| k != "board_slot_6").collect(),
+            // A path that isn't 0 or 1.
+            board_values(&Layout::default(), &[1.0; KINDS]).into_iter().map(|(k, v)| { let v = if k == "board_path_2" { 0.5 } else { v }; (k, v) }).collect(),
             // No board at all: the preset is for parameters only.
             BTreeMap::new(),
         ];
         for values in damaged {
             let preset = UserPreset { name: "x".into(), values, path: None };
             apply_board(&preset, &params);
-            assert_eq!((params.order.get(), params.widths.get()), before);
+            assert_eq!((params.order.layout(), params.widths.get()), before);
         }
     }
 
@@ -429,10 +469,24 @@ mod tests {
         let source = changed();
         let preset = capture("Synth", &source);
         assert!(board_matches(&preset, &source));
-        source.order.set(&DEFAULT_ORDER);
+        source.order.set_layout(&Layout::default());
         assert!(!board_matches(&preset, &source));
-        source.order.set(&moved(&DEFAULT_ORDER, 6, 0));
+        source.order.set_layout(&moved(&Layout::default(), 6, 0));
         source.widths.reset();
+        assert!(!board_matches(&preset, &source));
+    }
+
+    #[test]
+    fn moving_an_effect_to_path_b_stops_the_preset_matching() {
+        use Pedal as P;
+        let source = BassPedalboardParams::default();
+        let layout: Layout = [P::Comp, P::Split, P::Drive, P::Oct, P::Merge, P::Eq, P::Delay].into();
+        source.order.set_layout(&layout);
+        let preset = capture("Split", &source);
+        assert!(board_matches(&preset, &source));
+        let mut on_b = layout;
+        on_b.path_b[2] = true;
+        source.order.set_layout(&on_b);
         assert!(!board_matches(&preset, &source));
     }
 }

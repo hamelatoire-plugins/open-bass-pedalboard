@@ -39,6 +39,7 @@ The board isn't a parameter (ADR 0013, ADR 0014): it's the `order` and `widths` 
 - **Extend `user_presets.rs` with a board field:** the cleanest file, but the module is copied unchanged across the family, so that is a family-wide decision. Not done here.
 - **Make the slots hidden parameters:** the board would then be automated, saved and undone like a knob. But the order is one atomic word on purpose (ADR 0013), and hidden parameters add permanent IDs for the order. Rejected.
 - **Chosen: the board as plain numbers in `values`,** under keys no parameter has. `board_slot_<slot>` holds the effect's index (`Pedal`'s number, ADR 0018) and `board_width_<effect index>` its relative width. The shared module carries these through unchanged, since it saves every value it's given and its load and match look only at parameters. The file stays the one `values` map the family reads.
+- **Paths (ADR 0019):** `board_path_<slot>` is 1 when that slot's effect is on path B and 0 when it's on path A. A preset saved before parallel paths has no path keys and loads as one path, like a session saved before them. The board is read through the same rules as a session's saved board (`chain::from_indices`), so a damaged board (an effect out of range, twice, or a path that isn't 0 or 1) leaves the board as it is (`a_split_board_comes_back_with_its_paths`, `a_preset_from_before_paths_loads_as_one_path`).
 
 The shared `PresetMenu` can't do the job because its Save captures and its load applies inside it, so the plugin never gets to add the board on save or set it on load. So `src/preset_menu.rs` has its own menu (the combo, Save with its replace prompt, Delete, Folder) over the same `Store`, `UserPreset`, `sanitize` and `default_dir`. The dialogs are a copy of the shared ones, not a change to them. If the family wants this everywhere, `PresetMenu` needs a hook for the extra values on save and on load; that's the family's call.
 
@@ -61,7 +62,7 @@ The name of the preset last loaded or saved is the `user-preset` persisted field
 
 ## Consequences
 
-- The keys `board_slot_` and `board_width_` and the field `user-preset` are saved in people's files and sessions: they're permanent, like the parameter IDs (ADR 0013). `no_parameter_id_is_a_board_key` keeps parameter IDs clear of them.
+- The keys `board_slot_`, `board_path_` and `board_width_` and the field `user-preset` are saved in people's files and sessions: they're permanent, like the parameter IDs (ADR 0013). `no_parameter_id_is_a_board_key` keeps parameter IDs clear of them.
 - New effects go at the end of `Pedal` (ADR 0018). Each gets its own `board_width_` key, and an old preset without that key loads the effect at the default width.
 - With parallel paths (ADR 0019), a preset has to hold the whole tree, with the same version as the saved board. Not built: the board here is the seven-slot chain.
 - A fix to `user_presets.rs` still has to be copied to every plugin. A fix to this menu's dialogs lives here only.
