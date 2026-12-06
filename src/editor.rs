@@ -1,6 +1,7 @@
 //! The window: the seven pedals as stompboxes on a board, wired by a cable from the input
 //! jack to the output jack in signal order, each with a live display of what it does.
 
+use crate::chain::{moved, Order, Pedal as Kind, DEFAULT_ORDER, PEDALS};
 use crate::dsp::Coeffs;
 use crate::pedals::{
     comp_gain_db, drive_curve, eq_band, drive_gain, filter_max_hz, filter_q, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
@@ -162,9 +163,17 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
         FontId::proportional(11.0),
         DIM,
     );
-    let on = [&p.comp.on, &p.oct.on, &p.drive.on, &p.filter.on, &p.chorus.on, &p.delay.on, &p.eq.on];
-    let colors = [COMP, OCT, DRIVE, FILTER, CHORUS, DELAY, EQ];
-    let count = on.iter().filter(|b| b.value()).count();
+    let order = p.order.get();
+    let on_of = |kind: Kind| match kind {
+        Kind::Comp => &p.comp.on,
+        Kind::Oct => &p.oct.on,
+        Kind::Drive => &p.drive.on,
+        Kind::Filter => &p.filter.on,
+        Kind::Chorus => &p.chorus.on,
+        Kind::Delay => &p.delay.on,
+        Kind::Eq => &p.eq.on,
+    };
+    let count = order.iter().filter(|&&k| on_of(k).value()).count();
     // A row of lights, one per pedal in chain order, and how many are on.
     let mut x = rect.right();
     let text = if count == 0 { "all pedals off".to_owned() } else { format!("{count} of 7 on") };
@@ -172,10 +181,21 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     x -= galley.size().x;
     painter.galley(Pos2::new(x, rect.center().y - galley.size().y / 2.0), galley, LABEL);
     x -= 14.0;
-    for (b, color) in on.iter().zip(colors).rev() {
+    for &kind in order.iter().rev() {
         let centre = Pos2::new(x - 5.0, rect.center().y);
-        painter.circle_filled(centre, 4.5, if b.value() { color } else { Color32::from_gray(48) });
+        painter.circle_filled(centre, 4.5, if on_of(kind).value() { pedal_color(kind) } else { Color32::from_gray(48) });
         x -= 14.0;
+    }
+    if order != DEFAULT_ORDER {
+        let button = Rect::from_min_max(Pos2::new(x - 108.0, rect.center().y - 10.0), Pos2::new(x - 8.0, rect.center().y + 10.0));
+        let text = egui::RichText::new("RESET ORDER").size(10.0).color(TEXT);
+        if ui
+            .put(button, egui::Button::new(text).fill(Color32::from_gray(40)))
+            .on_hover_text("Put the pedals back in their usual order: compressor, octaver, overdrive, envelope filter, chorus, delay, EQ")
+            .clicked()
+        {
+            p.order.set(&DEFAULT_ORDER);
+        }
     }
 }
 
@@ -202,18 +222,19 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
         let w = (board.width() - gap * (n - 1) as f32) / n as f32;
         Rect::from_min_size(Pos2::new(board.left() + i as f32 * (w + gap), board.top() + r as f32 * (row_h + row_gap)), Vec2::new(w, row_h))
     };
-    let pedals: [Rect; 7] = [row(0, 0, 4), row(0, 1, 4), row(0, 2, 4), row(0, 3, 4), row(1, 0, 3), row(1, 1, 3), row(1, 2, 3)];
+    // The slots on the board, in signal order: four along the top, three along the bottom.
+    let slots: [Rect; PEDALS] = [row(0, 0, 4), row(0, 1, 4), row(0, 2, 4), row(0, 3, 4), row(1, 0, 3), row(1, 1, 3), row(1, 2, 3)];
 
     // The cable goes under everything, in signal order.
     let jack_y = |r: Rect| r.top() + 62.0;
-    let y1 = jack_y(pedals[0]);
-    let y2 = jack_y(pedals[4]);
+    let y1 = jack_y(slots[0]);
+    let y2 = jack_y(slots[4]);
     let mut route = vec![Pos2::new(in_rect.right(), y1)];
-    for (i, r) in pedals.iter().enumerate() {
+    for (i, r) in slots.iter().enumerate() {
         if i == 4 {
-            let turn_right = pedals[3].right() + gap / 2.0;
+            let turn_right = slots[3].right() + gap / 2.0;
             let turn_left = board.left() - gap / 2.0;
-            let mid = pedals[0].bottom() + row_gap / 2.0;
+            let mid = slots[0].bottom() + row_gap / 2.0;
             route.extend([Pos2::new(turn_right, y1), Pos2::new(turn_right, mid), Pos2::new(turn_left, mid), Pos2::new(turn_left, y2)]);
         }
         route.push(Pos2::new(r.left(), jack_y(*r)));
@@ -226,80 +247,161 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, y1, true);
     io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, y2, false);
 
-    // 1. Compressor
-    let r = pedals[0];
-    let display = pedal(ui, setter, r, &Pedal { number: 1, name: "COMPRESSOR", color: COMP, on: &p.comp.on, hover: "Evens out loud and soft notes" });
-    knobs(ui, setter, r, COMP, &[
-        Knob::new(&p.comp.input, "INPUT", "Gain into the compressor. The threshold is fixed, so more input means more squeeze", p.comp.input.preview_normalized(0.0)),
-        Knob::new(&p.comp.attack, "ATTACK", "How fast it clamps down. Slower lets the start of each note through for more punch", 0.0).short("ATK"),
-        Knob::new(&p.comp.release, "RELEASE", "How fast it lets go after the note gets quieter", 0.0).short("REL"),
-        Knob::new(&p.comp.output, "OUTPUT", "The level out of the compressor. Raise it to make up what the compression takes off", p.comp.output.preview_normalized(0.0)).short("OUT"),
-    ]);
-    comp_display(ui, display, p, shared);
-    let ratio = p.comp.ratio.value();
-    if footer_switch(ui, display, &p.comp.ratio.to_string(), p.comp.on.value(), "Ratio: 4:1 is gentle, 20:1 is close to a limiter. Click for the next one") {
-        let next = RatioParam::from_index((ratio as usize + 1) % RatioParam::variants().len());
-        set(setter, &p.comp.ratio, next);
+    let order = p.order.get();
+    for (slot, (&kind, &rect)) in order.iter().zip(&slots).enumerate() {
+        draw_pedal(ui, setter, kind, rect, slot + 1, p, shared);
     }
+    reorder(ui, p, &order, &slots);
+}
 
-    // 2. Octaver
-    let r = pedals[1];
-    let display = pedal(ui, setter, r, &Pedal { number: 2, name: "OCTAVER", color: OCT, on: &p.oct.on, hover: "Adds notes one octave up and one or two octaves down. Best on one note at a time" });
-    knobs(ui, setter, r, OCT, &[
-        Knob::new(&p.oct.dry, "DIRECT", "The level of the original note", 0.0),
-        Knob::new(&p.oct.up, "+1 OCT", "The level of the note an octave above", 0.0),
-        Knob::new(&p.oct.sub, "-1 OCT", "The level of the note an octave below", 0.0),
-        Knob::new(&p.oct.sub2, "-2 OCT", "The level of the note two octaves below, for synth-like depth", 0.0),
-    ]);
-    octave_display(ui, display, p);
+/// Dragging a pedal by its name strip moves it to the slot it's dropped on, and the pedals
+/// between shift over by one (ADR 0013).
+fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[Rect; PEDALS]) {
+    let drag_id = ui.scope_id().with("reorder");
+    let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    for (slot, rect) in slots.iter().enumerate() {
+        // The name strip, short of the light.
+        let strip = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 30.0, rect.top() + 34.0));
+        let response = ui
+            .interact(strip, ui.scope_id().with(("strip", slot)), Sense::drag())
+            .on_hover_text("Drag to move this pedal along the chain")
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        if response.drag_started() {
+            dragging = Some(slot);
+        }
+        if response.drag_stopped() && dragging == Some(slot) {
+            if let Some(to) = pointer.and_then(|pos| slots.iter().position(|r| r.contains(pos))) {
+                if to != slot {
+                    p.order.set(&moved(order, slot, to));
+                }
+            }
+            dragging = None;
+        }
+    }
+    ui.data_mut(|d| match dragging {
+        Some(slot) => {
+            d.insert_temp(drag_id, slot);
+        }
+        None => d.remove::<usize>(drag_id),
+    });
 
-    // 3. Overdrive
-    let r = pedals[2];
-    let display = pedal(ui, setter, r, &Pedal { number: 3, name: "OVERDRIVE", color: DRIVE, on: &p.drive.on, hover: "Warm tube-like distortion" });
-    let zero = p.drive.level.preview_normalized(0.0);
-    knobs(ui, setter, r, DRIVE, &[
-        Knob::new(&p.drive.drive, "DRIVE", "How hard the signal is pushed into distortion", 0.0),
-        Knob::new(&p.drive.tone, "TONE", "Darker to brighter. Turn it down to tame the fizz", 0.0),
-        Knob::new(&p.drive.blend, "BLEND", "Clean bass mixed in beside the drive, so the low end stays solid", 0.0),
-        Knob::new(&p.drive.level, "LEVEL", "The level of the distorted signal", zero),
-    ]);
-    drive_display(ui, display, p);
+    // While dragging: the pedal being moved dims, the slot it would land in lights up, and its
+    // name follows the pointer.
+    let (Some(from), Some(pos)) = (dragging, pointer) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, drag_id));
+    let color = pedal_color(order[from]);
+    painter.rect_filled(slots[from], 12.0, Color32::from_black_alpha(140));
+    if let Some(to) = slots.iter().position(|r| r.contains(pos)) {
+        if to != from {
+            painter.rect_stroke(slots[to].expand(3.0), 14.0, Stroke::new(3.0, color), StrokeKind::Outside);
+        }
+    }
+    let label = painter.layout_no_wrap(pedal_name(order[from]).to_owned(), FontId::proportional(13.0), Color32::BLACK);
+    let chip = Rect::from_min_size(pos + Vec2::new(12.0, 8.0), label.size() + Vec2::new(16.0, 8.0));
+    painter.rect_filled(chip, 6.0, color);
+    painter.galley(chip.min + Vec2::new(8.0, 4.0), label, Color32::BLACK);
+}
 
-    // 4. Envelope filter
-    let r = pedals[3];
-    let display = pedal(ui, setter, r, &Pedal { number: 4, name: "ENV FILTER", color: FILTER, on: &p.filter.on, hover: "A filter that opens and closes with how hard you play (auto-wah)" });
-    knobs(ui, setter, r, FILTER, &[
-        Knob::new(&p.filter.sens, "SENS", "How much of your playing strength moves the filter", 0.0),
-        Knob::new(&p.filter.range, "RANGE", "How high the filter opens", 0.0),
-        Knob::new(&p.filter.res, "RES", "The peak at the cutoff: the quacky vowel sound", 0.0),
-        Knob::new(&p.filter.mix, "MIX", "Filtered against the clean bass", 0.0),
-    ]);
-    filter_display(ui, setter, display, p, shared);
+fn pedal_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Comp => "COMPRESSOR",
+        Kind::Oct => "OCTAVER",
+        Kind::Drive => "OVERDRIVE",
+        Kind::Filter => "ENV FILTER",
+        Kind::Chorus => "CHORUS",
+        Kind::Delay => "DELAY",
+        Kind::Eq => "GRAPHIC EQ",
+    }
+}
 
-    // 5. Chorus
-    let r = pedals[4];
-    let display = pedal(ui, setter, r, &Pedal { number: 5, name: "CHORUS", color: CHORUS, on: &p.chorus.on, hover: "Thickens the note. The lows stay out of the chorus, so the bass stays solid" });
-    knobs(ui, setter, r, CHORUS, &[
-        Knob::new(&p.chorus.rate, "RATE", "The speed of the sweep", 0.0),
-        Knob::new(&p.chorus.depth, "DEPTH", "How far the pitch wobbles", 0.0),
-        Knob::new(&p.chorus.mix, "MIX", "The level of the chorus", 0.0),
-    ]);
-    chorus_display(ui, display, p, shared);
+fn pedal_color(kind: Kind) -> Color32 {
+    match kind {
+        Kind::Comp => COMP,
+        Kind::Oct => OCT,
+        Kind::Drive => DRIVE,
+        Kind::Filter => FILTER,
+        Kind::Chorus => CHORUS,
+        Kind::Delay => DELAY,
+        Kind::Eq => EQ,
+    }
+}
 
-    // 6. Delay
-    let r = pedals[5];
-    let display = pedal(ui, setter, r, &Pedal { number: 6, name: "DELAY", color: DELAY, on: &p.delay.on, hover: "Echoes. Each repeat is a little darker" });
-    knobs(ui, setter, r, DELAY, &[
-        Knob::new(&p.delay.time, "TIME", "The time between echoes", 0.0),
-        Knob::new(&p.delay.feedback, "REPEATS", "How many times the echo repeats", 0.0),
-        Knob::new(&p.delay.mix, "MIX", "The level of the echoes", 0.0),
-    ]);
-    delay_display(ui, display, p);
-
-    // 7. EQ
-    let r = pedals[6];
-    pedal(ui, setter, r, &Pedal { number: 7, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
-    eq_panel(ui, setter, r, p);
+/// One pedal, in the slot `r`, numbered by its place in the chain.
+fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, number: usize, p: &BassPedalboardParams, shared: &Shared) {
+    match kind {
+        Kind::Comp => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "COMPRESSOR", color: COMP, on: &p.comp.on, hover: "Evens out loud and soft notes" });
+        knobs(ui, setter, r, COMP, &[
+            Knob::new(&p.comp.input, "INPUT", "Gain into the compressor. The threshold is fixed, so more input means more squeeze", p.comp.input.preview_normalized(0.0)),
+            Knob::new(&p.comp.attack, "ATTACK", "How fast it clamps down. Slower lets the start of each note through for more punch", 0.0).short("ATK"),
+            Knob::new(&p.comp.release, "RELEASE", "How fast it lets go after the note gets quieter", 0.0).short("REL"),
+            Knob::new(&p.comp.output, "OUTPUT", "The level out of the compressor. Raise it to make up what the compression takes off", p.comp.output.preview_normalized(0.0)).short("OUT"),
+        ]);
+        comp_display(ui, display, p, shared);
+        let ratio = p.comp.ratio.value();
+        if footer_switch(ui, display, &p.comp.ratio.to_string(), p.comp.on.value(), "Ratio: 4:1 is gentle, 20:1 is close to a limiter. Click for the next one") {
+            let next = RatioParam::from_index((ratio as usize + 1) % RatioParam::variants().len());
+            set(setter, &p.comp.ratio, next);
+        }
+        }
+        Kind::Oct => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "OCTAVER", color: OCT, on: &p.oct.on, hover: "Adds notes one octave up and one or two octaves down. Best on one note at a time" });
+        knobs(ui, setter, r, OCT, &[
+            Knob::new(&p.oct.dry, "DIRECT", "The level of the original note", 0.0),
+            Knob::new(&p.oct.up, "+1 OCT", "The level of the note an octave above", 0.0),
+            Knob::new(&p.oct.sub, "-1 OCT", "The level of the note an octave below", 0.0),
+            Knob::new(&p.oct.sub2, "-2 OCT", "The level of the note two octaves below, for synth-like depth", 0.0),
+        ]);
+        octave_display(ui, display, p);
+        }
+        Kind::Drive => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "OVERDRIVE", color: DRIVE, on: &p.drive.on, hover: "Warm tube-like distortion" });
+        let zero = p.drive.level.preview_normalized(0.0);
+        knobs(ui, setter, r, DRIVE, &[
+            Knob::new(&p.drive.drive, "DRIVE", "How hard the signal is pushed into distortion", 0.0),
+            Knob::new(&p.drive.tone, "TONE", "Darker to brighter. Turn it down to tame the fizz", 0.0),
+            Knob::new(&p.drive.blend, "BLEND", "Clean bass mixed in beside the drive, so the low end stays solid", 0.0),
+            Knob::new(&p.drive.level, "LEVEL", "The level of the distorted signal", zero),
+        ]);
+        drive_display(ui, display, p);
+        }
+        Kind::Filter => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "ENV FILTER", color: FILTER, on: &p.filter.on, hover: "A filter that opens and closes with how hard you play (auto-wah)" });
+        knobs(ui, setter, r, FILTER, &[
+            Knob::new(&p.filter.sens, "SENS", "How much of your playing strength moves the filter", 0.0),
+            Knob::new(&p.filter.range, "RANGE", "How high the filter opens", 0.0),
+            Knob::new(&p.filter.res, "RES", "The peak at the cutoff: the quacky vowel sound", 0.0),
+            Knob::new(&p.filter.mix, "MIX", "Filtered against the clean bass", 0.0),
+        ]);
+        filter_display(ui, setter, display, p, shared);
+        }
+        Kind::Chorus => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "CHORUS", color: CHORUS, on: &p.chorus.on, hover: "Thickens the note. The lows stay out of the chorus, so the bass stays solid" });
+        knobs(ui, setter, r, CHORUS, &[
+            Knob::new(&p.chorus.rate, "RATE", "The speed of the sweep", 0.0),
+            Knob::new(&p.chorus.depth, "DEPTH", "How far the pitch wobbles", 0.0),
+            Knob::new(&p.chorus.mix, "MIX", "The level of the chorus", 0.0),
+        ]);
+        chorus_display(ui, display, p, shared);
+        }
+        Kind::Delay => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "DELAY", color: DELAY, on: &p.delay.on, hover: "Echoes. Each repeat is a little darker" });
+        knobs(ui, setter, r, DELAY, &[
+            Knob::new(&p.delay.time, "TIME", "The time between echoes", 0.0),
+            Knob::new(&p.delay.feedback, "REPEATS", "How many times the echo repeats", 0.0),
+            Knob::new(&p.delay.mix, "MIX", "The level of the echoes", 0.0),
+        ]);
+        delay_display(ui, display, p);
+        }
+        Kind::Eq => {
+        pedal(ui, setter, r, &Pedal { number, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
+        eq_panel(ui, setter, r, p);
+        }
+    }
 }
 
 /// A patch cable along `points`, with an arrow where it plugs in.
@@ -686,7 +788,11 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
     let level_gap = 6.0;
     let column_w = (panel.width() - scale_w - level_gap - 4.0) / columns as f32;
     let column_x = |i: usize| panel.left() + scale_w + column_w * (i as f32 + 0.5) + if i == EQ_BANDS { level_gap } else { 0.0 };
-    let track = Rect::from_min_max(Pos2::new(panel.left(), panel.top() + 26.0), Pos2::new(panel.right(), panel.bottom() - 22.0));
+    // In a narrow slot the band names go on two staggered lines, and each value only shows
+    // while its slider is under the pointer.
+    let narrow = column_w < 22.0;
+    let track_top = panel.top() + if narrow { 36.0 } else { 26.0 };
+    let track = Rect::from_min_max(Pos2::new(panel.left(), track_top), Pos2::new(panel.right(), panel.bottom() - 22.0));
     let y_of = |db: f32| track.center().y - (db / EQ_RANGE_DB).clamp(-1.0, 1.0) * track.height() * 0.5;
 
     // The dB scale and the lines across.
@@ -719,19 +825,21 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
     const NAMES: [&str; EQ_BANDS] = ["50", "120", "400", "500", "800", "4.5k", "10k"];
     let mut sliders: Vec<(&FloatParam, &str, String)> =
         p.eq.bands().into_iter().zip(NAMES).map(|(b, n)| (b, n, format!("{n} Hz"))).collect();
-    sliders.push((&p.eq.level, "LEVEL", "The level after the EQ".to_owned()));
+    sliders.push((&p.eq.level, if narrow { "LVL" } else { "LEVEL" }, "The level after the EQ".to_owned()));
     for (i, (param, name, hover)) in sliders.into_iter().enumerate() {
         let x = column_x(i);
-        let label_size = if column_w < 26.0 { 9.0 } else { 10.0 };
-        ui.painter().text(Pos2::new(x, panel.top() + 6.0), Align2::CENTER_TOP, name, FontId::proportional(label_size), if i == EQ_BANDS { TEXT } else { LABEL });
+        let label_size = if narrow { 9.0 } else if column_w < 26.0 { 9.0 } else { 10.0 };
+        let label_y = panel.top() + 6.0 + if narrow && i % 2 == 1 && i < EQ_BANDS { 12.0 } else { 0.0 };
+        ui.painter().text(Pos2::new(x, label_y), Align2::CENTER_TOP, name, FontId::proportional(label_size), if i == EQ_BANDS { TEXT } else { LABEL });
         let column = Rect::from_min_max(Pos2::new(x - column_w * 0.5, track.top()), Pos2::new(x + column_w * 0.5, track.bottom()));
-        slider(ui, setter, param, &hover, column, y_of, color);
+        slider(ui, setter, param, &hover, column, y_of, color, !narrow);
     }
 }
 
 /// A vertical fader with a cream cap. Drag it up or down (Shift for fine steps), double-click
 /// to reset it.
-fn slider(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, hover: &str, column: Rect, y_of: impl Fn(f32) -> f32, color: Color32) {
+#[allow(clippy::too_many_arguments)]
+fn slider(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, hover: &str, column: Rect, y_of: impl Fn(f32) -> f32, color: Color32, always_show_value: bool) {
     let id = ui.scope_id().with(param.name());
     let response = ui.interact(column, id, Sense::click_and_drag()).on_hover_text(format!("{hover}: {param}"));
     if response.double_clicked() {
@@ -770,6 +878,9 @@ fn slider(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, hover: &s
     painter.rect_filled(cap.translate(Vec2::new(0.0, 2.0)), 4.0, Color32::from_black_alpha(140));
     painter.rect_filled(cap, 4.0, if active { Color32::from_rgb(252, 248, 232) } else { Color32::from_rgb(228, 222, 200) });
     painter.line_segment([Pos2::new(cap.left() + 2.0, y), Pos2::new(cap.right() - 2.0, y)], Stroke::new(1.5, Color32::from_gray(70)));
+    if !always_show_value && !active {
+        return;
+    }
     let text = if value.abs() >= 10.0 { format!("{value:+.0}") } else if value == 0.0 { "0".to_owned() } else { format!("{value:+.1}") };
     painter.text(Pos2::new(x, column.bottom() + 6.0), Align2::CENTER_TOP, text, FontId::proportional(9.0), if value == 0.0 { DIM } else { LABEL });
 }
