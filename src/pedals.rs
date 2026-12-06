@@ -35,21 +35,33 @@ pub struct OctSettings {
 pub struct DriveSettings {
     pub on: bool,
     pub drive: f32,
-    pub tone: f32,
-    /// How much clean bass runs beside the distortion, 0 to 1.
+    /// How much clean bass runs beside the drive, 0 to 1.
     pub blend: f32,
     pub level_db: f32,
+    pub bass_db: f32,
+    pub mid_db: f32,
+    pub treble_db: f32,
+    pub presence_db: f32,
+    /// The Mid band at 1 kHz instead of 500 Hz.
+    pub mid_high: bool,
+    /// The Bass band at 40 Hz instead of 80 Hz.
+    pub bass_low: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilterSettings {
     pub on: bool,
     pub sens: f32,
-    pub range: f32,
+    /// Resonance, shown as Q.
     pub res: f32,
     /// The filter closes as you play harder, instead of opening.
     pub down: bool,
-    pub mix: f32,
+    /// The level of the unfiltered bass, 0 to 1.
+    pub dry: f32,
+    /// The level of the filtered bass, 0 to 1.
+    pub fx: f32,
+    /// How long the filter takes to close after a note, in ms.
+    pub decay_ms: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,7 +69,10 @@ pub struct ChorusSettings {
     pub on: bool,
     pub rate_hz: f32,
     pub depth: f32,
+    /// The effect level.
     pub mix: f32,
+    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat.
+    pub low_filter: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,9 +111,9 @@ impl Default for Settings {
             output_db: 0.0,
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
-            drive: DriveSettings { on: false, drive: 0.4, tone: 0.5, blend: 0.35, level_db: 0.0 },
-            filter: FilterSettings { on: false, sens: 0.5, range: 0.5, res: 0.4, down: false, mix: 0.8 },
-            chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4 },
+            drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
+            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0 },
+            chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
         }
@@ -189,9 +204,33 @@ pub fn drive_curve(x: f32) -> f32 {
     (x + 0.15).tanh() - 0.15f32.tanh()
 }
 
-/// The highest cutoff the envelope filter reaches for a Range setting, in Hz.
-pub fn filter_max_hz(range: f32) -> f32 {
-    500.0 * 8f32.powf(range)
+/// The highest cutoff the envelope filter reaches, in Hz (ADR 0015).
+pub const FILTER_MAX_HZ: f32 = 1_400.0;
+
+/// The chorus's low cut for a Low Filter setting, in Hz: 500 Hz at Cut down to 20 Hz (flat).
+pub fn chorus_low_cut_hz(low_filter: f32) -> f32 {
+    500.0 * (20.0f32 / 500.0).powf(low_filter.clamp(0.0, 1.0))
+}
+
+/// The amp drive's tone stack (ADR 0016).
+pub const DRIVE_CAB_HZ: f32 = 6_000.0;
+pub const DRIVE_TREBLE_HZ: f32 = 2_500.0;
+pub const DRIVE_PRESENCE_HZ: f32 = 5_000.0;
+pub fn drive_bass_hz(bass_low: bool) -> f32 {
+    if bass_low { 40.0 } else { 80.0 }
+}
+pub fn drive_mid_hz(mid_high: bool) -> f32 {
+    if mid_high { 1_000.0 } else { 500.0 }
+}
+
+/// The amp drive's four tone filters, in order: bass shelf, mid peak, treble shelf, presence.
+pub fn drive_tone_stack(sample_rate: f32, s: &DriveSettings) -> [Coeffs; 4] {
+    [
+        Coeffs::low_shelf(sample_rate, drive_bass_hz(s.bass_low), s.bass_db),
+        Coeffs::peaking(sample_rate, drive_mid_hz(s.mid_high), 0.9, s.mid_db),
+        Coeffs::high_shelf(sample_rate, DRIVE_TREBLE_HZ, s.treble_db),
+        Coeffs::peaking(sample_rate, DRIVE_PRESENCE_HZ, 0.7, s.presence_db),
+    ]
 }
 
 /// The envelope filter's Q for a Resonance setting.
@@ -306,10 +345,13 @@ impl Octaver {
 
 // ------------------------------------------------------------------ overdrive
 
+/// An amp-style drive: gain into a soft clipper, a fixed speaker-like low-pass, then bass, mid,
+/// treble and presence, with clean bass blended beside it (ADR 0016).
 #[derive(Clone, Copy)]
 struct DriveChannel {
     pre: Biquad,
-    tone: Biquad,
+    cab: Biquad,
+    tone: [Biquad; 4],
 }
 
 struct Overdrive {
@@ -322,7 +364,11 @@ struct Overdrive {
 
 impl Overdrive {
     fn new(sr: f32) -> Self {
-        let c = DriveChannel { pre: Biquad::new(Coeffs::highpass(sr, 30.0, 0.707)), tone: Biquad::new(Coeffs::lowpass(sr, 3000.0, 0.707)) };
+        let c = DriveChannel {
+            pre: Biquad::new(Coeffs::highpass(sr, 30.0, 0.707)),
+            cab: Biquad::new(Coeffs::lowpass(sr, DRIVE_CAB_HZ, 0.707)),
+            tone: [Biquad::new(Coeffs::PASS); 4],
+        };
         Self { fade: Fade::new(false, sr), channels: [c; MAX_CHANNELS], gain: 4.0, blend: 0.0, level: 1.0 }
     }
 
@@ -331,9 +377,11 @@ impl Overdrive {
         self.gain = drive_gain(s.drive);
         self.blend = s.blend;
         self.level = db_to_gain(s.level_db) * 0.7;
-        let tone = Coeffs::lowpass(sr, 900.0 * 9f32.powf(s.tone), 0.707);
+        let stack = drive_tone_stack(sr, s);
         for c in &mut self.channels {
-            c.tone.set(tone);
+            for (b, coeffs) in c.tone.iter_mut().zip(stack) {
+                b.set(coeffs);
+            }
         }
     }
 
@@ -344,8 +392,9 @@ impl Overdrive {
         }
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             // The bias in the curve leaves DC; the high-pass removes it.
-            let hot = c.pre.process(drive_curve(*x * self.gain));
-            let wet = c.tone.process(hot) * self.level + *x * self.blend;
+            let hot = c.cab.process(c.pre.process(drive_curve(*x * self.gain)));
+            let toned = c.tone.iter_mut().fold(hot, |v, b| b.process(v));
+            let wet = toned * self.level + *x * self.blend;
             *x += (wet - *x) * fade;
         }
     }
@@ -353,7 +402,10 @@ impl Overdrive {
     fn reset(&mut self) {
         for c in &mut self.channels {
             c.pre.reset();
-            c.tone.reset();
+            c.cab.reset();
+            for b in &mut c.tone {
+                b.reset();
+            }
         }
     }
 }
@@ -368,10 +420,10 @@ struct EnvelopeFilter {
     attack: f32,
     release: f32,
     sens: f32,
-    f_max: f32,
     q: f32,
     down: bool,
-    mix: f32,
+    dry: f32,
+    fx: f32,
     /// The cutoff at the last sample, in Hz.
     cutoff: f32,
 }
@@ -388,10 +440,10 @@ impl EnvelopeFilter {
             attack: one_pole(sr, 0.004),
             release: one_pole(sr, 0.12),
             sens: 10.0,
-            f_max: 1500.0,
             q: 2.0,
             down: false,
-            mix: 1.0,
+            dry: 0.0,
+            fx: 1.0,
             cutoff: FILTER_MIN_HZ,
         }
     }
@@ -399,10 +451,11 @@ impl EnvelopeFilter {
     fn set(&mut self, s: &FilterSettings) {
         self.fade.set(s.on);
         self.sens = 2.0 + s.sens * 40.0;
-        self.f_max = filter_max_hz(s.range);
         self.q = filter_q(s.res);
         self.down = s.down;
-        self.mix = s.mix;
+        self.dry = s.dry;
+        self.fx = s.fx;
+        self.release = one_pole(self.sr, s.decay_ms * 0.001);
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -417,12 +470,12 @@ impl EnvelopeFilter {
         if self.down {
             e = 1.0 - e;
         }
-        self.cutoff = FILTER_MIN_HZ * (self.f_max / FILTER_MIN_HZ).max(1.0).powf(e);
+        self.cutoff = FILTER_MIN_HZ * (FILTER_MAX_HZ / FILTER_MIN_HZ).powf(e);
         // A resonant low-pass gets loud at its peak; hold it back as the resonance rises.
         let comp = 1.0 / self.q.sqrt().max(1.0);
         for (x, f) in frame[..n].iter_mut().zip(&mut self.filters) {
             let wet = f.lowpass(*x, self.sr, self.cutoff, self.q) * comp;
-            let out = *x + (wet - *x) * self.mix;
+            let out = *x * self.dry + wet * self.fx;
             *x += (out - *x) * fade;
         }
     }
@@ -470,6 +523,10 @@ impl Chorus {
 
     fn set(&mut self, s: &ChorusSettings) {
         self.fade.set(s.on);
+        let low_cut = Coeffs::highpass(self.sr, chorus_low_cut_hz(s.low_filter), 0.707);
+        for h in &mut self.highpass {
+            h.set(low_cut);
+        }
         self.rate_hz = s.rate_hz;
         self.depth_ms = s.depth * CHORUS_MAX_DEPTH_MS;
         self.mix = s.mix;
@@ -984,6 +1041,89 @@ mod tests {
         assert!(loud > quiet * 3.0, "{quiet} {loud}");
     }
 
+    /// The level out of the board for a steady sine at `freq`, after it settles.
+    fn steady_level(s: &Settings, freq: f32, amp: f32) -> f32 {
+        let mut board = Board::new(SR);
+        board.set_block(s);
+        let out: Vec<f32> = (0..48_000)
+            .map(|i| {
+                let mut x = [amp * (TAU * freq * i as f32 / SR).sin()];
+                board.process(&mut x);
+                x[0]
+            })
+            .collect();
+        rms(&out[24_000..])
+    }
+
+    #[test]
+    fn chorus_low_filter_keeps_the_lows_out_or_lets_them_in() {
+        // Only the chorus's wet path is filtered; compare what the chorus adds at 50 Hz.
+        let mut s = Settings::default();
+        s.chorus.on = true;
+        s.chorus.mix = 1.0;
+        s.chorus.depth = 0.0;
+        s.chorus.low_filter = 0.0;
+        // At 1/14 ms the 14 ms-late copy is back in phase, so it adds to the note.
+        let freq = 1_000.0 / CHORUS_CENTRE_MS;
+        let cut = steady_level(&s, freq, 0.1);
+        s.chorus.low_filter = 1.0;
+        let flat = steady_level(&s, freq, 0.1);
+        let dry = 0.1 / 2f32.sqrt();
+        assert!(flat > dry * 1.3, "{flat} {dry}");
+        assert!(cut < dry * 1.1, "{cut} {dry}");
+        assert!((chorus_low_cut_hz(1.0) - 20.0).abs() < 1e-3 && (chorus_low_cut_hz(0.0) - 500.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn filter_dry_and_fx_levels_and_decay() {
+        let mut s = Settings::default();
+        s.filter.on = true;
+        s.filter.fx = 0.0;
+        s.filter.dry = 1.0;
+        // FX off and Dry up is the bass unchanged.
+        assert!((steady_level(&s, 100.0, 0.1) / (0.1 / 2f32.sqrt()) - 1.0).abs() < 0.01);
+        // A longer Decay keeps the filter open longer after a note stops.
+        let open_after = |decay_ms: f32| {
+            let mut s = Settings::default();
+            s.filter.on = true;
+            s.filter.sens = 0.0;
+            s.filter.decay_ms = decay_ms;
+            let mut board = Board::new(SR);
+            board.set_block(&s);
+            for i in 0..9_600 {
+                board.process(&mut [0.8 * (TAU * 110.0 * i as f32 / SR).sin()]);
+            }
+            for _ in 0..4_800 {
+                board.process(&mut [0.0]);
+            }
+            board.readout().filter_cutoff_hz
+        };
+        assert!(open_after(800.0) > open_after(40.0) * 2.0, "{} {}", open_after(800.0), open_after(40.0));
+    }
+
+    #[test]
+    fn amp_drive_tone_stack_moves_its_bands() {
+        let d = Settings::default().drive;
+        let at = |s: DriveSettings, band: usize, f: f32| drive_tone_stack(SR, &s)[band].magnitude_db(SR, f);
+        // Bass at 80 Hz: most of a 12 dB boost well below it; the 40 Hz shift gives less at 100 Hz.
+        assert!(at(DriveSettings { bass_db: 12.0, ..d }, 0, 25.0) > 10.0);
+        assert!(at(DriveSettings { bass_db: 12.0, bass_low: true, ..d }, 0, 100.0) < at(DriveSettings { bass_db: 12.0, ..d }, 0, 100.0) - 2.0);
+        // Mid at 500 Hz or 1 kHz.
+        assert!((at(DriveSettings { mid_db: 9.0, ..d }, 1, 500.0) - 9.0).abs() < 0.2);
+        assert!((at(DriveSettings { mid_db: 9.0, mid_high: true, ..d }, 1, 1_000.0) - 9.0).abs() < 0.2);
+        // Treble and presence lift the highs.
+        assert!(at(DriveSettings { treble_db: 9.0, ..d }, 2, 10_000.0) > 8.0);
+        assert!((at(DriveSettings { presence_db: 9.0, ..d }, 3, DRIVE_PRESENCE_HZ) - 9.0).abs() < 0.2);
+        // And through the pedal, a bass boost makes a low note louder.
+        let mut s = Settings::default();
+        s.drive.on = true;
+        s.drive.drive = 0.0;
+        s.drive.blend = 0.0;
+        let flat = steady_level(&s, 30.0, 0.05);
+        s.drive.bass_db = 12.0;
+        assert!(steady_level(&s, 30.0, 0.05) > flat * 2.5);
+    }
+
     #[test]
     fn delay_echoes_after_its_time() {
         let mut s = Settings::default();
@@ -1139,7 +1279,10 @@ mod tests {
         s.drive.drive = 1.0;
         s.filter.res = 1.0;
         s.filter.sens = 1.0;
-        s.filter.range = 1.0;
+        s.filter.decay_ms = 20.0;
+        s.drive.bass_db = 12.0;
+        s.drive.presence_db = 12.0;
+        s.chorus.low_filter = 1.0;
         s.delay.feedback = 1.0;
         s.delay.mix = 1.0;
         s.chorus.depth = 1.0;
@@ -1157,7 +1300,8 @@ mod tests {
             board.process(&mut y);
             for v in y {
                 assert!(v.is_finite() && (v == 0.0 || v.abs() >= f32::MIN_POSITIVE), "{v:e} at {i}");
-                assert!(v.abs() < 100.0, "{v} at {i}");
+                // Every boost at its top stacks up to about 40 dB of gain: loud, but bounded.
+                assert!(v.abs() < 1_000.0, "{v} at {i}");
             }
         }
     }
