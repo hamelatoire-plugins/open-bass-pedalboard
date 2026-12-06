@@ -1,6 +1,6 @@
 # Open Bass Pedalboard
 
-A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: a compressor, octaver, overdrive, envelope filter, chorus, delay and EQ in a fixed chain, each with a footswitch and knobs, voiced to keep the low end. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
+A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: a compressor, octaver, overdrive, envelope filter, chorus, delay and EQ in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
 
 ## Commands
 
@@ -15,16 +15,18 @@ Check changes to the editor in a host or the standalone, since the tests only co
 ## Where things are
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
-- `src/pedals.rs`: the seven pedals and the `Board` that chains them (ADR 0003, ADR 0004). `Settings` holds the defaults every parameter takes.
+- `src/chain.rs`: the pedals' order, saved with the session as one atomic word (ADR 0013). `Pedal`'s numbers are saved: never renumber them.
+- `src/pedals.rs`: the seven pedals and the `Board` that runs them in the saved order (ADR 0003, ADR 0004, ADR 0013). `Settings` holds the defaults every parameter takes.
 - `src/lib.rs`: parameters, one nested group per pedal, and what the editor reads. `src/editor.rs`: the window: a stompbox per pedal with its knobs, footswitch and a display drawn from the same helpers the engine uses (`comp_gain_db`, `drive_curve`, `filter_q`, `eq_band`, `Coeffs::magnitude_db`), wired by a cable in signal order. Check it at the minimum size (900 x 600) too.
 - A new pedal or control goes into `Settings`, the pedal, `BassPedalboardParams`, the editor and `param_defaults_match_the_engine_defaults`.
 
 ## Rules the code depends on
 
 - **Real-time safe `process`:** allocate nothing in `process` and never lock on the audio thread. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
+- **The order is one atomic word:** the editor writes the whole order with `ChainOrder::set` and the board fades around a change (`changing_the_order_fades_instead_of_clicking`). Don't store it in pieces.
 - **Everything off is a bit-exact bypass, and nothing adds latency:** `every_pedal_off_is_a_bit_exact_bypass`, ADR 0003. Pedals start off.
 - **No NaNs or denormals out:** non-finite input is treated as silence and outputs are flushed (`nan_free_with_everything_on_at_extremes`).
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, enum variant `#[id]`s and nested `id_prefix`es. A replaced control keeps its id as a hidden, unused parameter so old sessions load (`the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden`, ADR 0010, ADR 0011). Hosts also save `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0008), the installer's `AppId` (ADR 0007) and the macOS package identifiers (ADR 0009). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, enum variant `#[id]`s, nested `id_prefix`es, the `order` persist key and `Pedal`'s numbers (ADR 0013). A replaced control keeps its id as a hidden, unused parameter so old sessions load (`the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden`, ADR 0010, ADR 0011). Hosts also save `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0008), the installer's `AppId` (ADR 0007) and the macOS package identifiers (ADR 0009). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests

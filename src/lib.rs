@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod editor;
+pub mod chain;
 pub mod dsp;
 pub mod pedals;
 
@@ -232,6 +233,9 @@ impl EqParams {
 
 #[derive(Params)]
 pub struct BassPedalboardParams {
+    /// The order of the pedals, saved with the session but not a parameter (ADR 0013).
+    #[persist = "order"]
+    pub order: chain::ChainOrder,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -257,6 +261,7 @@ impl Default for BassPedalboardParams {
         // One source for every default, so the engine's and the host's agree.
         let d = Settings::default();
         Self {
+            order: chain::ChainOrder::default(),
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             comp: CompParams {
@@ -448,6 +453,7 @@ impl Plugin for OpenBassPedalboard {
         context.set_latency_samples(0);
         let mut board = Board::new(buffer_config.sample_rate);
         board.set_block(&self.params.settings());
+        board.set_order(&self.params.order.get());
         self.board = Some(board);
         let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
         self.shared.channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
@@ -471,6 +477,7 @@ impl Plugin for OpenBassPedalboard {
         };
         let shared = &*self.shared;
         board.set_block(&self.params.settings());
+        board.set_order(&self.params.order.get());
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
@@ -552,6 +559,18 @@ mod tests {
     }
 
     #[test]
+    fn the_order_is_saved_with_the_session() {
+        let params = BassPedalboardParams::default();
+        params.order.set(&chain::moved(&chain::DEFAULT_ORDER, 6, 0));
+        let saved = params.serialize_fields();
+        assert!(saved.contains_key("order"), "{saved:?}");
+        let loaded = BassPedalboardParams::default();
+        assert_eq!(loaded.order.get(), chain::DEFAULT_ORDER);
+        loaded.deserialize_fields(&saved);
+        assert_eq!(loaded.order.get()[0], chain::Pedal::Eq);
+    }
+
+    #[test]
     fn processing_never_allocates() {
         let mut board = Board::new(48_000.0);
         let mut s = Settings::default();
@@ -562,8 +581,11 @@ mod tests {
         s.filter.on = true;
         s.oct.on = true;
         s.drive.on = true;
+        // `moved` allocates, but runs in the editor; the board only takes the result.
+        let order = chain::moved(&chain::DEFAULT_ORDER, 6, 0);
         nice_assert_no_alloc::assert_no_alloc(|| {
             board.set_block(&s);
+            board.set_order(&order);
             for i in 0..4_800 {
                 let mut x = [(i as f32 * 0.01).sin(), 0.0];
                 board.process(&mut x);

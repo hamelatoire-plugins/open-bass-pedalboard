@@ -9,7 +9,9 @@ GPL-3.0-or-later.
 
 ## The pedals
 
-The order is fixed, as on a real board ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
+This is the usual order, and a new instance starts in it ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
+**Drag a pedal by its name** to another slot to change the order; **Reset order** in the header puts it
+back. The order is saved with the session ([ADR 0013](docs/adr/0013-reorderable-pedals.md)).
 Every pedal starts off, and with all of them off the sound passes through unchanged.
 
 1. **Compressor**: Input, Attack, Release, Ratio (4:1, 8:1, 12:1, 20:1) and Output, with a

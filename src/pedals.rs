@@ -1,6 +1,7 @@
 //! The pedals and the board that chains them. Order is fixed, as on a real board:
 //! compressor, octaver, overdrive, envelope filter, chorus, delay, EQ (ADR 0003).
 
+use crate::chain::{Order, Pedal, DEFAULT_ORDER};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use std::f32::consts::TAU;
 
@@ -643,7 +644,17 @@ pub struct Board {
     chorus: Chorus,
     delay: Delay,
     eq: Eq,
+    /// The order the pedals run in, and the one to change to (ADR 0013).
+    order: Order,
+    next: Order,
+    /// The output's gain while the order changes: it fades out, the order swaps, and it fades
+    /// back in, so moving a pedal doesn't click. 1 otherwise.
+    swap_gain: f32,
+    swap_step: f32,
 }
+
+/// How long the output takes to fade out, and back in, when the order changes.
+pub const SWAP_FADE_MS: f32 = 5.0;
 
 impl Board {
     pub fn new(sample_rate: f32) -> Self {
@@ -658,6 +669,10 @@ impl Board {
             chorus: Chorus::new(sample_rate),
             delay: Delay::new(sample_rate),
             eq: Eq::new(sample_rate),
+            order: DEFAULT_ORDER,
+            next: DEFAULT_ORDER,
+            swap_gain: 1.0,
+            swap_step: 1.0 / (SWAP_FADE_MS * 0.001 * sample_rate),
         };
         board.set_block(&Settings::default());
         board
@@ -688,21 +703,57 @@ impl Board {
     }
 
     /// Runs one frame of `channels` (1 or 2) samples through the chain, in place.
+    /// Changes the order the pedals run in. With any pedal on, the output fades out, the
+    /// order swaps, and it fades back in; with every pedal off the order changes nothing, so
+    /// it swaps at once.
+    pub fn set_order(&mut self, order: &Order) {
+        self.next = *order;
+        if self.all_off() {
+            self.order = self.next;
+        }
+    }
+
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
+    fn all_off(&self) -> bool {
+        [&self.comp.fade, &self.oct.fade, &self.drive.fade, &self.filter.fade, &self.chorus.fade, &self.delay.fade, &self.eq.fade]
+            .iter()
+            .all(|f| f.off())
+    }
+
+    /// Runs one frame of `channels` (1 or 2) samples through the chain, in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         let n = samples.len().min(MAX_CHANNELS);
         let mut frame: Frame = [0.0; MAX_CHANNELS];
         for (f, s) in frame.iter_mut().zip(samples.iter()) {
             *f = if s.is_finite() { *s * self.input } else { 0.0 };
         }
-        self.comp.process(&mut frame, n);
-        self.oct.process(&mut frame, n);
-        self.drive.process(&mut frame, n);
-        self.filter.process(&mut frame, n);
-        self.chorus.process(&mut frame, n);
-        self.delay.process(&mut frame, n);
-        self.eq.process(&mut frame, n);
+        for pedal in self.order {
+            match pedal {
+                Pedal::Comp => self.comp.process(&mut frame, n),
+                Pedal::Oct => self.oct.process(&mut frame, n),
+                Pedal::Drive => self.drive.process(&mut frame, n),
+                Pedal::Filter => self.filter.process(&mut frame, n),
+                Pedal::Chorus => self.chorus.process(&mut frame, n),
+                Pedal::Delay => self.delay.process(&mut frame, n),
+                Pedal::Eq => self.eq.process(&mut frame, n),
+            }
+        }
+        // Fade out to a pending order change, swap, and fade back in.
+        if self.next != self.order {
+            self.swap_gain -= self.swap_step;
+            if self.swap_gain <= 0.0 {
+                self.swap_gain = 0.0;
+                self.order = self.next;
+            }
+        } else if self.swap_gain < 1.0 {
+            self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
+        }
+        let gain = self.output * self.swap_gain;
         for (s, f) in samples.iter_mut().zip(frame) {
-            *s = flush(f * self.output);
+            *s = flush(f * gain);
         }
     }
 
@@ -990,6 +1041,72 @@ mod tests {
         s.eq.level_db = 6.0;
         assert!((eq_gain_at(&s, 50.0) - (-15.0 + 6.0)).abs() < 0.3);
         assert!((eq_gain_at(&s, 2_000.0) - 6.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn the_order_changes_the_sound() {
+        use crate::chain::moved;
+        // Drive into the EQ's deep cut at 50 Hz isn't the same as the cut into the drive.
+        let mut s = Settings::default();
+        s.drive.on = true;
+        s.drive.drive = 0.8;
+        s.eq.on = true;
+        s.eq.bands_db[0] = -15.0;
+        let run_with = |order: &Order| {
+            let mut board = Board::new(SR);
+            board.set_block(&s);
+            board.set_order(order);
+            run(&mut board, 1.0, 55.0)
+        };
+        let normal = run_with(&DEFAULT_ORDER);
+        let eq_first = run_with(&moved(&DEFAULT_ORDER, 6, 0));
+        let diff: f32 = normal.iter().zip(&eq_first).map(|(a, b)| (a - b).abs()).sum::<f32>() / normal.len() as f32;
+        assert!(diff > 0.01, "{diff}");
+    }
+
+    #[test]
+    fn changing_the_order_fades_instead_of_clicking() {
+        use crate::chain::moved;
+        let mut s = Settings::default();
+        s.drive.on = true;
+        s.drive.drive = 0.8;
+        s.eq.on = true;
+        s.eq.bands_db[0] = -15.0;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        let mut prev = 0.0;
+        let mut worst = 0.0f32;
+        let mut quietest = f32::MAX;
+        for i in 0..48_000 {
+            if i == 20_000 {
+                board.set_order(&moved(&DEFAULT_ORDER, 6, 0));
+            }
+            let mut x = [0.3 * (TAU * 60.0 * i as f32 / SR).sin()];
+            board.process(&mut x);
+            worst = worst.max((x[0] - prev).abs());
+            prev = x[0];
+            if (20_000..20_000 + 480).contains(&i) {
+                quietest = quietest.min(x[0].abs());
+            }
+        }
+        assert!(worst < 0.1, "{worst}");
+        // It went through silence on the way, and ended up in the new order.
+        assert!(quietest < 1e-3, "{quietest}");
+        assert_eq!(board.order()[0], Pedal::Eq);
+    }
+
+    #[test]
+    fn with_every_pedal_off_the_order_swaps_at_once_and_stays_bit_exact() {
+        use crate::chain::moved;
+        let mut board = Board::new(SR);
+        board.set_order(&moved(&DEFAULT_ORDER, 6, 0));
+        assert_eq!(board.order()[0], Pedal::Eq);
+        for i in 0..2_000 {
+            let x = note(i, 55.0);
+            let mut y = [x, -x];
+            board.process(&mut y);
+            assert_eq!(y, [x, -x]);
+        }
     }
 
     #[test]

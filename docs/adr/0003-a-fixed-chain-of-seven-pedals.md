@@ -1,5 +1,5 @@
 ---
-status: accepted (built)
+status: accepted (built); the order is no longer fixed, see ADR 0013
 ---
 
 # A fixed chain of seven pedals
