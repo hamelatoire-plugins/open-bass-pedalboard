@@ -12,18 +12,21 @@ GPL-3.0-or-later.
 The order is fixed, as on a real board ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
 Every pedal starts off, and with all of them off the sound passes through unchanged.
 
-1. **Compressor**: Sustain, Level, and a gain-reduction readout.
-2. **Octaver**: a note one octave down (Octave) beside the original (Dry). Plays one note at a time.
+1. **Compressor**: Input, Attack, Release, Ratio (4:1, 8:1, 12:1, 20:1) and Output, with a
+   gain-reduction ladder of lights over its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md)).
+2. **Octaver**: Direct, +1 Oct, −1 Oct and −2 Oct levels. Plays one note at a time
+   ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md)).
 3. **Overdrive**: Drive, Tone, Level and a Blend knob that keeps clean bass beside the distortion.
 4. **Envelope filter**: a filter that opens (UP) or closes (DOWN) with how hard you play. Sens,
    Range, Res and Mix.
 5. **Chorus**: Rate, Depth and Mix. The lows stay out of the chorus.
 6. **Delay**: Time (up to 1 s), Repeats and Mix. Each repeat is darker.
-7. **EQ**: Bass (100 Hz), Mid (500 Hz) and Treble (3 kHz), up to 12 dB each way.
+7. **Graphic EQ**: seven sliders at 50, 120, 400, 500, 800 Hz, 4.5 and 10 kHz, ±15 dB each, and
+   a Level slider, with the response drawn behind them ([ADR 0010](docs/adr/0010-seven-band-graphic-eq.md)).
 
 Each pedal has a footswitch and a light, and a screen that shows what it does as you play: the
-compressor's curve and gain reduction, the octave under the note, the clipping curve, the
-filter's live cutoff, the chorus sweep, the echoes and the EQ curve. A cable runs from the input
+compressor's curve and gain-reduction lights, the octaves in the output wave, the clipping curve, the
+filter's live cutoff, the chorus sweep and the echoes; the EQ draws its curve behind its sliders. A cable runs from the input
 to the output in signal order. Plus **Input** and **Output** levels and meters. Mono or stereo. Footswitches fade over 10 ms, so
 switching doesn't click. No pedal adds latency. Drag the corner to resize the window. Drag a knob
 up or down to turn it, hold Shift for fine steps, and double-click to reset it.

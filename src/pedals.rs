@@ -9,9 +9,12 @@ pub const MAX_CHANNELS: usize = 2;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompSettings {
     pub on: bool,
-    /// 0 to 1: how low the threshold sits, so more of the note is squeezed.
-    pub sustain: f32,
-    pub level_db: f32,
+    /// Gain into the compressor: more input, more squeeze (the threshold is fixed).
+    pub input_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub ratio: f32,
+    pub output_db: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +24,10 @@ pub struct OctSettings {
     pub sub: f32,
     /// The level of the original note, 0 to 1.
     pub dry: f32,
+    /// The level of the note one octave up, 0 to 1.
+    pub up: f32,
+    /// The level of the note two octaves down, 0 to 1.
+    pub sub2: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,9 +70,9 @@ pub struct DelaySettings {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqSettings {
     pub on: bool,
-    pub low_db: f32,
-    pub mid_db: f32,
-    pub high_db: f32,
+    /// The gain of each band in `EQ_BANDS_HZ`, in dB.
+    pub bands_db: [f32; EQ_BANDS],
+    pub level_db: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,13 +93,13 @@ impl Default for Settings {
         Self {
             input_db: 0.0,
             output_db: 0.0,
-            comp: CompSettings { on: false, sustain: 0.5, level_db: 0.0 },
-            oct: OctSettings { on: false, sub: 0.7, dry: 1.0 },
+            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0 },
+            oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, tone: 0.5, blend: 0.35, level_db: 0.0 },
             filter: FilterSettings { on: false, sens: 0.5, range: 0.5, res: 0.4, down: false, mix: 0.8 },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
-            eq: EqSettings { on: false, low_db: 0.0, mid_db: 0.0, high_db: 0.0 },
+            eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
         }
     }
 }
@@ -101,23 +108,74 @@ type Frame = [f32; MAX_CHANNELS];
 
 // ---------------------------------------------------------------- compressor
 
+/// The compressor's fixed threshold; Input sets how far over it the bass goes (ADR 0011).
+pub const COMP_THRESHOLD_DB: f32 = -24.0;
+/// A soft knee this wide, centred on the threshold.
+pub const COMP_KNEE_DB: f32 = 6.0;
+/// The ratios the Ratio knob steps through.
+pub const COMP_RATIOS: [f32; 4] = [4.0, 8.0, 12.0, 20.0];
+
+/// The gain change for a level `level_db` (after the input gain) at `ratio`: 0 or below.
+pub fn comp_gain_db(level_db: f32, ratio: f32) -> f32 {
+    let over = level_db - COMP_THRESHOLD_DB;
+    let slope = 1.0 / ratio - 1.0;
+    if 2.0 * over <= -COMP_KNEE_DB {
+        0.0
+    } else if 2.0 * over >= COMP_KNEE_DB {
+        slope * over
+    } else {
+        slope * (over + COMP_KNEE_DB / 2.0).powi(2) / (2.0 * COMP_KNEE_DB)
+    }
+}
+
 /// A feed-forward compressor that looks at the loudest channel, so the stereo image holds.
 struct Compressor {
     fade: Fade,
+    sr: f32,
     env: f32,
     attack: f32,
     release: f32,
-    threshold_db: f32,
-    makeup: f32,
+    input: f32,
+    ratio: f32,
+    output: f32,
     /// The gain reduction at the last sample, in dB (0 or below).
     reduction_db: f32,
 }
 
-pub const COMP_RATIO: f32 = 4.0;
+impl Compressor {
+    fn new(sr: f32) -> Self {
+        Self { fade: Fade::new(false, sr), sr, env: 0.0, attack: 1.0, release: 1.0, input: 1.0, ratio: 4.0, output: 1.0, reduction_db: 0.0 }
+    }
 
-/// The compressor's threshold for a Sustain setting, in dB.
-pub fn comp_threshold_db(sustain: f32) -> f32 {
-    -4.0 - sustain * 36.0
+    fn set(&mut self, s: &CompSettings) {
+        self.fade.set(s.on);
+        self.attack = one_pole(self.sr, s.attack_ms * 0.001);
+        self.release = one_pole(self.sr, s.release_ms * 0.001);
+        self.input = db_to_gain(s.input_db);
+        self.ratio = s.ratio.max(1.0);
+        self.output = db_to_gain(s.output_db);
+    }
+
+    fn process(&mut self, frame: &mut Frame, n: usize) {
+        let fade = self.fade.next();
+        if fade == 0.0 {
+            self.reduction_db = 0.0;
+            return;
+        }
+        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
+        let coeff = if peak > self.env { self.attack } else { self.release };
+        self.env = flush(self.env + coeff * (peak - self.env));
+        self.reduction_db = comp_gain_db(20.0 * self.env.max(1e-6).log10(), self.ratio);
+        let gain = self.input * db_to_gain(self.reduction_db) * self.output;
+        for x in &mut frame[..n] {
+            *x += (*x * gain - *x) * fade;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.env = 0.0;
+        self.reduction_db = 0.0;
+    }
 }
 
 /// The overdrive's gain into the clipper for a Drive setting.
@@ -140,62 +198,23 @@ pub fn filter_q(res: f32) -> f32 {
     0.7 + res * 9.0
 }
 
-impl Compressor {
-    fn new(sr: f32) -> Self {
-        Self {
-            fade: Fade::new(false, sr),
-            env: 0.0,
-            attack: one_pole(sr, 0.008),
-            release: one_pole(sr, 0.15),
-            threshold_db: -20.0,
-            makeup: 1.0,
-            reduction_db: 0.0,
-        }
-    }
-
-    fn set(&mut self, s: &CompSettings) {
-        self.fade.set(s.on);
-        self.threshold_db = comp_threshold_db(s.sustain);
-        // Half of what the threshold takes off comes back, so more sustain isn't quieter.
-        let makeup_db = -self.threshold_db * (1.0 - 1.0 / COMP_RATIO) * 0.6;
-        self.makeup = db_to_gain(makeup_db + s.level_db);
-    }
-
-    fn process(&mut self, frame: &mut Frame, n: usize) {
-        let fade = self.fade.next();
-        if fade == 0.0 {
-            self.reduction_db = 0.0;
-            return;
-        }
-        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        let coeff = if peak > self.env { self.attack } else { self.release };
-        self.env = flush(self.env + coeff * (peak - self.env));
-        let level_db = 20.0 * self.env.max(1e-6).log10();
-        let over = (level_db - self.threshold_db).max(0.0);
-        self.reduction_db = -over * (1.0 - 1.0 / COMP_RATIO);
-        let gain = db_to_gain(self.reduction_db) * self.makeup;
-        for x in &mut frame[..n] {
-            *x += (*x * gain - *x) * fade;
-        }
-    }
-
-    fn reset(&mut self) {
-        self.env = 0.0;
-        self.reduction_db = 0.0;
-    }
-}
-
 // ------------------------------------------------------------------- octaver
 
 /// One octave down by flipping a square wave on every other upward zero crossing of the
-/// low-passed note, scaled by that note's level. Monophonic, as an octave pedal is.
+/// low-passed note, and two down by flipping a second square on every other flip of the
+/// first, each scaled by the note's level. One octave up by full-wave rectifying the note.
+/// Monophonic, as an analogue octave pedal is (ADR 0012).
 #[derive(Clone, Copy)]
 struct OctaveChannel {
     pre: [Biquad; 2],
     level: Biquad,
     post: Biquad,
+    post2: Biquad,
+    up_pre: Biquad,
+    up_post: Biquad,
     positive: bool,
     flip: bool,
+    flip2: bool,
     floor: f32,
 }
 
@@ -204,6 +223,8 @@ struct Octaver {
     channels: [OctaveChannel; MAX_CHANNELS],
     sub: f32,
     dry: f32,
+    up: f32,
+    sub2: f32,
 }
 
 impl Octaver {
@@ -213,17 +234,23 @@ impl Octaver {
             pre: [pre, pre],
             level: Biquad::new(Coeffs::lowpass(sr, 60.0, 0.707)),
             post: Biquad::new(Coeffs::lowpass(sr, 140.0, 0.707)),
+            post2: Biquad::new(Coeffs::lowpass(sr, 90.0, 0.707)),
+            up_pre: Biquad::new(Coeffs::lowpass(sr, 1_500.0, 0.707)),
+            up_post: Biquad::new(Coeffs::highpass(sr, 50.0, 0.707)),
             positive: false,
             flip: false,
+            flip2: false,
             floor: 0.0,
         };
-        Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0 }
+        Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 }
     }
 
     fn set(&mut self, s: &OctSettings) {
         self.fade.set(s.on);
         self.sub = s.sub;
         self.dry = s.dry;
+        self.up = s.up;
+        self.sub2 = s.sub2;
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -239,6 +266,9 @@ impl Octaver {
             if !c.positive && low > h {
                 c.positive = true;
                 c.flip = !c.flip;
+                if c.flip {
+                    c.flip2 = !c.flip2;
+                }
             } else if c.positive && low < -h {
                 c.positive = false;
             }
@@ -246,7 +276,11 @@ impl Octaver {
             let level = c.level.process(low.abs()) * 2.2;
             let square = if c.flip { 1.0 } else { -1.0 };
             let sub = c.post.process(square * level) * self.sub * 2.0;
-            let wet = *x * self.dry + sub;
+            let square2 = if c.flip2 { 1.0 } else { -1.0 };
+            let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0;
+            // |x| doubles the frequency; the high-pass takes off the DC it leaves.
+            let up = c.up_post.process(c.up_pre.process(*x).abs()) * self.up * 2.0;
+            let wet = *x * self.dry + sub + sub2 + up;
             *x += (wet - *x) * fade;
         }
     }
@@ -258,8 +292,12 @@ impl Octaver {
             }
             c.level.reset();
             c.post.reset();
+            c.post2.reset();
+            c.up_pre.reset();
+            c.up_post.reset();
             c.positive = false;
             c.flip = false;
+            c.flip2 = false;
             c.floor = 0.0;
         }
     }
@@ -531,27 +569,33 @@ impl Delay {
 
 // ------------------------------------------------------------------------- EQ
 
-pub const EQ_LOW_HZ: f32 = 100.0;
-pub const EQ_MID_HZ: f32 = 500.0;
-pub const EQ_HIGH_HZ: f32 = 3000.0;
+/// A seven-band graphic EQ at the frequencies that matter on a bass (ADR 0010).
+pub const EQ_BANDS: usize = 7;
+pub const EQ_BANDS_HZ: [f32; EQ_BANDS] = [50.0, 120.0, 400.0, 500.0, 800.0, 4_500.0, 10_000.0];
+pub const EQ_RANGE_DB: f32 = 15.0;
+/// Every band has the same width, a bit over an octave at the half-gain points.
+pub const EQ_Q: f32 = 1.4;
+
+/// The filter for band `i` at `gain_db`.
+pub fn eq_band(sample_rate: f32, i: usize, gain_db: f32) -> Coeffs {
+    Coeffs::peaking(sample_rate, EQ_BANDS_HZ[i], EQ_Q, gain_db)
+}
 
 struct Eq {
     fade: Fade,
-    bands: [[Biquad; 3]; MAX_CHANNELS],
+    bands: [[Biquad; EQ_BANDS]; MAX_CHANNELS],
+    level: f32,
 }
 
 impl Eq {
     fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), bands: [[Biquad::new(Coeffs::PASS); 3]; MAX_CHANNELS] }
+        Self { fade: Fade::new(false, sr), bands: [[Biquad::new(Coeffs::PASS); EQ_BANDS]; MAX_CHANNELS], level: 1.0 }
     }
 
     fn set(&mut self, sr: f32, s: &EqSettings) {
         self.fade.set(s.on);
-        let coeffs = [
-            Coeffs::low_shelf(sr, EQ_LOW_HZ, s.low_db),
-            Coeffs::peaking(sr, EQ_MID_HZ, 0.8, s.mid_db),
-            Coeffs::high_shelf(sr, EQ_HIGH_HZ, s.high_db),
-        ];
+        self.level = db_to_gain(s.level_db);
+        let coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sr, i, s.bands_db[i]));
         for channel in &mut self.bands {
             for (b, c) in channel.iter_mut().zip(coeffs) {
                 b.set(c);
@@ -565,7 +609,7 @@ impl Eq {
             return;
         }
         for (x, bands) in frame[..n].iter_mut().zip(&mut self.bands) {
-            let y = bands.iter_mut().fold(*x, |v, b| b.process(v));
+            let y = bands.iter_mut().fold(*x, |v, b| b.process(v)) * self.level;
             *x += (y - *x) * fade;
         }
     }
@@ -732,19 +776,8 @@ mod tests {
     fn compressor_evens_out_loud_and_quiet_notes() {
         let mut s = Settings::default();
         s.comp.on = true;
-        s.comp.sustain = 0.8;
-        let level = |amp: f32| {
-            let mut board = Board::new(SR);
-            board.set_block(&s);
-            let out: Vec<f32> = (0..48_000)
-                .map(|i| {
-                    let mut x = [amp * (TAU * 80.0 * i as f32 / SR).sin()];
-                    board.process(&mut x);
-                    x[0]
-                })
-                .collect();
-            rms(&out[24_000..])
-        };
+        s.comp.input_db = 12.0;
+        let level = |amp: f32| rms(&comp_burst(&s, amp)[12_000..]);
         let (loud, quiet) = (level(0.8), level(0.08));
         // 20 dB apart going in, and the compressor closes most of the gap.
         assert!(loud / quiet < 5.0, "{}", loud / quiet);
@@ -752,26 +785,122 @@ mod tests {
     }
 
     #[test]
-    fn octaver_makes_a_note_an_octave_down() {
+    fn soft_knee_curve_is_continuous_and_reaches_the_ratio() {
+        for ratio in COMP_RATIOS {
+            let mut last = 0.0;
+            for i in 0..=600 {
+                let level = -60.0 + i as f32 * 0.1;
+                let g = comp_gain_db(level, ratio);
+                assert!(g <= 0.0 && (g - last).abs() < 0.11, "{ratio}:1 at {level}");
+                last = g;
+            }
+            // Well over the knee, every 1 dB in is 1/ratio dB out.
+            let slope = (comp_gain_db(-4.0, ratio) + 1.0) - comp_gain_db(-5.0, ratio);
+            assert!((slope - 1.0 / ratio).abs() < 1e-4, "{ratio}: {slope}");
+        }
+        assert_eq!(comp_gain_db(-40.0, 4.0), 0.0);
+    }
+
+    /// The compressor's output for a burst of 80 Hz at `amp`, from the start of the note.
+    fn comp_burst(s: &Settings, amp: f32) -> Vec<f32> {
+        let mut board = Board::new(SR);
+        board.set_block(s);
+        (0..24_000)
+            .map(|i| {
+                let mut x = [amp * (TAU * 80.0 * i as f32 / SR).sin()];
+                board.process(&mut x);
+                x[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn higher_ratio_and_more_input_squeeze_harder() {
         let mut s = Settings::default();
-        s.oct.on = true;
-        s.oct.dry = 0.0;
-        s.oct.sub = 1.0;
+        s.comp.on = true;
+        let reduction = |s: &Settings| {
+            let mut board = Board::new(SR);
+            board.set_block(s);
+            for i in 0..24_000 {
+                board.process(&mut [0.5 * (TAU * 80.0 * i as f32 / SR).sin()]);
+            }
+            board.readout().comp_reduction_db
+        };
+        let base = reduction(&s);
+        assert!(base < -3.0, "{base}");
+        s.comp.ratio = 20.0;
+        let harder = reduction(&s);
+        assert!(harder < base - 2.0, "{base} {harder}");
+        s.comp.ratio = 4.0;
+        s.comp.input_db = 18.0;
+        assert!(reduction(&s) < base - 6.0);
+    }
+
+    #[test]
+    fn slow_attack_lets_the_start_of_the_note_through() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.comp.input_db = 18.0;
+        s.comp.attack_ms = 1.0;
+        let fast = comp_burst(&s, 0.8);
+        s.comp.attack_ms = 40.0;
+        let slow = comp_burst(&s, 0.8);
+        let start = 480;
+        assert!(rms(&slow[..start]) > rms(&fast[..start]) * 1.3, "{} {}", rms(&slow[..start]), rms(&fast[..start]));
+    }
+
+    #[test]
+    fn release_sets_how_fast_the_squeeze_lets_go() {
+        let after = |release_ms: f32| {
+            let mut s = Settings::default();
+            s.comp.on = true;
+            s.comp.input_db = 18.0;
+            s.comp.release_ms = release_ms;
+            let mut board = Board::new(SR);
+            board.set_block(&s);
+            for i in 0..24_000 {
+                board.process(&mut [0.8 * (TAU * 80.0 * i as f32 / SR).sin()]);
+            }
+            // 100 ms of silence, then how much reduction is left.
+            for _ in 0..4_800 {
+                board.process(&mut [0.0]);
+            }
+            board.readout().comp_reduction_db
+        };
+        assert!(after(1_000.0) < after(60.0) - 3.0, "{} {}", after(1_000.0), after(60.0));
+    }
+
+    /// The pitch of the octaver's output for a sustained 110 Hz sine, from its upward zero
+    /// crossings after a low-pass that keeps only the lowest note in it.
+    fn octave_hz(set: impl Fn(&mut OctSettings), lowpass_hz: f32) -> (f32, f32) {
+        let mut s = Settings::default();
+        s.oct = OctSettings { on: true, sub: 0.0, dry: 0.0, up: 0.0, sub2: 0.0 };
+        set(&mut s.oct);
         let mut board = Board::new(SR);
         board.set_block(&s);
-        // A sustained 110 Hz sine in, so the sub should be 55 Hz.
+        let mut lp = [Biquad::new(Coeffs::lowpass(SR, lowpass_hz, 0.707)), Biquad::new(Coeffs::lowpass(SR, lowpass_hz, 0.707))];
         let out: Vec<f32> = (0..96_000)
             .map(|i| {
                 let mut x = [0.5 * (TAU * 110.0 * i as f32 / SR).sin()];
                 board.process(&mut x);
-                x[0]
+                let y = lp[0].process(x[0]);
+                lp[1].process(y)
             })
             .collect();
         let tail = &out[48_000..];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-        let hz = crossings as f32 / (tail.len() as f32 / SR);
-        assert!((hz - 55.0).abs() < 4.0, "{hz} Hz");
-        assert!(rms(tail) > 0.05);
+        (crossings as f32 / (tail.len() as f32 / SR), rms(tail))
+    }
+
+    #[test]
+    fn octaver_makes_one_and_two_octaves_down_and_one_up() {
+        let (hz, level) = octave_hz(|o| o.sub = 1.0, 20_000.0);
+        assert!((hz - 55.0).abs() < 4.0 && level > 0.05, "-1: {hz} Hz, {level}");
+        let (hz, level) = octave_hz(|o| o.sub2 = 1.0, 20_000.0);
+        assert!((hz - 27.5).abs() < 3.0 && level > 0.05, "-2: {hz} Hz, {level}");
+        // The rectified note has its strongest part at twice the pitch.
+        let (hz, level) = octave_hz(|o| o.up = 1.0, 300.0);
+        assert!((hz - 220.0).abs() < 8.0 && level > 0.02, "+1: {hz} Hz, {level}");
     }
 
     #[test]
@@ -827,22 +956,40 @@ mod tests {
         assert!((echo as i32 - 4_800).abs() <= 2, "{echo}");
     }
 
-    #[test]
-    fn eq_boosts_the_lows() {
-        let mut s = Settings::default();
-        s.eq.on = true;
-        s.eq.low_db = 9.0;
+    fn eq_gain_at(s: &Settings, freq: f32) -> f32 {
         let mut board = Board::new(SR);
-        board.set_block(&s);
+        board.set_block(s);
         let out: Vec<f32> = (0..48_000)
             .map(|i| {
-                let mut x = [0.1 * (TAU * 40.0 * i as f32 / SR).sin()];
+                let mut x = [0.1 * (TAU * freq * i as f32 / SR).sin()];
                 board.process(&mut x);
                 x[0]
             })
             .collect();
-        let gain = rms(&out[24_000..]) / (0.1 / 2f32.sqrt());
-        assert!((gain - db_to_gain(9.0)).abs() < 0.3, "{gain}");
+        20.0 * (rms(&out[24_000..]) / (0.1 / 2f32.sqrt())).log10()
+    }
+
+    #[test]
+    fn each_eq_band_moves_its_own_frequency() {
+        for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
+            let mut s = Settings::default();
+            s.eq.on = true;
+            s.eq.bands_db[i] = 9.0;
+            assert!((eq_gain_at(&s, hz) - 9.0).abs() < 0.3, "band {hz} Hz");
+            // Two octaves away it does little.
+            let far = if hz > 2_000.0 { hz / 4.0 } else { hz * 4.0 };
+            assert!(eq_gain_at(&s, far) < 1.5, "band {hz} Hz at {far} Hz");
+        }
+    }
+
+    #[test]
+    fn eq_level_and_cuts_apply() {
+        let mut s = Settings::default();
+        s.eq.on = true;
+        s.eq.bands_db[0] = -15.0;
+        s.eq.level_db = 6.0;
+        assert!((eq_gain_at(&s, 50.0) - (-15.0 + 6.0)).abs() < 0.3);
+        assert!((eq_gain_at(&s, 2_000.0) - 6.0).abs() < 0.3);
     }
 
     #[test]
@@ -869,7 +1016,9 @@ mod tests {
     #[test]
     fn nan_free_with_everything_on_at_extremes() {
         let mut s = all_on();
-        s.comp.sustain = 1.0;
+        s.comp.input_db = 24.0;
+        s.comp.ratio = 20.0;
+        s.comp.attack_ms = 0.1;
         s.drive.drive = 1.0;
         s.filter.res = 1.0;
         s.filter.sens = 1.0;
@@ -877,7 +1026,7 @@ mod tests {
         s.delay.feedback = 1.0;
         s.delay.mix = 1.0;
         s.chorus.depth = 1.0;
-        s.eq = EqSettings { on: true, low_db: 12.0, mid_db: 12.0, high_db: 12.0 };
+        s.eq = EqSettings { on: true, bands_db: [EQ_RANGE_DB; EQ_BANDS], level_db: EQ_RANGE_DB };
         let mut board = Board::new(SR);
         board.set_block(&s);
         let mut state = 7u32;

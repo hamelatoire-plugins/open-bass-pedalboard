@@ -3,10 +3,10 @@
 
 use crate::dsp::Coeffs;
 use crate::pedals::{
-    comp_threshold_db, drive_curve, drive_gain, filter_max_hz, filter_q, COMP_RATIO, EQ_HIGH_HZ, EQ_LOW_HZ, EQ_MID_HZ,
+    comp_gain_db, drive_curve, eq_band, drive_gain, filter_max_hz, filter_q, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
 };
-use crate::{BassPedalboardParams, OpenBassPedalboard, Shared, FLOOR_DB};
+use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, FLOOR_DB};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape as Path, Stroke, StrokeKind, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
 use nice_plug_egui::{
@@ -229,19 +229,27 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     // 1. Compressor
     let r = pedals[0];
     let display = pedal(ui, setter, r, &Pedal { number: 1, name: "COMPRESSOR", color: COMP, on: &p.comp.on, hover: "Evens out loud and soft notes" });
-    let zero = p.comp.level.preview_normalized(0.0);
     knobs(ui, setter, r, COMP, &[
-        Knob::new(&p.comp.sustain, "SUSTAIN", "How hard the notes are squeezed: more holds notes longer and levels the playing", 0.0),
-        Knob::new(&p.comp.level, "LEVEL", "Output level, on top of the automatic make-up gain", zero),
+        Knob::new(&p.comp.input, "INPUT", "Gain into the compressor. The threshold is fixed, so more input means more squeeze", p.comp.input.preview_normalized(0.0)),
+        Knob::new(&p.comp.attack, "ATTACK", "How fast it clamps down. Slower lets the start of each note through for more punch", 0.0).short("ATK"),
+        Knob::new(&p.comp.release, "RELEASE", "How fast it lets go after the note gets quieter", 0.0).short("REL"),
+        Knob::new(&p.comp.output, "OUTPUT", "The level out of the compressor. Raise it to make up what the compression takes off", p.comp.output.preview_normalized(0.0)).short("OUT"),
     ]);
     comp_display(ui, display, p, shared);
+    let ratio = p.comp.ratio.value();
+    if footer_switch(ui, display, &p.comp.ratio.to_string(), p.comp.on.value(), "Ratio: 4:1 is gentle, 20:1 is close to a limiter. Click for the next one") {
+        let next = RatioParam::from_index((ratio as usize + 1) % RatioParam::variants().len());
+        set(setter, &p.comp.ratio, next);
+    }
 
     // 2. Octaver
     let r = pedals[1];
-    let display = pedal(ui, setter, r, &Pedal { number: 2, name: "OCTAVER", color: OCT, on: &p.oct.on, hover: "Adds a note one octave down. Best on one note at a time" });
+    let display = pedal(ui, setter, r, &Pedal { number: 2, name: "OCTAVER", color: OCT, on: &p.oct.on, hover: "Adds notes one octave up and one or two octaves down. Best on one note at a time" });
     knobs(ui, setter, r, OCT, &[
-        Knob::new(&p.oct.sub, "OCTAVE", "The level of the note an octave below", 0.0),
-        Knob::new(&p.oct.dry, "DRY", "The level of the original note", 0.0),
+        Knob::new(&p.oct.dry, "DIRECT", "The level of the original note", 0.0),
+        Knob::new(&p.oct.up, "+1 OCT", "The level of the note an octave above", 0.0),
+        Knob::new(&p.oct.sub, "-1 OCT", "The level of the note an octave below", 0.0),
+        Knob::new(&p.oct.sub2, "-2 OCT", "The level of the note two octaves below, for synth-like depth", 0.0),
     ]);
     octave_display(ui, display, p);
 
@@ -290,13 +298,8 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
 
     // 7. EQ
     let r = pedals[6];
-    let display = pedal(ui, setter, r, &Pedal { number: 7, name: "EQ", color: EQ, on: &p.eq.on, hover: "Bass, middle and treble, up to 12 dB each way" });
-    knobs(ui, setter, r, EQ, &[
-        Knob::new(&p.eq.low, "BASS", "The lows, as a shelf from about 100 Hz down", p.eq.low.preview_normalized(0.0)),
-        Knob::new(&p.eq.mid, "MID", "The mids around 500 Hz", p.eq.mid.preview_normalized(0.0)),
-        Knob::new(&p.eq.high, "TREBLE", "The highs, as a shelf from about 3 kHz up", p.eq.high.preview_normalized(0.0)),
-    ]);
-    eq_display(ui, display, p);
+    pedal(ui, setter, r, &Pedal { number: 7, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
+    eq_panel(ui, setter, r, p);
 }
 
 /// A patch cable along `points`, with an arrow where it plugs in.
@@ -419,13 +422,20 @@ fn pedal(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, pedal: &Pedal) -> 
 struct Knob<'a> {
     param: &'a FloatParam,
     label: &'a str,
+    /// A shorter label for when four knobs share a narrow pedal.
+    short: Option<&'a str>,
     hover: &'a str,
     origin: f32,
 }
 
 impl<'a> Knob<'a> {
     fn new(param: &'a FloatParam, label: &'a str, hover: &'a str, origin: f32) -> Self {
-        Self { param, label, hover, origin }
+        Self { param, label, short: None, hover, origin }
+    }
+
+    fn short(mut self, short: &'a str) -> Self {
+        self.short = Some(short);
+        self
     }
 }
 
@@ -435,7 +445,8 @@ fn knobs(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, color: Color32, ro
     let size = (width - 10.0).clamp(26.0, 40.0);
     for (i, k) in row.iter().enumerate() {
         let area = Rect::from_min_size(Pos2::new(rect.left() + 6.0 + i as f32 * width, rect.top() + 38.0), Vec2::new(width, 80.0));
-        knob(ui, setter, k.param, k.label, k.hover, color, k.origin, size, area);
+        let label = if width < 46.0 { k.short.unwrap_or(k.label) } else { k.label };
+        knob(ui, setter, k.param, label, k.hover, color, k.origin, size, area);
     }
 }
 
@@ -455,48 +466,70 @@ fn value_text(painter: &egui::Painter, rect: Rect, text: String, color: Color32)
     painter.text(rect.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, text, FontId::proportional(11.0), color);
 }
 
-/// The input-to-output curve for the Sustain setting, with the gain reduction as a bar.
+/// The gain reduction on a ladder of lights, as on a hardware compressor, over the curve for
+/// the Input and Ratio settings.
 fn comp_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {
     let on = p.comp.on.value();
     let (painter, color) = screen(ui, rect, COMP, on);
-    let reduction = if on { shared.comp_reduction_db.load(Ordering::Relaxed) } else { 0.0 };
+    let reduction = if on { -shared.comp_reduction_db.load(Ordering::Relaxed) } else { 0.0 };
     caption(&painter, rect, "REDUCTION");
-    value_text(&painter, rect, format!("{reduction:.1} dB"), color);
+    value_text(&painter, rect, format!("{:.1} dB", -reduction), color);
 
-    let bar = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.bottom() - 14.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 7.0));
-    painter.rect_filled(bar, 2.0, Color32::from_gray(30));
-    let amount = (-reduction / 20.0).clamp(0.0, 1.0);
-    painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * amount, bar.height())), 2.0, color);
+    // Ten lights, lit from 1 dB up to 20 dB of reduction: green, then amber, then red.
+    const STEPS: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 13.0, 16.0, 20.0];
+    let ladder = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.bottom() - 22.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 6.0));
+    let step_w = ladder.width() / STEPS.len() as f32;
+    for (i, &db) in STEPS.iter().enumerate() {
+        let centre = Pos2::new(ladder.left() + step_w * (i as f32 + 0.5), ladder.top() + 4.0);
+        let lit_color = if db <= 5.0 { LEVEL } else if db <= 10.0 { WARM } else { HOT };
+        let lit = on && reduction >= db;
+        if lit {
+            painter.circle_filled(centre, 5.5, lit_color.gamma_multiply(0.25));
+        }
+        painter.circle_filled(centre, 3.2, if lit { lit_color } else { mix(lit_color, SCREEN, 0.8) });
+        if matches!(i, 0 | 2 | 4 | 6 | 9) {
+            painter.text(Pos2::new(centre.x, ladder.bottom() + 1.0), Align2::CENTER_BOTTOM, format!("-{db:.0}"), FontId::proportional(8.0), DIM);
+        }
+    }
 
-    // The static curve, input -48..0 dB across, output the same up.
-    let plot = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.top() + 20.0), Pos2::new(rect.right() - 8.0, bar.top() - 6.0));
+    // The static curve, input -48..0 dB across (before the Input gain), output the same up.
+    let plot = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.top() + 20.0), Pos2::new(rect.right() - 8.0, ladder.top() - 6.0));
     if plot.height() < 12.0 {
         return;
     }
-    let threshold = comp_threshold_db(p.comp.sustain.value());
-    let to_pos = |input: f32, output: f32| {
-        Pos2::new(plot.left() + (input + 48.0) / 48.0 * plot.width(), plot.bottom() - ((output + 48.0) / 48.0).clamp(0.0, 1.0) * plot.height())
+    let (input, ratio) = (p.comp.input.value(), p.comp.ratio.value().ratio());
+    let to_pos = |level: f32, out: f32| {
+        Pos2::new(plot.left() + (level + 48.0) / 48.0 * plot.width(), plot.bottom() - ((out + 48.0) / 48.0).clamp(0.0, 1.0) * plot.height())
     };
     painter.line_segment([to_pos(-48.0, -48.0), to_pos(0.0, 0.0)], Stroke::new(1.0, GRID));
-    let curve: Vec<Pos2> = (0..=48)
+    // Output without the Output knob, so the curve shows the squeeze only.
+    let curve: Vec<Pos2> = (0..=96)
         .map(|i| {
-            let input = -48.0 + i as f32;
-            let output = if input > threshold { threshold + (input - threshold) / COMP_RATIO } else { input };
-            to_pos(input, output)
+            let level = -48.0 + i as f32 * 0.5;
+            to_pos(level, level + comp_gain_db(level + input, ratio))
         })
         .collect();
     painter.add(Path::line(curve, Stroke::new(2.0, color)));
-    let knee = to_pos(threshold, threshold);
-    painter.circle_filled(knee, 3.0, color);
+    // Where the threshold falls for this Input setting.
+    let knee = COMP_THRESHOLD_DB - input;
+    if knee > -48.0 {
+        painter.circle_filled(to_pos(knee, knee + comp_gain_db(COMP_THRESHOLD_DB, ratio)), 3.0, color);
+    }
 }
 
 /// The original note and the octave below it, at the knobs' levels.
 fn octave_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, OCT, p.oct.on.value());
-    caption(&painter, rect, "NOTE + OCTAVE");
+    caption(&painter, rect, "OUTPUT WAVE");
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 20.0), rect.max - Vec2::new(8.0, 8.0));
-    let (dry, sub) = (p.oct.dry.value(), p.oct.sub.value());
-    let y_of = |v: f32| plot.center().y - v.clamp(-1.0, 1.0) * plot.height() * 0.45;
+    let (dry, up, sub, sub2) = (p.oct.dry.value(), p.oct.up.value(), p.oct.sub.value(), p.oct.sub2.value());
+    // One cycle of the two-octaves-down note across: the note goes round four times.
+    let square = |cycles: f32, t: f32| (8.0 * (TAU * cycles * t).sin()).tanh();
+    let mixed = |t: f32| {
+        dry * (TAU * 4.0 * t).sin() + up * 2.0 * ((TAU * 4.0 * t).sin().abs() - 0.64) + sub * 0.9 * square(2.0, t) + sub2 * 0.9 * square(1.0, t)
+    };
+    let peak = (0..=160).map(|i| mixed(i as f32 / 160.0).abs()).fold(1.0f32, f32::max);
+    let y_of = |v: f32| plot.center().y - (v / peak).clamp(-1.0, 1.0) * plot.height() * 0.45;
     painter.line_segment([Pos2::new(plot.left(), plot.center().y), Pos2::new(plot.right(), plot.center().y)], Stroke::new(1.0, GRID));
     let wave = |f: &dyn Fn(f32) -> f32| -> Vec<Pos2> {
         (0..=160).map(|i| {
@@ -504,9 +537,9 @@ fn octave_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
             Pos2::new(plot.left() + t * plot.width(), y_of(f(t)))
         }).collect()
     };
-    // Two cycles of the octave down, four of the note.
-    painter.add(Path::line(wave(&|t| sub * 0.9 * (8.0 * (TAU * 2.0 * t).sin()).tanh()), Stroke::new(2.0, color)));
-    painter.add(Path::line(wave(&|t| dry * (TAU * 4.0 * t).sin()), Stroke::new(1.2, LABEL.gamma_multiply(0.7))));
+    // The original note, faint, under what comes out.
+    painter.add(Path::line(wave(&|t| (TAU * 4.0 * t).sin()), Stroke::new(1.0, LABEL.gamma_multiply(0.35))));
+    painter.add(Path::line(wave(&mixed), Stroke::new(2.0, color)));
 }
 
 /// The clipping curve for the Drive setting, with the clean blend added.
@@ -573,16 +606,17 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
     painter.line_segment([Pos2::new(x_of(cutoff), plot.top()), Pos2::new(x_of(cutoff), plot.bottom())], Stroke::new(1.0, color.gamma_multiply(0.6)));
     value_text(&painter, rect, format!("{cutoff:.0} Hz"), color);
 
-    // The direction switch, in the footer opposite the ON/OFF label.
-    let button = Rect::from_min_size(Pos2::new(rect.right() - 42.0, rect.bottom() + 21.0), Vec2::new(42.0, 18.0));
-    let text = egui::RichText::new(if down { "DOWN" } else { "UP" }).size(10.0).color(if on { TEXT } else { LABEL });
-    if ui
-        .put(button, egui::Button::new(text).fill(Color32::from_gray(40)))
-        .on_hover_text("UP: the filter opens as you play harder. DOWN: it closes. Click to switch")
-        .clicked()
-    {
+    if footer_switch(ui, rect, if down { "DOWN" } else { "UP" }, on, "UP: the filter opens as you play harder. DOWN: it closes. Click to switch") {
         set(setter, &p.filter.down, !down);
     }
+}
+
+/// A small two-way switch in a pedal's footer, opposite its ON/OFF label, under `display`.
+/// Returns true when clicked.
+fn footer_switch(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
+    let button = Rect::from_min_size(Pos2::new(display.right() - 42.0, display.bottom() + 21.0), Vec2::new(42.0, 18.0));
+    let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
+    ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
 }
 
 /// The chorus's sweep, with a dot for each channel moving at the Rate.
@@ -637,34 +671,107 @@ fn delay_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     }
 }
 
-/// The EQ's combined response.
-fn eq_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
-    let (painter, color) = screen(ui, rect, EQ, p.eq.on.value());
-    caption(&painter, rect, "RESPONSE");
-    let plot = Rect::from_min_max(rect.min + Vec2::new(6.0, 20.0), rect.max - Vec2::new(6.0, 14.0));
-    let (lo, hi) = (30f32.ln(), 12_000f32.ln());
-    let x_of = |f: f32| plot.left() + (f.ln() - lo) / (hi - lo) * plot.width();
-    let y_of = |db: f32| plot.center().y - (db / 15.0).clamp(-1.0, 1.0) * plot.height() * 0.5;
-    for db in [-12.0, 0.0, 12.0] {
+/// The graphic EQ's face: a slider per band and one for the level, on a dark panel with the
+/// combined response drawn behind the band sliders, each point of the curve over its slider.
+fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalboardParams) {
+    let on = p.eq.on.value();
+    let panel = Rect::from_min_max(Pos2::new(pedal.left() + 10.0, pedal.top() + 36.0), Pos2::new(pedal.right() - 10.0, pedal.bottom() - 60.0));
+    let painter = ui.painter_at(panel);
+    painter.rect_filled(panel, 6.0, SCREEN);
+    let color = if on { EQ } else { mix(EQ, DIM, 0.75) };
+
+    let scale_w = 20.0;
+    let columns = EQ_BANDS + 1;
+    // The level slider sits a little apart from the bands.
+    let level_gap = 6.0;
+    let column_w = (panel.width() - scale_w - level_gap - 4.0) / columns as f32;
+    let column_x = |i: usize| panel.left() + scale_w + column_w * (i as f32 + 0.5) + if i == EQ_BANDS { level_gap } else { 0.0 };
+    let track = Rect::from_min_max(Pos2::new(panel.left(), panel.top() + 26.0), Pos2::new(panel.right(), panel.bottom() - 22.0));
+    let y_of = |db: f32| track.center().y - (db / EQ_RANGE_DB).clamp(-1.0, 1.0) * track.height() * 0.5;
+
+    // The dB scale and the lines across.
+    for (db, text) in [(EQ_RANGE_DB, "+15"), (0.0, "0"), (-EQ_RANGE_DB, "-15")] {
         let y = y_of(db);
-        painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, if db == 0.0 { GRID } else { Color32::from_gray(28) }));
+        painter.text(Pos2::new(panel.left() + scale_w - 3.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(9.0), DIM);
+        painter.line_segment([Pos2::new(panel.left() + scale_w, y), Pos2::new(column_x(EQ_BANDS - 1) + column_w * 0.5, y)], Stroke::new(1.0, if db == 0.0 { GRID } else { Color32::from_gray(30) }));
     }
-    for (f, name) in [(EQ_LOW_HZ, "100"), (EQ_MID_HZ, "500"), (EQ_HIGH_HZ, "3k")] {
-        painter.text(Pos2::new(x_of(f), rect.bottom() - 3.0), Align2::CENTER_BOTTOM, name, FontId::proportional(9.0), DIM);
-    }
-    let bands = [
-        Coeffs::low_shelf(DISPLAY_RATE, EQ_LOW_HZ, p.eq.low.value()),
-        Coeffs::peaking(DISPLAY_RATE, EQ_MID_HZ, 0.8, p.eq.mid.value()),
-        Coeffs::high_shelf(DISPLAY_RATE, EQ_HIGH_HZ, p.eq.high.value()),
-    ];
-    let curve: Vec<Pos2> = (0..=120)
-        .map(|i| {
-            let f = (lo + (hi - lo) * i as f32 / 120.0).exp();
-            let db: f32 = bands.iter().map(|b| b.magnitude_db(DISPLAY_RATE, f)).sum();
-            Pos2::new(plot.left() + i as f32 / 120.0 * plot.width(), y_of(db))
+
+    // The response, drawn so it passes over each band's slider at that band's frequency.
+    let bands: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(DISPLAY_RATE, i, p.eq.bands()[i].value()));
+    let level = p.eq.level.value();
+    let logs: Vec<f32> = EQ_BANDS_HZ.iter().map(|f| f.ln()).collect();
+    let x_of_freq = |f: f32| {
+        let l = f.ln();
+        let i = logs.iter().rposition(|&b| b <= l).unwrap_or(0).min(EQ_BANDS - 2);
+        let t = (l - logs[i]) / (logs[i + 1] - logs[i]);
+        column_x(i) + t * (column_x(i + 1) - column_x(i))
+    };
+    let (lo, hi) = (35f32, 14_000f32);
+    let curve: Vec<Pos2> = (0..=160)
+        .map(|k| {
+            let f = lo * (hi / lo).powf(k as f32 / 160.0);
+            let db: f32 = bands.iter().map(|b| b.magnitude_db(DISPLAY_RATE, f)).sum::<f32>() + level;
+            Pos2::new(x_of_freq(f).clamp(panel.left() + scale_w, column_x(EQ_BANDS - 1) + column_w * 0.5), y_of(db))
         })
         .collect();
-    painter.add(Path::line(curve, Stroke::new(2.0, color)));
+    painter.add(Path::line(curve, Stroke::new(2.0, color.gamma_multiply(0.75))));
+
+    const NAMES: [&str; EQ_BANDS] = ["50", "120", "400", "500", "800", "4.5k", "10k"];
+    let mut sliders: Vec<(&FloatParam, &str, String)> =
+        p.eq.bands().into_iter().zip(NAMES).map(|(b, n)| (b, n, format!("{n} Hz"))).collect();
+    sliders.push((&p.eq.level, "LEVEL", "The level after the EQ".to_owned()));
+    for (i, (param, name, hover)) in sliders.into_iter().enumerate() {
+        let x = column_x(i);
+        let label_size = if column_w < 26.0 { 9.0 } else { 10.0 };
+        ui.painter().text(Pos2::new(x, panel.top() + 6.0), Align2::CENTER_TOP, name, FontId::proportional(label_size), if i == EQ_BANDS { TEXT } else { LABEL });
+        let column = Rect::from_min_max(Pos2::new(x - column_w * 0.5, track.top()), Pos2::new(x + column_w * 0.5, track.bottom()));
+        slider(ui, setter, param, &hover, column, y_of, color);
+    }
+}
+
+/// A vertical fader with a cream cap. Drag it up or down (Shift for fine steps), double-click
+/// to reset it.
+fn slider(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, hover: &str, column: Rect, y_of: impl Fn(f32) -> f32, color: Color32) {
+    let id = ui.scope_id().with(param.name());
+    let response = ui.interact(column, id, Sense::click_and_drag()).on_hover_text(format!("{hover}: {param}"));
+    if response.double_clicked() {
+        set(setter, param, param.default_plain_value());
+    } else if response.drag_started() {
+        setter.begin_set_parameter(param);
+        ui.data_mut(|d| d.insert_temp(id, param.unmodulated_normalized_value()));
+    } else if response.dragged() {
+        let fine = ui.input(|i| i.modifiers.shift);
+        let delta = -response.drag_delta().y / column.height() / if fine { 5.0 } else { 1.0 };
+        let normalized = ui.data_mut(|d| {
+            let value = d.get_temp_mut_or(id, param.unmodulated_normalized_value());
+            *value = (*value + delta).clamp(0.0, 1.0);
+            *value
+        });
+        setter.set_parameter_normalized(param, normalized);
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(param);
+    }
+
+    let painter = ui.painter();
+    let x = column.center().x;
+    // The slot.
+    painter.rect_filled(Rect::from_center_size(Pos2::new(x, column.center().y), Vec2::new(4.0, column.height() + 8.0)), 2.0, Color32::from_gray(4));
+    // The fill from 0 dB to the value, in the pedal's colour.
+    let value = param.value();
+    let (y0, y) = (y_of(0.0), y_of(value));
+    if (y - y0).abs() > 0.5 {
+        painter.rect_filled(Rect::from_x_y_ranges(x - 1.5..=x + 1.5, y.min(y0)..=y.max(y0)), 1.0, color);
+    }
+    // The cap.
+    let cap_w = (column.width() - 8.0).clamp(10.0, 16.0);
+    let cap = Rect::from_center_size(Pos2::new(x, y), Vec2::new(cap_w, 20.0));
+    let active = response.hovered() || response.dragged();
+    painter.rect_filled(cap.translate(Vec2::new(0.0, 2.0)), 4.0, Color32::from_black_alpha(140));
+    painter.rect_filled(cap, 4.0, if active { Color32::from_rgb(252, 248, 232) } else { Color32::from_rgb(228, 222, 200) });
+    painter.line_segment([Pos2::new(cap.left() + 2.0, y), Pos2::new(cap.right() - 2.0, y)], Stroke::new(1.5, Color32::from_gray(70)));
+    let text = if value.abs() >= 10.0 { format!("{value:+.0}") } else if value == 0.0 { "0".to_owned() } else { format!("{value:+.1}") };
+    painter.text(Pos2::new(x, column.bottom() + 6.0), Align2::CENTER_TOP, text, FontId::proportional(9.0), if value == 0.0 { DIM } else { LABEL });
 }
 
 /// A knob with its name and value under it. Drag up and down to turn it (hold Shift for fine
