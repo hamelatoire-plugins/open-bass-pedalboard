@@ -10,8 +10,10 @@ GPL-3.0-or-later.
 ## The pedals
 
 This is the usual order, and a new instance starts in it ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
-**Drag a pedal by its name** to another slot to change the order; **Reset order** in the header puts it
-back. The order is saved with the session ([ADR 0013](docs/adr/0013-reorderable-pedals.md)).
+**Drag a pedal by its name** to another slot to change the order ([ADR 0013](docs/adr/0013-reorderable-pedals.md)),
+and **drag the border between two pedals** to make one wider and the other narrower; double-click it to even
+them out ([ADR 0014](docs/adr/0014-resizable-pedals.md)). **Reset layout** in the header puts back the usual
+order and widths. Both are saved with the session.
 Every pedal starts off, and with all of them off the sound passes through unchanged.
 
 1. **Compressor**: Input, Attack, Release, Ratio (4:1, 8:1, 12:1, 20:1) and Output, with a

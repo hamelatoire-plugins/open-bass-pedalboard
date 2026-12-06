@@ -3,6 +3,7 @@
 
 use crate::chain::{moved, Order, Pedal as Kind, DEFAULT_ORDER, PEDALS};
 use crate::dsp::Coeffs;
+use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pedals::{
     comp_gain_db, drive_curve, eq_band, drive_gain, filter_max_hz, filter_q, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
@@ -186,15 +187,16 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
         painter.circle_filled(centre, 4.5, if on_of(kind).value() { pedal_color(kind) } else { Color32::from_gray(48) });
         x -= 14.0;
     }
-    if order != DEFAULT_ORDER {
+    if order != DEFAULT_ORDER || !p.widths.is_default() {
         let button = Rect::from_min_max(Pos2::new(x - 108.0, rect.center().y - 10.0), Pos2::new(x - 8.0, rect.center().y + 10.0));
-        let text = egui::RichText::new("RESET ORDER").size(10.0).color(TEXT);
+        let text = egui::RichText::new("RESET LAYOUT").size(10.0).color(TEXT);
         if ui
             .put(button, egui::Button::new(text).fill(Color32::from_gray(40)))
-            .on_hover_text("Put the pedals back in their usual order: compressor, octaver, overdrive, envelope filter, chorus, delay, EQ")
+            .on_hover_text("Put the pedals back in their usual order (compressor, octaver, overdrive, envelope filter, chorus, delay, EQ) and make them all the same width")
             .clicked()
         {
             p.order.set(&DEFAULT_ORDER);
+            p.widths.reset();
         }
     }
 }
@@ -218,12 +220,22 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let out_rect = Rect::from_min_max(Pos2::new(inner.right() - side, inner.top()), inner.max);
     let board = Rect::from_min_max(Pos2::new(in_rect.right() + gap, inner.top()), Pos2::new(out_rect.left() - gap, inner.bottom()));
     let row_h = (board.height() - row_gap) / 2.0;
-    let row = |r: usize, i: usize, n: usize| {
-        let w = (board.width() - gap * (n - 1) as f32) / n as f32;
-        Rect::from_min_size(Pos2::new(board.left() + i as f32 * (w + gap), board.top() + r as f32 * (row_h + row_gap)), Vec2::new(w, row_h))
-    };
-    // The slots on the board, in signal order: four along the top, three along the bottom.
-    let slots: [Rect; PEDALS] = [row(0, 0, 4), row(0, 1, 4), row(0, 2, 4), row(0, 3, 4), row(1, 0, 3), row(1, 1, 3), row(1, 2, 3)];
+    let order = p.order.get();
+    let weights = p.widths.get();
+    // The slots on the board, in signal order: four along the top, three along the bottom,
+    // each as wide as its pedal's share of the row (ADR 0014).
+    let mut slots = [Rect::NOTHING; PEDALS];
+    for (r, range) in ROWS.iter().enumerate() {
+        let n = range.len();
+        let row_weights: Vec<f32> = range.clone().map(|slot| weights[order[slot] as usize]).collect();
+        let widths = row_widths(&row_weights, board.width() - gap * (n - 1) as f32, MIN_PEDAL_WIDTH);
+        let top = board.top() + r as f32 * (row_h + row_gap);
+        let mut x = board.left();
+        for (slot, w) in range.clone().zip(widths) {
+            slots[slot] = Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, row_h));
+            x += w + gap;
+        }
+    }
 
     // The cable goes under everything, in signal order.
     let jack_y = |r: Rect| r.top() + 62.0;
@@ -247,11 +259,67 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, y1, true);
     io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, y2, false);
 
-    let order = p.order.get();
     for (slot, (&kind, &rect)) in order.iter().zip(&slots).enumerate() {
         draw_pedal(ui, setter, kind, rect, slot + 1, p, shared);
     }
+    resize_borders(ui, p, &order, &slots, jack_y);
     reorder(ui, p, &order, &slots);
+}
+
+/// The slots in each row of the board.
+const ROWS: [std::ops::Range<usize>; 2] = [0..4, 4..7];
+
+/// The borders between neighbouring pedals: drag one to make the pedal on one side wider and
+/// the other narrower, double-click it to make them the same width (ADR 0014).
+fn resize_borders(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[Rect; PEDALS], jack_y: impl Fn(Rect) -> f32) {
+    let weights = p.widths.get();
+    for range in ROWS {
+        for slot in range.start..range.end - 1 {
+            let (left, right) = (slots[slot], slots[slot + 1]);
+            let (a, b) = (order[slot] as usize, order[slot + 1] as usize);
+            let gap = Rect::from_min_max(Pos2::new(left.right() - 2.0, left.top()), Pos2::new(right.left() + 2.0, left.bottom()));
+            let id = ui.scope_id().with(("border", slot));
+            let response = ui
+                .interact(gap, id, Sense::click_and_drag())
+                .on_hover_text("Drag to make these pedals wider or narrower. Double-click to make them the same width")
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if response.double_clicked() {
+                let mut new = weights;
+                let even = (weights[a] + weights[b]) / 2.0;
+                new[a] = even;
+                new[b] = even;
+                p.widths.set(&new);
+            } else if response.drag_started() {
+                // Work from where the drag started, so rounding never makes the border creep.
+                ui.data_mut(|d| d.insert_temp(id, (left.width(), right.width(), weights[a], weights[b], 0.0f32)));
+            } else if response.dragged() {
+                let start = ui.data(|d| d.get_temp::<(f32, f32, f32, f32, f32)>(id));
+                if let Some((wa, wb, ka, kb, moved_by)) = start {
+                    let moved_by = moved_by + response.drag_delta().x;
+                    ui.data_mut(|d| d.insert_temp(id, (wa, wb, ka, kb, moved_by)));
+                    let (na, nb) = resized((wa, wb), (ka, kb), moved_by, MIN_PEDAL_WIDTH);
+                    let mut new = weights;
+                    new[a] = na;
+                    new[b] = nb;
+                    p.widths.set(&new);
+                }
+            }
+
+            // A grip in the gap, above and below the cable, that lights up under the pointer.
+            let active = response.hovered() || response.dragged();
+            let x = (left.right() + right.left()) / 2.0;
+            let cable_y = jack_y(left);
+            let color = if active { Color32::from_gray(200) } else { Color32::from_gray(58) };
+            let painter = ui.painter();
+            for (y0, y1) in [(left.top() + 20.0, cable_y - 14.0), (cable_y + 14.0, left.bottom() - 20.0)] {
+                if y1 - y0 > 10.0 {
+                    let mid = (y0 + y1) / 2.0;
+                    let half = if active { (y1 - y0) / 2.0 } else { ((y1 - y0) / 2.0).min(18.0) };
+                    painter.line_segment([Pos2::new(x, mid - half), Pos2::new(x, mid + half)], Stroke::new(if active { 3.0 } else { 2.0 }, color));
+                }
+            }
+        }
+    }
 }
 
 /// Dragging a pedal by its name strip moves it to the slot it's dropped on, and the pedals
@@ -351,10 +419,10 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         Kind::Oct => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "OCTAVER", color: OCT, on: &p.oct.on, hover: "Adds notes one octave up and one or two octaves down. Best on one note at a time" });
         knobs(ui, setter, r, OCT, &[
-            Knob::new(&p.oct.dry, "DIRECT", "The level of the original note", 0.0),
-            Knob::new(&p.oct.up, "+1 OCT", "The level of the note an octave above", 0.0),
-            Knob::new(&p.oct.sub, "-1 OCT", "The level of the note an octave below", 0.0),
-            Knob::new(&p.oct.sub2, "-2 OCT", "The level of the note two octaves below, for synth-like depth", 0.0),
+            Knob::new(&p.oct.dry, "DIRECT", "The level of the original note", 0.0).short("DIR"),
+            Knob::new(&p.oct.up, "+1 OCT", "The level of the note an octave above", 0.0).short("+1"),
+            Knob::new(&p.oct.sub, "-1 OCT", "The level of the note an octave below", 0.0).short("-1"),
+            Knob::new(&p.oct.sub2, "-2 OCT", "The level of the note two octaves below, for synth-like depth", 0.0).short("-2"),
         ]);
         octave_display(ui, display, p);
         }
@@ -547,7 +615,7 @@ fn knobs(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, color: Color32, ro
     let size = (width - 10.0).clamp(26.0, 40.0);
     for (i, k) in row.iter().enumerate() {
         let area = Rect::from_min_size(Pos2::new(rect.left() + 6.0 + i as f32 * width, rect.top() + 38.0), Vec2::new(width, 80.0));
-        let label = if width < 46.0 { k.short.unwrap_or(k.label) } else { k.label };
+        let label = if width < 52.0 { k.short.unwrap_or(k.label) } else { k.label };
         knob(ui, setter, k.param, label, k.hover, color, k.origin, size, area);
     }
 }

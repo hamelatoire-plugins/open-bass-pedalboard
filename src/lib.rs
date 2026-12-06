@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 mod editor;
 pub mod chain;
+pub mod layout;
 pub mod dsp;
 pub mod pedals;
 
@@ -236,6 +237,9 @@ pub struct BassPedalboardParams {
     /// The order of the pedals, saved with the session but not a parameter (ADR 0013).
     #[persist = "order"]
     pub order: chain::ChainOrder,
+    /// How wide each pedal is on the board, saved with the session (ADR 0014).
+    #[persist = "widths"]
+    pub widths: layout::PedalWidths,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -262,6 +266,7 @@ impl Default for BassPedalboardParams {
         let d = Settings::default();
         Self {
             order: chain::ChainOrder::default(),
+            widths: layout::PedalWidths::default(),
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             comp: CompParams {
@@ -568,6 +573,18 @@ mod tests {
         assert_eq!(loaded.order.get(), chain::DEFAULT_ORDER);
         loaded.deserialize_fields(&saved);
         assert_eq!(loaded.order.get()[0], chain::Pedal::Eq);
+    }
+
+    #[test]
+    fn the_widths_are_saved_with_the_session() {
+        let params = BassPedalboardParams::default();
+        let mut widths = [1.0; chain::PEDALS];
+        widths[chain::Pedal::Eq as usize] = 2.0;
+        params.widths.set(&widths);
+        let saved = params.serialize_fields();
+        let loaded = BassPedalboardParams::default();
+        loaded.deserialize_fields(&saved);
+        assert_eq!(loaded.widths.get()[chain::Pedal::Eq as usize], 2.0);
     }
 
     #[test]
