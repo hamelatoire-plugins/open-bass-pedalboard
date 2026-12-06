@@ -67,3 +67,5 @@ The name of the preset last loaded or saved is the `user-preset` persisted field
 - With parallel paths (ADR 0019), a preset has to hold the whole tree, with the same version as the saved board. Not built: the board here is the seven-slot chain.
 - A fix to `user_presets.rs` still has to be copied to every plugin. A fix to this menu's dialogs lives here only.
 - The header's reset button is labelled **RESET** now, not "Reset layout" as in ADR 0014, so the preset menu fits beside it at the minimum width of 900 pixels.
+
+Auto gain (ADR 0022) is left out of presets with Input and Output (`KEPT`).

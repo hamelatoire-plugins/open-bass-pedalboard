@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod editor;
 pub mod amp;
 pub mod analyzer;
+pub mod auto_gain;
 pub mod convolver;
 pub mod engine;
 pub mod ir;
@@ -55,6 +56,7 @@ pub struct Shared {
     pub gate_open: AtomicBool,
     pub gate_level_db: AtomicF32,
     pub freeze_holding: AtomicBool,
+    pub auto_gain_db: AtomicF32,
 }
 
 impl Default for Shared {
@@ -70,6 +72,7 @@ impl Default for Shared {
             gate_open: AtomicBool::new(false),
             gate_level_db: AtomicF32::new(FLOOR_DB),
             freeze_holding: AtomicBool::new(false),
+            auto_gain_db: AtomicF32::new(0.0),
         }
     }
 }
@@ -481,6 +484,9 @@ pub struct BassPedalboardParams {
     pub input: FloatParam,
     #[id = "output"]
     pub output: FloatParam,
+    /// Keep the output as loud as the input (ADR 0022).
+    #[id = "auto_gain"]
+    pub auto_gain: BoolParam,
     #[nested(id_prefix = "comp", group = "Compressor")]
     pub comp: CompParams,
     #[nested(id_prefix = "oct", group = "Octaver")]
@@ -565,6 +571,7 @@ impl Default for BassPedalboardParams {
             ir_path: Arc::new(Mutex::new(String::new())),
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
+            auto_gain: BoolParam::new("Auto gain", d.auto_gain),
             comp: CompParams {
                 on: BoolParam::new("Compressor", d.comp.on),
                 input: db_param("Comp input", d.comp.input_db, -12.0, 24.0),
@@ -792,6 +799,7 @@ impl BassPedalboardParams {
         Settings {
             input_db: self.input.value(),
             output_db: self.output.value(),
+            auto_gain: self.auto_gain.value(),
             comp: CompSettings {
                 on: self.comp.on.value(),
                 input_db: self.comp.input.value(),
@@ -1081,6 +1089,7 @@ impl Plugin for OpenBassPedalboard {
         shared.gate_open.store(readout.gate_open, Ordering::Relaxed);
         shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
         shared.freeze_holding.store(readout.freeze_holding, Ordering::Relaxed);
+        shared.auto_gain_db.store(readout.auto_gain_db, Ordering::Relaxed);
         ProcessStatus::Normal
     }
 }

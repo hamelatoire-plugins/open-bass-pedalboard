@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 
 /// The parameters a preset leaves alone: the input and output levels stay what they are, so a
 /// preset sounds right with any bass and any level into the host (ADR 0020).
-pub const KEPT: [&str; 2] = ["input", "output"];
+pub const KEPT: [&str; 3] = ["input", "output", "auto_gain"];
 
 /// Keys for the board in a preset's values: `board_slot_<slot>` holds the effect's index,
 /// `board_path_<slot>` 1 when that effect is on path B (ADR 0019), and `board_width_<effect index>`

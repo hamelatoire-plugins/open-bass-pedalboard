@@ -3,6 +3,7 @@
 
 use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
+use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
 pub use crate::effects::*;
@@ -99,6 +100,8 @@ pub struct EqSettings {
 pub struct Settings {
     pub input_db: f32,
     pub output_db: f32,
+    /// Keep the output as loud as the input (ADR 0022).
+    pub auto_gain: bool,
     pub comp: CompSettings,
     pub oct: OctSettings,
     pub drive: DriveSettings,
@@ -127,6 +130,7 @@ impl Default for Settings {
         Self {
             input_db: 0.0,
             output_db: 0.0,
+            auto_gain: false,
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
@@ -844,6 +848,8 @@ impl Merger {
 /// What the editor shows about the pedals' insides.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Readout {
+    /// The gain auto gain is applying, in dB.
+    pub auto_gain_db: f32,
     pub comp_reduction_db: f32,
     pub filter_cutoff_hz: f32,
     /// The tuner's note in Hz, or 0 with none.
@@ -894,6 +900,7 @@ pub struct Board {
     cab: CabPedal,
     /// The NAM and Cab pedals' engines, shared with the loader (ADR 0021).
     engines: Arc<Engines>,
+    auto: AutoGain,
     /// Delays the other path by the NAM pedal's latency when it's on one path (ADR 0019, 0021).
     compensate: [DelayLine; MAX_CHANNELS],
     /// What's running, and what to change to (ADR 0013).
@@ -943,6 +950,7 @@ impl Board {
             cab: CabPedal::new(sample_rate),
             engines,
             compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
+            auto: AutoGain::new(sample_rate),
             active: setup,
             next: setup,
             swap_gain: 1.0,
@@ -973,6 +981,7 @@ impl Board {
         self.splitter.reset();
         self.nam.reset();
         self.cab.reset();
+        self.auto.reset();
         for l in &mut self.compensate {
             l.reset();
         }
@@ -1024,6 +1033,7 @@ impl Board {
         self.freeze.set(&s.freeze);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
+        self.auto.set(s.auto_gain);
         self.splitter.set(sr, &s.split);
         self.merger.set(&s.merge);
         self.next.split = s.split.on;
@@ -1212,6 +1222,7 @@ impl Board {
             for x in &mut frame[..n] {
                 *x = if x.is_finite() { *x * self.input } else { 0.0 };
             }
+            self.auto.listen_in(&frame[..n]);
         }
         let setup = self.active;
         if setup.split {
@@ -1229,7 +1240,8 @@ impl Board {
             } else if self.swap_gain < 1.0 {
                 self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
             }
-            let gain = self.output * self.swap_gain;
+            let auto = self.auto.listen_out(&frame[..n]);
+            let gain = self.output * self.swap_gain * auto;
             for x in &mut frame[..n] {
                 *x = flush(*x * gain);
             }
@@ -1250,6 +1262,7 @@ impl Board {
 
     pub fn readout(&self) -> Readout {
         Readout {
+            auto_gain_db: self.auto.gain_db(),
             comp_reduction_db: self.comp.reduction_db,
             filter_cutoff_hz: self.filter.cutoff,
             tuner_hz: self.tuner.freq(),
