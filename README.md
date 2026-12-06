@@ -13,7 +13,7 @@ GPL-3.0-or-later.
 This is the usual order, and a new instance starts in it ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
 **Drag a pedal by its name** to another slot to change the order ([ADR 0013](docs/adr/0013-reorderable-pedals.md)),
 and **drag the border between two pedals** to make one wider and the other narrower; double-click it to even
-them out ([ADR 0014](docs/adr/0014-resizable-pedals.md)). **Reset layout** in the header puts back the usual
+them out ([ADR 0014](docs/adr/0014-resizable-pedals.md)). **Reset** in the header puts back the usual
 order and widths. Both are saved with the session.
 Every pedal starts off, and with all of them off the sound passes through unchanged.
 
@@ -71,6 +71,17 @@ are drawn as two lanes under the Split.
 
 Split and Merge take slots, so a board with a split has up to five effects. Each effect appears once
 on the board, on either path. No latency, and sessions saved before this load as one path.
+
+## Presets
+
+The preset menu in the header saves the whole board: every knob, which effect is in each slot, the order
+and the widths ([ADR 0020](docs/adr/0020-user-presets.md)). **Save** asks for a name, **Delete** removes the
+selected preset's file, and **Folder** opens the presets folder: `Documents\Hamelatoire\Open Bass Pedalboard\Presets`
+on Windows and Linux, `~/Library/Audio/Presets/Hamelatoire/Open Bass Pedalboard/Presets` on macOS. Each preset
+is one JSON file, so you can copy them between machines. Input and Output aren't part of a preset, so they stay
+where they are when one loads. Loading fades the board, so it doesn't click.
+
+<img src="docs/screenshots/preset-menu.png" alt="The header with the preset menu open: three user presets listed under the name Custom, with Save, Delete and Folder beside it">
 
 ## Building
 

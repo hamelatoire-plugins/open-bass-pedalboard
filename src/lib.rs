@@ -1,7 +1,7 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 mod editor;
 pub mod analyzer;
@@ -11,6 +11,8 @@ pub mod pitch;
 pub mod layout;
 pub mod dsp;
 pub mod pedals;
+pub mod preset_menu;
+pub mod user_presets;
 
 use pedals::{
     Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings,
@@ -458,6 +460,10 @@ pub struct BassPedalboardParams {
     /// How wide each pedal is on the board, saved with the session (ADR 0014).
     #[persist = "widths"]
     pub widths: layout::PedalWidths,
+    /// The name of the user preset the editor last loaded or saved, or empty for none. Saved
+    /// with the session, not a parameter (ADR 0020).
+    #[persist = "user-preset"]
+    pub user_preset: Arc<RwLock<String>>,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -509,6 +515,7 @@ impl Default for BassPedalboardParams {
         Self {
             order: chain::ChainOrder::default(),
             widths: layout::PedalWidths::default(),
+            user_preset: Arc::new(RwLock::new(String::new())),
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             comp: CompParams {
@@ -1035,6 +1042,17 @@ mod tests {
         let loaded = BassPedalboardParams::default();
         loaded.deserialize_fields(&saved);
         assert_eq!(loaded.widths.get()[chain::Pedal::Eq as usize], 2.0);
+    }
+
+    #[test]
+    fn the_user_preset_name_is_saved_with_the_session() {
+        let params = BassPedalboardParams::default();
+        *params.user_preset.write().unwrap() = "Slap".to_owned();
+        let saved = params.serialize_fields();
+        assert!(saved.contains_key("user-preset"), "{saved:?}");
+        let loaded = BassPedalboardParams::default();
+        loaded.deserialize_fields(&saved);
+        assert_eq!(loaded.user_preset.read().unwrap().as_str(), "Slap");
     }
 
     #[test]

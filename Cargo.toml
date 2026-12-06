@@ -24,6 +24,10 @@ nice-plug-egui = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 # The tuner pedal's pitch detection (src/pitch.rs, from Open Guitar Tuner). MIT or Apache-2.0.
 realfft = "3"
+# User presets (src/user_presets.rs, copied from Open Lo-fi, ADR 0016 there).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
 
 [dev-dependencies]
 # The allocator nice-plug's `assert_process_allocs` installs, so tests can make the same check.

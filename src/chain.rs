@@ -116,6 +116,10 @@ pub fn from_indices(indices: &[u8]) -> Option<Layout> {
     let mut layout = Layout::default();
     let mut seen = [false; KINDS];
     for (slot, &entry) in entries.iter().enumerate() {
+        // An effect's number, plus 32 on path B: nothing at 64 or above.
+        if entry >= 2 * PATH_B {
+            return None;
+        }
         let index = entry % PATH_B;
         let pedal = Pedal::from_index(index)?;
         if std::mem::replace(&mut seen[index as usize], true) {
