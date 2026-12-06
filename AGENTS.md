@@ -10,12 +10,13 @@ cargo xtask bundle bass-pedalboard --release          # target/bundled/OpenBassP
 cargo run --release --bin bass-pedalboard-standalone -- --input-device ""
 ```
 
-Check changes to the editor in a host or the standalone, since the tests only cover the processing. Listen to changes to a pedal on a real bass too (ADR 0019 and ADR 0020, proposed, plan parallel paths and user presets): the tests check pitch, levels and stability, not how it sounds.
+Check changes to the editor in a host or the standalone, since the tests only cover the processing. Listen to changes to a pedal on a real bass too (ADR 0019, proposed, plans parallel paths): the tests check pitch, levels and stability, not how it sounds.
 
 ## Where things are
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
 - `src/chain.rs`: which effect is in each slot, saved with the session as one atomic word (ADR 0013, ADR 0018). `Pedal`'s numbers are saved: never renumber them, add new effects at the end.
+- `src/user_presets.rs`: copied unchanged from Open Lo-fi (its ADR 0016): the preset files, with save, load, delete and the folder. Don't edit it here. `src/preset_menu.rs`: the header's preset menu and the board in a preset (ADR 0020). Presets leave out Input and Output (`KEPT`).
 - `src/layout.rs`: each pedal's saved width and how a row shares its room (ADR 0014). The editor only.
 - `src/effects.rs`: the ten effects added in ADR 0018. `src/pitch.rs` and `src/analyzer.rs`: the tuner's pitch detection, copied unchanged from Open Guitar Tuner; a fix goes there too.
 - `src/pedals.rs`: the seven pedals and the `Board` that runs them in the saved order (ADR 0003, ADR 0004, ADR 0013). `Settings` holds the defaults every parameter takes.
@@ -30,6 +31,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - **Everything off is a bit-exact bypass, and nothing adds latency:** `every_pedal_off_is_a_bit_exact_bypass`, ADR 0003. Pedals start off.
 - **No NaNs or denormals out:** non-finite input is treated as silence and outputs are flushed (`nan_free_with_everything_on_at_extremes`).
 - **Saved identities are permanent:** hosts save the parameter `#[id]`s, enum variant `#[id]`s, nested `id_prefix`es, the `order` and `widths` persist keys and `Pedal`'s numbers (ADR 0013, ADR 0014). A replaced control keeps its id as a hidden, unused parameter so old sessions load (`the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden`, ADR 0010, 0011, 0015, 0016). Hosts also save `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0008), the installer's `AppId` (ADR 0007) and the macOS package identifiers (ADR 0009). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Preset keys are permanent:** `user-preset` (the last preset, ADR 0020) and the board keys in preset files, `board_slot_<slot>` and `board_width_<effect>`, are saved like the IDs above. No parameter may use a `board_` prefix (`no_parameter_id_is_a_board_key`).
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests

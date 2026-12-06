@@ -4,6 +4,7 @@
 use crate::chain::{moved, with, Order, Pedal as Kind, DEFAULT_ORDER, SLOTS};
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
+use crate::preset_menu::BoardPresets;
 use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
@@ -56,6 +57,10 @@ const REVERB: Color32 = Color32::from_rgb(160, 130, 215);
 const WAH: Color32 = Color32::from_rgb(210, 160, 95);
 const FREEZE: Color32 = Color32::from_rgb(140, 215, 245);
 
+/// Where the preset menu starts in the header, from its left edge, and how much room it gets.
+const PRESET_MENU_X: f32 = 290.0;
+const PRESET_MENU_WIDTH: f32 = 300.0;
+
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(1120.0, 700.0);
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 600.0);
 
@@ -76,7 +81,7 @@ pub fn create(editor_state: Arc<EguiEditorState>, params: Arc<BassPedalboardPara
         editor_state,
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
-        PedalboardEditor { params, shared, gui: None, meters: Meters::default() },
+        PedalboardEditor { presets: BoardPresets::new(params.user_preset.clone()), params, shared, gui: None, meters: Meters::default() },
     )
 }
 
@@ -111,6 +116,8 @@ pub struct PedalboardEditor {
     /// Only set while the window is open.
     gui: Option<GuiContext>,
     meters: Meters,
+    /// The header's preset menu (ADR 0020).
+    presets: BoardPresets,
 }
 
 impl NiceEguiApp for PedalboardEditor {
@@ -125,6 +132,7 @@ impl NiceEguiApp for PedalboardEditor {
         style.visuals.panel_fill = BACKGROUND;
         ctx.set_global_style(style);
         self.gui = Some(gui);
+        self.presets.refresh();
         Ok(())
     }
 
@@ -138,6 +146,7 @@ impl NiceEguiApp for PedalboardEditor {
         };
         let setter = &gui.param_setter();
         let (params, shared) = (&*self.params, &*self.shared);
+        let presets = &mut self.presets;
         self.meters.update(shared);
         let meters = &self.meters;
         ui.ctx().request_repaint();
@@ -147,6 +156,10 @@ impl NiceEguiApp for PedalboardEditor {
             ui.allocate_rect(full, Sense::hover());
             let header = Rect::from_min_size(full.min, Vec2::new(full.width(), 30.0));
             header_bar(ui, header, params);
+            // The preset menu sits after the title, in the room the title leaves.
+            let menu = Rect::from_min_size(header.min + Vec2::new(PRESET_MENU_X, 0.0), Vec2::new(PRESET_MENU_WIDTH, header.height()));
+            let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            presets.ui(&mut menu_ui, gui, params);
             let board = Rect::from_min_max(Pos2::new(full.left(), header.bottom() + 8.0), full.max);
             pedalboard(ui, setter, board, params, shared, meters);
         });
@@ -191,8 +204,8 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
         x -= 14.0;
     }
     if order != DEFAULT_ORDER || !p.widths.is_default() {
-        let button = Rect::from_min_max(Pos2::new(x - 108.0, rect.center().y - 10.0), Pos2::new(x - 8.0, rect.center().y + 10.0));
-        let text = egui::RichText::new("RESET LAYOUT").size(10.0).color(TEXT);
+        let button = Rect::from_min_max(Pos2::new(x - 64.0, rect.center().y - 10.0), Pos2::new(x - 8.0, rect.center().y + 10.0));
+        let text = egui::RichText::new("RESET").size(10.0).color(TEXT);
         if ui
             .put(button, egui::Button::new(text).fill(Color32::from_gray(40)))
             .on_hover_text("Put the pedals back in their usual order (compressor, octaver, overdrive, envelope filter, chorus, delay, EQ) and make them all the same width")
