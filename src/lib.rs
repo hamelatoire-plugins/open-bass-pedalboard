@@ -1,0 +1,457 @@
+use nice_plug::prelude::*;
+use nice_plug_egui::EguiEditorState;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+mod editor;
+pub mod dsp;
+pub mod pedals;
+
+use pedals::{
+    Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, OctSettings, Settings,
+    MAX_CHANNELS, MAX_DELAY_MS,
+};
+
+/// The meters' floor, in dB.
+pub const FLOOR_DB: f32 = -120.0;
+
+pub fn gain_to_db(gain: f32) -> f32 {
+    if gain > 0.0 {
+        (20.0 * gain.log10()).max(FLOOR_DB)
+    } else {
+        FLOOR_DB
+    }
+}
+
+/// What the audio thread hands to the editor.
+pub struct Shared {
+    /// The peak of each input and output channel since the editor last read it, in dB.
+    pub input_peak: [AtomicF32; MAX_CHANNELS],
+    pub output_peak: [AtomicF32; MAX_CHANNELS],
+    /// The compressor's gain reduction at the end of the last block, in dB (0 or below).
+    pub comp_reduction_db: AtomicF32,
+    /// The envelope filter's cutoff at the end of the last block, in Hz.
+    pub filter_cutoff_hz: AtomicF32,
+    pub channels: AtomicUsize,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            input_peak: std::array::from_fn(|_| AtomicF32::new(FLOOR_DB)),
+            output_peak: std::array::from_fn(|_| AtomicF32::new(FLOOR_DB)),
+            comp_reduction_db: AtomicF32::new(0.0),
+            filter_cutoff_hz: AtomicF32::new(0.0),
+            channels: AtomicUsize::new(2),
+        }
+    }
+}
+
+fn store_max(atomic: &AtomicF32, value: f32) {
+    if value > atomic.load(Ordering::Relaxed) {
+        atomic.store(value, Ordering::Relaxed);
+    }
+}
+
+fn percent(name: &str, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_smoother(SmoothingStyle::Linear(30.0))
+        .with_unit(" %")
+        .with_value_to_string(Arc::new(|v| format!("{:.0}", v * 100.0)))
+        .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches('%').trim().parse::<f32>().ok().map(|v| v / 100.0)))
+}
+
+fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min, max })
+        .with_smoother(SmoothingStyle::Linear(30.0))
+        .with_step_size(0.1)
+        .with_unit(" dB")
+}
+
+#[derive(Params)]
+pub struct CompParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "sustain"]
+    pub sustain: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
+#[derive(Params)]
+pub struct OctParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "sub"]
+    pub sub: FloatParam,
+    #[id = "dry"]
+    pub dry: FloatParam,
+}
+
+#[derive(Params)]
+pub struct DriveParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "tone"]
+    pub tone: FloatParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
+#[derive(Params)]
+pub struct FilterParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "sens"]
+    pub sens: FloatParam,
+    #[id = "range"]
+    pub range: FloatParam,
+    #[id = "res"]
+    pub res: FloatParam,
+    #[id = "down"]
+    pub down: BoolParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+}
+
+#[derive(Params)]
+pub struct ChorusParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+}
+
+#[derive(Params)]
+pub struct DelayParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "time"]
+    pub time: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+}
+
+#[derive(Params)]
+pub struct EqParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "low"]
+    pub low: FloatParam,
+    #[id = "mid"]
+    pub mid: FloatParam,
+    #[id = "high"]
+    pub high: FloatParam,
+}
+
+#[derive(Params)]
+pub struct BassPedalboardParams {
+    #[id = "input"]
+    pub input: FloatParam,
+    #[id = "output"]
+    pub output: FloatParam,
+    #[nested(id_prefix = "comp", group = "Compressor")]
+    pub comp: CompParams,
+    #[nested(id_prefix = "oct", group = "Octaver")]
+    pub oct: OctParams,
+    #[nested(id_prefix = "drive", group = "Overdrive")]
+    pub drive: DriveParams,
+    #[nested(id_prefix = "filter", group = "Envelope filter")]
+    pub filter: FilterParams,
+    #[nested(id_prefix = "chorus", group = "Chorus")]
+    pub chorus: ChorusParams,
+    #[nested(id_prefix = "delay", group = "Delay")]
+    pub delay: DelayParams,
+    #[nested(id_prefix = "eq", group = "EQ")]
+    pub eq: EqParams,
+}
+
+impl Default for BassPedalboardParams {
+    fn default() -> Self {
+        // One source for every default, so the engine's and the host's agree.
+        let d = Settings::default();
+        Self {
+            input: db_param("Input", d.input_db, -24.0, 24.0),
+            output: db_param("Output", d.output_db, -24.0, 12.0),
+            comp: CompParams {
+                on: BoolParam::new("Compressor", d.comp.on),
+                sustain: percent("Sustain", d.comp.sustain),
+                level: db_param("Comp level", d.comp.level_db, -12.0, 12.0),
+            },
+            oct: OctParams {
+                on: BoolParam::new("Octaver", d.oct.on),
+                sub: percent("Octave down", d.oct.sub),
+                dry: percent("Octave dry", d.oct.dry),
+            },
+            drive: DriveParams {
+                on: BoolParam::new("Overdrive", d.drive.on),
+                drive: percent("Drive", d.drive.drive),
+                tone: percent("Tone", d.drive.tone),
+                blend: percent("Clean blend", d.drive.blend),
+                level: db_param("Drive level", d.drive.level_db, -18.0, 12.0),
+            },
+            filter: FilterParams {
+                on: BoolParam::new("Envelope filter", d.filter.on),
+                sens: percent("Sensitivity", d.filter.sens),
+                range: percent("Range", d.filter.range),
+                res: percent("Resonance", d.filter.res),
+                down: BoolParam::new("Filter down", d.filter.down),
+                mix: percent("Filter mix", d.filter.mix),
+            },
+            chorus: ChorusParams {
+                on: BoolParam::new("Chorus", d.chorus.on),
+                rate: FloatParam::new(
+                    "Chorus rate",
+                    d.chorus.rate_hz,
+                    FloatRange::Skewed { min: 0.1, max: 8.0, factor: FloatRange::skew_factor(-1.0) },
+                )
+                .with_unit(" Hz")
+                .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                depth: percent("Chorus depth", d.chorus.depth),
+                mix: percent("Chorus mix", d.chorus.mix),
+            },
+            delay: DelayParams {
+                on: BoolParam::new("Delay", d.delay.on),
+                time: FloatParam::new(
+                    "Delay time",
+                    d.delay.time_ms,
+                    FloatRange::Skewed { min: 20.0, max: MAX_DELAY_MS, factor: FloatRange::skew_factor(-1.0) },
+                )
+                .with_step_size(1.0)
+                .with_unit(" ms"),
+                feedback: percent("Feedback", d.delay.feedback),
+                mix: percent("Delay mix", d.delay.mix),
+            },
+            eq: EqParams {
+                on: BoolParam::new("EQ", d.eq.on),
+                low: db_param("Low", d.eq.low_db, -12.0, 12.0),
+                mid: db_param("Mid", d.eq.mid_db, -12.0, 12.0),
+                high: db_param("High", d.eq.high_db, -12.0, 12.0),
+            },
+        }
+    }
+}
+
+impl BassPedalboardParams {
+    /// The controls as the engine takes them, for the start of a block. The footswitches and
+    /// knobs are read once per block; the engine fades the footswitches itself.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            input_db: self.input.value(),
+            output_db: self.output.value(),
+            comp: CompSettings { on: self.comp.on.value(), sustain: self.comp.sustain.value(), level_db: self.comp.level.value() },
+            oct: OctSettings { on: self.oct.on.value(), sub: self.oct.sub.value(), dry: self.oct.dry.value() },
+            drive: DriveSettings {
+                on: self.drive.on.value(),
+                drive: self.drive.drive.value(),
+                tone: self.drive.tone.value(),
+                blend: self.drive.blend.value(),
+                level_db: self.drive.level.value(),
+            },
+            filter: FilterSettings {
+                on: self.filter.on.value(),
+                sens: self.filter.sens.value(),
+                range: self.filter.range.value(),
+                res: self.filter.res.value(),
+                down: self.filter.down.value(),
+                mix: self.filter.mix.value(),
+            },
+            chorus: ChorusSettings {
+                on: self.chorus.on.value(),
+                rate_hz: self.chorus.rate.value(),
+                depth: self.chorus.depth.value(),
+                mix: self.chorus.mix.value(),
+            },
+            delay: DelaySettings {
+                on: self.delay.on.value(),
+                time_ms: self.delay.time.value(),
+                feedback: self.delay.feedback.value(),
+                mix: self.delay.mix.value(),
+            },
+            eq: EqSettings { on: self.eq.on.value(), low_db: self.eq.low.value(), mid_db: self.eq.mid.value(), high_db: self.eq.high.value() },
+        }
+    }
+}
+
+pub struct OpenBassPedalboard {
+    params: Arc<BassPedalboardParams>,
+    editor_state: Arc<EguiEditorState>,
+    shared: Arc<Shared>,
+    /// Created in `activate()`, once the sample rate is known.
+    board: Option<Board>,
+}
+
+impl Default for OpenBassPedalboard {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(BassPedalboardParams::default()),
+            editor_state: editor::default_state(),
+            shared: Arc::new(Shared::default()),
+            board: None,
+        }
+    }
+}
+
+const fn layout(channels: u32) -> AudioIOLayout {
+    AudioIOLayout {
+        main_input_channels: NonZeroU32::new(channels),
+        main_output_channels: NonZeroU32::new(channels),
+        names: PortNames { layout: None, main_input: Some("Input"), main_output: Some("Output"), aux_inputs: &[], aux_outputs: &[] },
+        ..AudioIOLayout::const_default()
+    }
+}
+
+impl Plugin for OpenBassPedalboard {
+    const NAME: &'static str = "Open Bass Pedalboard";
+    const VENDOR: &'static str = "hamelatoire";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    // Mono first: a bass track is usually mono.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[layout(1), layout(2)];
+
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type Editor = editor::Editor;
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        editor::create(self.editor_state.clone(), self.params.clone(), self.shared.clone())
+    }
+
+    fn activate(
+        &mut self,
+        audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        context: &mut impl ActivateContext<Self>,
+    ) -> bool {
+        // The pedals add no latency (ADR 0003).
+        context.set_latency_samples(0);
+        let mut board = Board::new(buffer_config.sample_rate);
+        board.set_block(&self.params.settings());
+        self.board = Some(board);
+        let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
+        self.shared.channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
+        true
+    }
+
+    fn reset(&mut self) {
+        if let Some(board) = self.board.as_mut() {
+            board.reset();
+        }
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        _context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let Some(board) = self.board.as_mut() else {
+            return ProcessStatus::Normal;
+        };
+        let shared = &*self.shared;
+        board.set_block(&self.params.settings());
+
+        let mut in_peak = [0.0f32; MAX_CHANNELS];
+        let mut out_peak = [0.0f32; MAX_CHANNELS];
+        let mut frame = [0.0f32; MAX_CHANNELS];
+        for mut samples in buffer.iter_samples() {
+            let channels = samples.len().min(MAX_CHANNELS);
+            for c in 0..channels {
+                frame[c] = samples.get_mut(c).copied().unwrap_or(0.0);
+                in_peak[c] = in_peak[c].max(frame[c].abs());
+            }
+            board.process(&mut frame[..channels]);
+            for c in 0..channels {
+                if let Some(sample) = samples.get_mut(c) {
+                    *sample = frame[c];
+                }
+                out_peak[c] = out_peak[c].max(frame[c].abs());
+            }
+        }
+
+        for c in 0..MAX_CHANNELS {
+            store_max(&shared.input_peak[c], gain_to_db(in_peak[c]));
+            store_max(&shared.output_peak[c], gain_to_db(out_peak[c]));
+        }
+        let readout = board.readout();
+        shared.comp_reduction_db.store(readout.comp_reduction_db, Ordering::Relaxed);
+        shared.filter_cutoff_hz.store(readout.filter_cutoff_hz, Ordering::Relaxed);
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for OpenBassPedalboard {
+    const CLAP_ID: &'static str = "com.hamelatoire.bass-pedalboard";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("A bass pedalboard: compressor, octaver, overdrive, envelope filter, chorus, delay and EQ in one chain");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Mono, ClapFeature::Stereo];
+}
+
+impl Vst3Plugin for OpenBassPedalboard {
+    const VST3_CLASS_ID: [u8; 16] = *b"HamelatoireBpdl_";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Distortion];
+}
+
+nice_export_clap!(OpenBassPedalboard);
+nice_export_vst3!(OpenBassPedalboard);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_defaults_match_the_engine_defaults() {
+        assert_eq!(BassPedalboardParams::default().settings(), Settings::default());
+    }
+
+    #[test]
+    fn every_parameter_id_is_unique_and_there_are_no_pedals_on_by_default() {
+        let params = BassPedalboardParams::default();
+        let ids: Vec<String> = params.param_map().into_iter().map(|(id, _, _)| id).collect();
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(ids.len(), unique.len(), "{ids:?}");
+        assert!(ids.iter().any(|i| i == "drive_drive") && ids.iter().any(|i| i == "comp_on"), "{ids:?}");
+        let s = params.settings();
+        assert!(![s.comp.on, s.oct.on, s.drive.on, s.filter.on, s.chorus.on, s.delay.on, s.eq.on].contains(&true));
+    }
+
+    #[test]
+    fn processing_never_allocates() {
+        let mut board = Board::new(48_000.0);
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.delay.on = true;
+        s.chorus.on = true;
+        s.eq.on = true;
+        s.filter.on = true;
+        s.oct.on = true;
+        s.drive.on = true;
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            board.set_block(&s);
+            for i in 0..4_800 {
+                let mut x = [(i as f32 * 0.01).sin(), 0.0];
+                board.process(&mut x);
+            }
+        });
+    }
+}
