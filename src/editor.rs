@@ -9,7 +9,10 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
 };
-use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, SynthVoice, FLOOR_DB};
+use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
+use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
+use crate::ir::response_frequency;
+use crate::loading::{Loader, RESPONSE_POINTS};
 use crate::effects::{fuzz_curve, fuzz_gain, tremolo_gain, wah_hz, wah_q, FREEZE_SECONDS, WAH_HIGH_HZ, WAH_LOW_HZ};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape as Path, Stroke, StrokeKind, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
@@ -18,8 +21,9 @@ use nice_plug_egui::{
     RepaintNotifier,
 };
 use std::f32::consts::{PI, TAU};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 17, 20);
@@ -58,6 +62,8 @@ const WAH: Color32 = Color32::from_rgb(210, 160, 95);
 const FREEZE: Color32 = Color32::from_rgb(140, 215, 245);
 const SPLIT: Color32 = Color32::from_rgb(120, 225, 200);
 const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
+const NAM: Color32 = Color32::from_rgb(225, 85, 60);
+const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
@@ -78,13 +84,130 @@ pub fn default_state() -> Arc<EguiEditorState> {
     EguiEditorState::from_size(WINDOW_SIZE, 1.0)
 }
 
-pub fn create(editor_state: Arc<EguiEditorState>, params: Arc<BassPedalboardParams>, shared: Arc<Shared>) -> Option<Editor> {
+pub fn create(
+    editor_state: Arc<EguiEditorState>,
+    params: Arc<BassPedalboardParams>,
+    shared: Arc<Shared>,
+    loader: Arc<Loader>,
+    executor: AsyncExecutor<OpenBassPedalboard>,
+) -> Option<Editor> {
+    let files = Files { loader, executor, dialog_open: Arc::new(AtomicBool::new(false)), picked: Arc::new(Mutex::new(None)) };
     create_egui_editor(
         editor_state,
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
-        PedalboardEditor { presets: BoardPresets::new(params.user_preset.clone()), params, shared, gui: None, meters: Meters::default() },
+        PedalboardEditor { presets: BoardPresets::new(params.user_preset.clone()), params, shared, gui: None, meters: Meters::default(), files },
     )
+}
+
+/// Which file a dialog or a load is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FileKind {
+    Model,
+    Ir,
+}
+
+impl FileKind {
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            FileKind::Model => &["nam"],
+            FileKind::Ir => &["wav"],
+        }
+    }
+}
+
+/// The NAM and Cab pedals' files: choosing them, and loading them on the background thread
+/// (ADR 0021). Adapted from Open NAM Player's editor.
+struct Files {
+    loader: Arc<Loader>,
+    executor: AsyncExecutor<OpenBassPedalboard>,
+    dialog_open: Arc<AtomicBool>,
+    /// A file the dialog picked, for the next frame to load.
+    picked: Arc<Mutex<Option<(FileKind, PathBuf)>>>,
+}
+
+impl Files {
+    fn path(&self, kind: FileKind) -> String {
+        match kind {
+            FileKind::Model => self.loader.model_path(),
+            FileKind::Ir => self.loader.ir_path(),
+        }
+    }
+
+    /// Saves the path in the session and loads it on the background thread. An empty path
+    /// unloads.
+    fn load(&self, kind: FileKind, path: String) {
+        let executor = &self.executor;
+        match kind {
+            FileKind::Model => {
+                self.loader.set_model_path(path);
+                self.loader.request_model(|| executor.execute_background(Task::LoadModel));
+            }
+            FileKind::Ir => {
+                self.loader.set_ir_path(path);
+                self.loader.request_cab(|| executor.execute_background(Task::LoadCab));
+            }
+        }
+    }
+
+    /// Loads what the dialog picked, if anything. Once a frame.
+    fn poll(&self) {
+        let picked = self.picked.lock().ok().and_then(|mut p| p.take());
+        if let Some((kind, path)) = picked {
+            self.load(kind, path.to_string_lossy().into_owned());
+        }
+    }
+
+    /// Opens the file dialog. It blocks, so on Windows and Linux it runs on its own thread and
+    /// the host stays responsive; macOS only allows dialogs on the main thread.
+    fn open_dialog(&self, kind: FileKind) {
+        if self.dialog_open.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let current = self.path(kind);
+        let folder = std::path::Path::new(&current).parent().filter(|p| p.is_dir()).map(std::path::Path::to_owned);
+        let picked = self.picked.clone();
+        let open = self.dialog_open.clone();
+        let pick = move || {
+            let (title, filter) = match kind {
+                FileKind::Model => ("Load a NAM model", "NAM models"),
+                FileKind::Ir => ("Load a cabinet IR", "WAV impulse responses"),
+            };
+            let mut dialog = rfd::FileDialog::new().set_title(title).add_filter(filter, kind.extensions());
+            if let Some(folder) = folder {
+                dialog = dialog.set_directory(folder);
+            }
+            if let Some(path) = dialog.pick_file() {
+                if let Ok(mut p) = picked.lock() {
+                    *p = Some((kind, path));
+                }
+            }
+            open.store(false, Ordering::Release);
+        };
+        if cfg!(target_os = "macos") {
+            pick();
+        } else {
+            std::thread::spawn(pick);
+        }
+    }
+
+    /// Loads the previous or next file of the same kind in the same folder, wrapping around, so
+    /// a folder of captures can be tried one after another.
+    fn step(&self, kind: FileKind, direction: isize) {
+        let current = PathBuf::from(self.path(kind));
+        let Some(folder) = current.parent() else { return };
+        let Ok(entries) = std::fs::read_dir(folder) else { return };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| kind.extensions().iter().any(|x| x.eq_ignore_ascii_case(e))))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            return;
+        }
+        let at = files.iter().position(|p| *p == current).map_or(0, |i| (i as isize + direction).rem_euclid(files.len() as isize) as usize);
+        self.load(kind, files[at].to_string_lossy().into_owned());
+    }
 }
 
 /// The meters as drawn: they jump up to a new peak and fall back slowly.
@@ -120,6 +243,7 @@ pub struct PedalboardEditor {
     meters: Meters,
     /// The header's preset menu (ADR 0020).
     presets: BoardPresets,
+    files: Files,
 }
 
 impl NiceEguiApp for PedalboardEditor {
@@ -149,6 +273,8 @@ impl NiceEguiApp for PedalboardEditor {
         let setter = &gui.param_setter();
         let (params, shared) = (&*self.params, &*self.shared);
         let presets = &mut self.presets;
+        let files = &self.files;
+        files.poll();
         self.meters.update(shared);
         let meters = &self.meters;
         ui.ctx().request_repaint();
@@ -163,7 +289,7 @@ impl NiceEguiApp for PedalboardEditor {
             let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(egui::Layout::left_to_right(egui::Align::Center)));
             presets.ui(&mut menu_ui, gui, params);
             let board = Rect::from_min_max(Pos2::new(full.left(), header.bottom() + 8.0), full.max);
-            pedalboard(ui, setter, board, params, shared, meters);
+            pedalboard(ui, setter, board, params, shared, meters, files);
         });
     }
 }
@@ -229,7 +355,7 @@ struct Pedal<'a> {
     hover: &'a str,
 }
 
-fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedalboardParams, shared: &Shared, meters: &Meters) {
+fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedalboardParams, shared: &Shared, meters: &Meters, files: &Files) {
     ui.painter().rect_filled(area, 12.0, BOARD);
     let inner = area.shrink(12.0);
     let side = 78.0;
@@ -322,7 +448,7 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     }
 
     for (slot, (&kind, &rect)) in order.iter().zip(&slots).enumerate() {
-        draw_pedal(ui, setter, kind, rect, slot + 1, p, shared);
+        draw_pedal(ui, setter, kind, rect, slot + 1, p, shared, files);
     }
     // A switch on each effect between a Split and a Merge, to put it on path A or B (ADR 0019).
     if let Some((split, merge)) = split_merge {
@@ -610,6 +736,8 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Freeze => "FREEZE",
         Kind::Split => "SPLIT",
         Kind::Merge => "MERGE",
+        Kind::Nam => "NAM AMP",
+        Kind::Cab => "CAB IR",
     }
 }
 
@@ -634,11 +762,14 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Freeze => FREEZE,
         Kind::Split => SPLIT,
         Kind::Merge => MERGE,
+        Kind::Nam => NAM,
+        Kind::Cab => CAB,
     }
 }
 
 /// One pedal, in the slot `r`, numbered by its place in the chain.
-fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, number: usize, p: &BassPedalboardParams, shared: &Shared) {
+#[allow(clippy::too_many_arguments)]
+fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, number: usize, p: &BassPedalboardParams, shared: &Shared, files: &Files) {
     match kind {
         Kind::Comp => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "COMPRESSOR", color: COMP, on: &p.comp.on, hover: "Evens out loud and soft notes" });
@@ -816,6 +947,29 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         if footer_switch(ui, display, if crossover { "X-OVER" } else { "BOTH" }, p.split.on.value(), "X-OVER: lows to path A, highs to path B, so clean lows and effects on the highs. BOTH: each path gets the whole bass. Click to switch") {
             set(setter, &p.split.crossover, !crossover);
         }
+        }
+        Kind::Nam => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "NAM AMP", color: NAM, on: &p.nam.on, hover: "Plays a Neural Amp Modeler capture of a bass amp or preamp" });
+        knobs(ui, setter, r, NAM, &[
+            Knob::new(&p.nam.input, "INPUT", "The level into the capture: more drives it harder", p.nam.input.preview_normalized(0.0)),
+            Knob::new(&p.nam.output, "OUTPUT", "The level out of the capture", p.nam.output.preview_normalized(0.0)).short("OUT"),
+            Knob::new(&p.nam.blend, "CLEAN", "Clean bass under the capture, like a DI beside the amp", 0.0),
+        ]);
+        nam_display(ui, display, p, files);
+        let normalize = p.nam.normalize.value();
+        if footer_switch(ui, display, if normalize { "NORM" } else { "RAW" }, p.nam.on.value(), "NORM brings every capture to the same loudness, from its file. RAW plays it as captured. Click to switch") {
+            set(setter, &p.nam.normalize, !normalize);
+        }
+        }
+        Kind::Cab => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
+        knobs(ui, setter, r, CAB, &[
+            Knob::new(&p.cab.mix, "MIX", "The cabinet against the direct bass: blend in a DI for the low end", 0.0),
+            Knob::new(&p.cab.low_cut, "LOW CUT", "Takes out rumble below this", 0.0).short("LOW"),
+            Knob::new(&p.cab.high_cut, "HIGH CUT", "Takes out fizz above this", 0.0).short("HIGH"),
+            Knob::new(&p.cab.level, "LEVEL", "The level of the cabinet", p.cab.level.preview_normalized(0.0)),
+        ]);
+        cab_display(ui, display, p, files);
         }
         Kind::Merge => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "MERGE", color: MERGE, on: &p.merge.on, hover: "Joins the two paths back into one: a level and a pan for each, and a phase flip for B" });
@@ -1586,6 +1740,118 @@ fn freeze_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &
         painter.circle_filled(centre + Vec2::angled(angle) * radius, 4.0, color);
         painter.text(centre, Align2::CENTER_CENTER, format!("{:.2} s", FREEZE_SECONDS), FontId::proportional(10.0), LABEL);
     }
+}
+
+/// The file a NAM or Cab pedal plays, with arrows to step through its folder and a LOAD
+/// button. Returns the rect left for the pedal's own drawing.
+fn file_row(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, color: Color32, files: &Files, kind: FileKind, name: &str, error: Option<&str>) -> Rect {
+    let row = Rect::from_min_max(rect.min + Vec2::new(4.0, 4.0), Pos2::new(rect.right() - 4.0, rect.top() + 22.0));
+    let load = Rect::from_min_max(Pos2::new(row.right() - 44.0, row.top()), row.max);
+    let text = egui::RichText::new("LOAD").size(10.0).color(TEXT);
+    let hover = match kind {
+        FileKind::Model => "Choose a .nam capture",
+        FileKind::Ir => "Choose a cabinet impulse response (.wav)",
+    };
+    if ui.put(load, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked() {
+        files.open_dialog(kind);
+    }
+    let has_file = !name.is_empty();
+    let name_rect = Rect::from_min_max(Pos2::new(row.left() + (if has_file { 16.0 } else { 2.0 }), row.top()), Pos2::new(load.left() - (if has_file { 18.0 } else { 4.0 }), row.bottom()));
+    let shown = if has_file { name.trim_end_matches(".nam").trim_end_matches(".wav").to_owned() } else { "no file".to_owned() };
+    let font = FontId::proportional(11.0);
+    let fits = |t: &str| painter.layout_no_wrap(t.to_owned(), font.clone(), TEXT).size().x <= name_rect.width();
+    // Too long for the room: keep the start and the end, with an ellipsis between.
+    let mut text = shown.clone();
+    let chars: Vec<char> = shown.chars().collect();
+    let mut keep = chars.len();
+    while !fits(&text) && keep > 2 {
+        keep -= 1;
+        let (head, tail) = (keep.div_ceil(2), keep / 2);
+        text = chars[..head].iter().collect::<String>() + "…" + &chars[chars.len() - tail..].iter().collect::<String>();
+    }
+    let galley = painter.layout_no_wrap(text, font, if has_file { TEXT } else { DIM });
+    painter.galley(Pos2::new(name_rect.left(), name_rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    if has_file {
+        // Arrows step through the other files in the same folder.
+        for (dir, x) in [(-1isize, row.left() + 7.0), (1, load.left() - 9.0)] {
+            let centre = Pos2::new(x, row.center().y);
+            let hit = Rect::from_center_size(centre, Vec2::new(16.0, 20.0));
+            let response = ui.interact(hit, ui.scope_id().with(("file_step", kind as u8, dir)), Sense::click()).on_hover_text(if dir < 0 { "The previous file in this folder" } else { "The next file in this folder" });
+            let d = dir as f32;
+            painter.add(Path::convex_polygon(
+                vec![centre + Vec2::new(4.0 * d, 0.0), centre + Vec2::new(-3.0 * d, -5.0), centre + Vec2::new(-3.0 * d, 5.0)],
+                if response.hovered() { TEXT } else { color },
+                Stroke::NONE,
+            ));
+            if response.clicked() {
+                files.step(kind, dir);
+            }
+        }
+    }
+    if let Some(error) = error {
+        painter.text(Pos2::new(rect.left() + 6.0, row.bottom() + 4.0), Align2::LEFT_TOP, format!("Couldn't load: {error}"), FontId::proportional(9.0), HOT);
+    }
+    Rect::from_min_max(Pos2::new(rect.left(), row.bottom() + 2.0), rect.max)
+}
+
+/// The loaded capture: its name, what it models and its rate.
+fn nam_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &Files) {
+    let on = p.nam.on.value();
+    let (painter, color) = screen(ui, rect, NAM, on);
+    let status = files.loader.model_status.lock().map(|s| s.clone()).unwrap_or_default();
+    let rest = file_row(ui, &painter, rect, color, files, FileKind::Model, &status.name, status.error.as_deref());
+    if status.name.is_empty() {
+        painter.text(rest.center(), Align2::CENTER_CENTER, "Load a .nam capture of a bass amp", FontId::proportional(10.0), DIM);
+        return;
+    }
+    let m = &status.metadata;
+    let gear = [m.gear_make.as_deref(), m.gear_model.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let mut lines = vec![];
+    if !gear.is_empty() {
+        lines.push((gear, TEXT));
+    }
+    let rate = status.sample_rate.map_or("rate not given".to_owned(), |r| format!("{:.1} kHz", r / 1000.0));
+    lines.push((format!("{}  ·  {rate}", status.architecture), LABEL));
+    if let Some(by) = m.modeled_by.as_deref() {
+        lines.push((format!("by {by}"), DIM));
+    }
+    if status.latency > 0 {
+        lines.push((format!("resampled: {} samples of latency", status.latency), DIM));
+    }
+    let mut y = rest.top() + 6.0;
+    for (text, c) in lines {
+        painter.text(Pos2::new(rest.left() + 6.0, y), Align2::LEFT_TOP, text, FontId::proportional(10.0), c);
+        y += 14.0;
+    }
+}
+
+/// The loaded IR's frequency response, with the low and high cuts marked.
+fn cab_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &Files) {
+    let on = p.cab.on.value();
+    let (painter, color) = screen(ui, rect, CAB, on);
+    let status = files.loader.cab_status.lock().map(|s| s.clone()).unwrap_or_default();
+    let rest = file_row(ui, &painter, rect, color, files, FileKind::Ir, &status.name, status.error.as_deref());
+    let plot = rest.shrink2(Vec2::new(6.0, 6.0));
+    if status.response.is_empty() || plot.height() < 12.0 {
+        if status.name.is_empty() {
+            painter.text(rest.center(), Align2::CENTER_CENTER, "Load a cabinet IR (.wav)", FontId::proportional(10.0), DIM);
+        }
+        return;
+    }
+    let (lo, hi) = (20f32.ln(), 20_000f32.ln());
+    let x_of = |f: f32| plot.left() + (f.ln() - lo) / (hi - lo) * plot.width();
+    let y_of = |db: f32| plot.top() + (1.0 - (db + 36.0) / 48.0).clamp(0.0, 1.0) * plot.height();
+    let (low, high) = (cab_low_cut_hz(p.cab.low_cut.value()), cab_high_cut_hz(p.cab.high_cut.value()));
+    painter.rect_filled(Rect::from_x_y_ranges(plot.left()..=x_of(low), plot.y_range()), 0.0, Color32::from_black_alpha(90));
+    painter.rect_filled(Rect::from_x_y_ranges(x_of(high)..=plot.right(), plot.y_range()), 0.0, Color32::from_black_alpha(90));
+    let points: Vec<Pos2> = status
+        .response
+        .iter()
+        .enumerate()
+        .map(|(i, &db)| Pos2::new(x_of(response_frequency(i, RESPONSE_POINTS)), y_of(db)))
+        .collect();
+    painter.add(Path::line(points, Stroke::new(2.0, color)));
+    painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, format!("{:.0} ms", status.seconds * 1000.0), FontId::proportional(9.0), DIM);
 }
 
 /// A knob with its name and value under it. Drag up and down to turn it (hold Shift for fine

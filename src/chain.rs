@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-pub const KINDS: usize = 19;
+pub const KINDS: usize = 21;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -34,6 +34,10 @@ pub enum Pedal {
     Freeze = 16,
     Split = 17,
     Merge = 18,
+    /// A Neural Amp Modeler capture (ADR 0021).
+    Nam = 19,
+    /// A cabinet impulse response (ADR 0021).
+    Cab = 20,
 }
 
 impl Pedal {
@@ -57,6 +61,8 @@ impl Pedal {
         Pedal::Freeze,
         Pedal::Split,
         Pedal::Merge,
+        Pedal::Nam,
+        Pedal::Cab,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {

@@ -24,6 +24,10 @@ nice-plug-egui = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 # The tuner pedal's pitch detection (src/pitch.rs, from Open Guitar Tuner). MIT or Apache-2.0.
 realfft = "3"
+# The NAM and cabinet pedals (ADR 0021), as in Open NAM Player: WAV reading and file dialogs.
+# MIT or Apache-2.0.
+hound = "3"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # User presets (src/user_presets.rs, copied from Open Lo-fi, ADR 0016 there).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,10 +1,17 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
+pub mod amp;
 pub mod analyzer;
+pub mod convolver;
+pub mod engine;
+pub mod ir;
+pub mod loading;
+pub mod nam;
+pub mod resample;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
@@ -15,7 +22,7 @@ pub mod preset_menu;
 pub mod user_presets;
 
 use pedals::{
-    Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings,
+    Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB,
     MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ,
@@ -464,6 +471,12 @@ pub struct BassPedalboardParams {
     /// with the session, not a parameter (ADR 0020).
     #[persist = "user-preset"]
     pub user_preset: Arc<RwLock<String>>,
+    /// The NAM pedal's .nam file and the Cab pedal's IR, saved with the session (ADR 0021).
+    /// Only the loader and the editor lock them.
+    #[persist = "nam-path"]
+    pub nam_path: Arc<Mutex<String>>,
+    #[persist = "ir-path"]
+    pub ir_path: Arc<Mutex<String>>,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -506,6 +519,38 @@ pub struct BassPedalboardParams {
     pub split: SplitParams,
     #[nested(id_prefix = "merge", group = "Merge")]
     pub merge: MergeParams,
+    #[nested(id_prefix = "nam", group = "NAM")]
+    pub nam: NamParams,
+    #[nested(id_prefix = "cab", group = "Cab")]
+    pub cab: CabParams,
+}
+
+#[derive(Params)]
+pub struct NamParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "input"]
+    pub input: FloatParam,
+    #[id = "output"]
+    pub output: FloatParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "normalize"]
+    pub normalize: BoolParam,
+}
+
+#[derive(Params)]
+pub struct CabParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+    #[id = "low_cut"]
+    pub low_cut: FloatParam,
+    #[id = "high_cut"]
+    pub high_cut: FloatParam,
 }
 
 impl Default for BassPedalboardParams {
@@ -516,6 +561,8 @@ impl Default for BassPedalboardParams {
             order: chain::ChainOrder::default(),
             widths: layout::PedalWidths::default(),
             user_preset: Arc::new(RwLock::new(String::new())),
+            nam_path: Arc::new(Mutex::new(String::new())),
+            ir_path: Arc::new(Mutex::new(String::new())),
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             comp: CompParams {
@@ -690,6 +737,22 @@ impl Default for BassPedalboardParams {
                     .with_smoother(SmoothingStyle::Linear(30.0)),
                 flip_b: BoolParam::new("Merge B phase flip", d.merge.flip_b),
             },
+            nam: NamParams {
+                on: BoolParam::new("NAM", d.nam.on),
+                input: db_param("NAM input", d.nam.input_db, -24.0, 24.0),
+                output: db_param("NAM output", d.nam.output_db, -24.0, 24.0),
+                blend: percent("NAM clean blend", d.nam.blend),
+                normalize: BoolParam::new("NAM normalize", d.nam.normalize),
+            },
+            cab: CabParams {
+                on: BoolParam::new("Cab", d.cab.on),
+                mix: percent("Cab mix", d.cab.mix),
+                level: db_param("Cab level", d.cab.level_db, -24.0, 12.0),
+                low_cut: FloatParam::new("Cab low cut", d.cab.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
+                    .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", amp::cab_low_cut_hz(v)))),
+                high_cut: FloatParam::new("Cab high cut", d.cab.high_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
+                    .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", amp::cab_high_cut_hz(v) / 1000.0))),
+            },
         }
     }
 }
@@ -718,6 +781,8 @@ impl BassPedalboardParams {
             P::Freeze => &self.freeze.on,
             P::Split => &self.split.on,
             P::Merge => &self.merge.on,
+            P::Nam => &self.nam.on,
+            P::Cab => &self.cab.on,
         }
     }
 
@@ -841,6 +906,20 @@ impl BassPedalboardParams {
                 pan_b: self.merge.pan_b.value(),
                 flip_b: self.merge.flip_b.value(),
             },
+            nam: NamSettings {
+                on: self.nam.on.value(),
+                input_db: self.nam.input.value(),
+                output_db: self.nam.output.value(),
+                blend: self.nam.blend.value(),
+                normalize: self.nam.normalize.value(),
+            },
+            cab: CabSettings {
+                on: self.cab.on.value(),
+                mix: self.cab.mix.value(),
+                level_db: self.cab.level.value(),
+                low_cut: self.cab.low_cut.value(),
+                high_cut: self.cab.high_cut.value(),
+            },
         }
     }
 }
@@ -849,18 +928,25 @@ pub struct OpenBassPedalboard {
     params: Arc<BassPedalboardParams>,
     editor_state: Arc<EguiEditorState>,
     shared: Arc<Shared>,
+    /// Builds the NAM and Cab pedals' engines off the audio thread (ADR 0021).
+    loader: Arc<loading::Loader>,
     /// Created in `activate()`, once the sample rate is known.
     board: Option<Board>,
+    /// The latency last reported to the host.
+    latency: u32,
+}
+
+/// What runs on the background thread: building the NAM pedal's model or the Cab pedal's IR.
+pub enum Task {
+    LoadModel,
+    LoadCab,
 }
 
 impl Default for OpenBassPedalboard {
     fn default() -> Self {
-        Self {
-            params: Arc::new(BassPedalboardParams::default()),
-            editor_state: editor::default_state(),
-            shared: Arc::new(Shared::default()),
-            board: None,
-        }
+        let params = Arc::new(BassPedalboardParams::default());
+        let loader = Arc::new(loading::Loader::new(Arc::new(loading::Engines::default()), params.nam_path.clone(), params.ir_path.clone()));
+        Self { params, editor_state: editor::default_state(), shared: Arc::new(Shared::default()), loader, board: None, latency: 0 }
     }
 }
 
@@ -887,14 +973,22 @@ impl Plugin for OpenBassPedalboard {
 
     type Editor = editor::Editor;
     type SysExMessage = ();
-    type BackgroundTask = ();
+    type BackgroundTask = Task;
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
-        editor::create(self.editor_state.clone(), self.params.clone(), self.shared.clone())
+    fn task_executor(&mut self) -> TaskExecutor<Self> {
+        let loader = self.loader.clone();
+        Box::new(move |task| match task {
+            Task::LoadModel => loader.run_model(),
+            Task::LoadCab => loader.run_cab(),
+        })
+    }
+
+    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        editor::create(self.editor_state.clone(), self.params.clone(), self.shared.clone(), self.loader.clone(), async_executor)
     }
 
     fn activate(
@@ -903,13 +997,24 @@ impl Plugin for OpenBassPedalboard {
         buffer_config: &BufferConfig,
         context: &mut impl ActivateContext<Self>,
     ) -> bool {
-        // The pedals add no latency (ADR 0003).
-        context.set_latency_samples(0);
-        let mut board = Board::new(buffer_config.sample_rate);
+        let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
+        // The model and IR are built here, on the host's thread, at the session's rate, so the
+        // board starts with them (ADR 0021).
+        self.loader.sample_rate.store(buffer_config.sample_rate, Ordering::Relaxed);
+        self.loader.bus_channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
+        self.loader.build_model();
+        self.loader.build_cab();
+        let mut board = Board::with_engines(buffer_config.sample_rate, self.loader.engines.clone());
         board.set_block(&self.params.settings());
         board.set_order(&self.params.order.layout());
+        // Takes the engines just posted, with a silent chunk.
+        board.process_chunk(&mut [[0.0; MAX_CHANNELS]; 1], channels.min(MAX_CHANNELS));
+        board.reset();
+        self.loader.engines.collect();
+        // Only the NAM pedal adds latency, and only when its model is resampled (ADR 0021).
+        self.latency = board.latency() as u32;
+        context.set_latency_samples(self.latency);
         self.board = Some(board);
-        let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
         self.shared.channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
         true
     }
@@ -924,7 +1029,7 @@ impl Plugin for OpenBassPedalboard {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let Some(board) = self.board.as_mut() else {
             return ProcessStatus::Normal;
@@ -935,20 +1040,33 @@ impl Plugin for OpenBassPedalboard {
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
-        let mut frame = [0.0f32; MAX_CHANNELS];
-        for mut samples in buffer.iter_samples() {
-            let channels = samples.len().min(MAX_CHANNELS);
-            for c in 0..channels {
-                frame[c] = samples.get_mut(c).copied().unwrap_or(0.0);
-                in_peak[c] = in_peak[c].max(frame[c].abs());
-            }
-            board.process(&mut frame[..channels]);
-            for c in 0..channels {
-                if let Some(sample) = samples.get_mut(c) {
-                    *sample = frame[c];
+        let channels = buffer.channels().min(MAX_CHANNELS);
+        let samples = buffer.samples();
+        let io = buffer.as_slice();
+        // A chunk at a time, so the NAM pedal's network runs on blocks (ADR 0021).
+        let mut frames = [[0.0f32; MAX_CHANNELS]; amp::CHUNK];
+        let mut start = 0;
+        while channels > 0 && start < samples {
+            let len = (samples - start).min(amp::CHUNK);
+            for (t, frame) in frames[..len].iter_mut().enumerate() {
+                for c in 0..channels {
+                    frame[c] = io[c][start + t];
+                    in_peak[c] = in_peak[c].max(frame[c].abs());
                 }
-                out_peak[c] = out_peak[c].max(frame[c].abs());
             }
+            board.process_chunk(&mut frames[..len], channels);
+            for (t, frame) in frames[..len].iter().enumerate() {
+                for c in 0..channels {
+                    io[c][start + t] = frame[c];
+                    out_peak[c] = out_peak[c].max(frame[c].abs());
+                }
+            }
+            start += len;
+        }
+        let latency = board.latency() as u32;
+        if latency != self.latency {
+            self.latency = latency;
+            context.set_latency_samples(latency);
         }
 
         for c in 0..MAX_CHANNELS {
@@ -1081,6 +1199,19 @@ mod tests {
         assert_eq!(layout.order[0], P::Eq);
         assert_eq!(layout.path_b, [false; chain::SLOTS]);
         assert!(chain::paths_of(&layout.order).is_none());
+    }
+
+    #[test]
+    fn the_nam_and_ir_files_are_saved_with_the_session() {
+        let params = BassPedalboardParams::default();
+        *params.nam_path.lock().unwrap() = "C:/captures/B-100.nam".to_owned();
+        *params.ir_path.lock().unwrap() = "C:/irs/8x10.wav".to_owned();
+        let saved = params.serialize_fields();
+        assert!(saved.contains_key("nam-path") && saved.contains_key("ir-path"), "{saved:?}");
+        let loaded = BassPedalboardParams::default();
+        loaded.deserialize_fields(&saved);
+        assert_eq!(loaded.nam_path.lock().unwrap().as_str(), "C:/captures/B-100.nam");
+        assert_eq!(loaded.ir_path.lock().unwrap().as_str(), "C:/irs/8x10.wav");
     }
 
     #[test]
