@@ -1,15 +1,15 @@
-//! Which effect is in each slot of the board, first to last (ADR 0013, ADR 0018). It's saved
-//! with the session but isn't a parameter, since hosts can't show or automate an order. The
-//! whole board is one atomic word, so the editor can change it and the audio thread read it
-//! without a lock and without ever seeing half a change.
+//! Which effect is in each slot of the board, first to last, and which path it's on (ADR 0013,
+//! ADR 0018, ADR 0019). It's saved with the session but isn't a parameter, since hosts can't
+//! show or automate an order. The whole board is one atomic word, so the editor can change it
+//! and the audio thread read it without a lock and without ever seeing half a change.
 
 use nice_plug::params::persist::PersistentField;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The slots on the board.
 pub const SLOTS: usize = 7;
-/// The effects a slot can hold.
-pub const KINDS: usize = 17;
+/// The effects a slot can hold, Split and Merge included.
+pub const KINDS: usize = 19;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -32,6 +32,8 @@ pub enum Pedal {
     Reverb = 14,
     Wah = 15,
     Freeze = 16,
+    Split = 17,
+    Merge = 18,
 }
 
 impl Pedal {
@@ -53,6 +55,8 @@ impl Pedal {
         Pedal::Reverb,
         Pedal::Wah,
         Pedal::Freeze,
+        Pedal::Split,
+        Pedal::Merge,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
@@ -66,51 +70,132 @@ pub type Order = [Pedal; SLOTS];
 /// The board of v0.1.0, and of a new instance.
 pub const DEFAULT_ORDER: Order = [Pedal::Comp, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq];
 
-/// Reads a board from its saved form, or `None` unless it's seven different effects.
-pub fn from_indices(indices: &[u8]) -> Option<Order> {
-    if indices.len() != SLOTS {
-        return None;
+/// The order and, for each slot, whether its effect is on path B (ADR 0019). Path A is the
+/// default; a slot's path only matters between a Split and the Merge after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub order: Order,
+    pub path_b: [bool; SLOTS],
+}
+
+impl From<Order> for Layout {
+    /// One straight path, with every effect on path A.
+    fn from(order: Order) -> Self {
+        Layout { order, path_b: [false; SLOTS] }
     }
-    let mut order = DEFAULT_ORDER;
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        DEFAULT_ORDER.into()
+    }
+}
+
+/// The first Split and the first Merge after it, as slot numbers. Anything else is a plain
+/// pedal that does nothing, so a board with one path never splits.
+pub fn paths_of(order: &Order) -> Option<(usize, Option<usize>)> {
+    let split = order.iter().position(|&p| p == Pedal::Split)?;
+    let merge = order.iter().enumerate().skip(split + 1).find(|(_, &p)| p == Pedal::Merge).map(|(i, _)| i);
+    Some((split, merge))
+}
+
+/// The version 1 form (seven numbers) and the version 2 form (`2`, then seven numbers, each
+/// with 32 added when the effect is on path B). Version 2 is only written with some effect on
+/// path B, so a board with one path saves as it did before ADR 0019.
+const VERSION_2: u8 = 2;
+const PATH_B: u8 = 32;
+
+/// Reads a board from its saved form, or `None` unless it's one of the two versions and seven
+/// different effects.
+pub fn from_indices(indices: &[u8]) -> Option<Layout> {
+    let entries: &[u8] = match indices {
+        [v, rest @ ..] if indices.len() == SLOTS + 1 && *v == VERSION_2 => rest,
+        _ if indices.len() == SLOTS => indices,
+        _ => return None,
+    };
+    let mut layout = Layout::default();
     let mut seen = [false; KINDS];
-    for (slot, &i) in order.iter_mut().zip(indices) {
-        let pedal = Pedal::from_index(i)?;
-        if std::mem::replace(&mut seen[i as usize], true) {
+    for (slot, &entry) in entries.iter().enumerate() {
+        let index = entry % PATH_B;
+        let pedal = Pedal::from_index(index)?;
+        if std::mem::replace(&mut seen[index as usize], true) {
             return None;
         }
-        *slot = pedal;
+        layout.order[slot] = pedal;
+        layout.path_b[slot] = entry >= PATH_B;
     }
-    Some(order)
+    Some(layout)
 }
 
-const BITS: u32 = 5;
-
-fn pack(order: &Order) -> u64 {
-    order.iter().enumerate().fold(0, |word, (slot, &p)| word | (p as u64) << (BITS as usize * slot))
-}
-
-fn unpack(word: u64) -> Order {
-    let indices: [u8; SLOTS] = std::array::from_fn(|slot| ((word >> (BITS as usize * slot)) & 0b1_1111) as u8);
-    from_indices(&indices).unwrap_or(DEFAULT_ORDER)
-}
-
-/// `order` with the effect in slot `from` taken out and put back in at slot `to`, the ones
-/// between moving over by one.
-pub fn moved(order: &Order, from: usize, to: usize) -> Order {
-    let mut list: Vec<Pedal> = order.to_vec();
-    let pedal = list.remove(from);
-    list.insert(to.min(SLOTS - 1), pedal);
-    std::array::from_fn(|i| list[i])
-}
-
-/// `order` with `pedal` in slot `slot`. If it's already in another slot, the two effects
-/// trade places, so the board never holds one effect twice.
-pub fn with(order: &Order, slot: usize, pedal: Pedal) -> Order {
-    let mut new = *order;
-    if let Some(other) = order.iter().position(|&p| p == pedal) {
-        new[other] = order[slot];
+/// The saved form of a board: version 1 when every effect is on path A, version 2 otherwise.
+pub fn to_indices(layout: &Layout) -> Vec<u8> {
+    let entries = layout.order.iter().zip(&layout.path_b).map(|(&p, &b)| p as u8 + if b { PATH_B } else { 0 });
+    if layout.path_b.iter().any(|&b| b) {
+        std::iter::once(VERSION_2).chain(entries).collect()
+    } else {
+        entries.collect()
     }
-    new[slot] = pedal;
+}
+
+/// Six bits a slot: the effect's number, then its path.
+const BITS: u32 = 6;
+
+fn pack(layout: &Layout) -> u64 {
+    layout.order.iter().zip(&layout.path_b).enumerate().fold(0, |word, (slot, (&p, &b))| {
+        let bits = p as u64 | (b as u64) << 5;
+        word | bits << (BITS as usize * slot)
+    })
+}
+
+fn unpack(word: u64) -> Layout {
+    let entries: [u8; SLOTS] = std::array::from_fn(|slot| ((word >> (BITS as usize * slot)) & 0b11_1111) as u8);
+    let mut layout = Layout::default();
+    let mut seen = [false; KINDS];
+    for (slot, &e) in entries.iter().enumerate() {
+        let index = e & 0b1_1111;
+        match Pedal::from_index(index) {
+            Some(pedal) if !std::mem::replace(&mut seen[index as usize], true) => {
+                layout.order[slot] = pedal;
+                layout.path_b[slot] = e & 0b10_0000 != 0;
+            }
+            _ => return Layout::default(),
+        }
+    }
+    layout
+}
+
+/// `layout` with the effect in slot `from` taken out and put back in at slot `to`, the ones
+/// between moving over by one. Each effect keeps its path.
+pub fn moved(layout: &Layout, from: usize, to: usize) -> Layout {
+    let mut list: Vec<(Pedal, bool)> = layout.order.iter().copied().zip(layout.path_b).collect();
+    let item = list.remove(from);
+    list.insert(to.min(SLOTS - 1), item);
+    Layout {
+        order: std::array::from_fn(|i| list[i].0),
+        path_b: std::array::from_fn(|i| list[i].1),
+    }
+}
+
+/// `layout` with `pedal` in slot `slot`. If it's already in another slot, the two effects
+/// trade places, each keeping its path. A new effect takes the path of the slot it goes into,
+/// so a pedal put between a Split and a Merge is on that path. The board never holds one
+/// effect twice.
+pub fn with(layout: &Layout, slot: usize, pedal: Pedal) -> Layout {
+    let mut new = *layout;
+    match layout.order.iter().position(|&p| p == pedal) {
+        Some(other) => {
+            new.order.swap(slot, other);
+            new.path_b.swap(slot, other);
+        }
+        None => new.order[slot] = pedal,
+    }
+    new
+}
+
+/// `layout` with the effect in `slot` moved to the other path.
+pub fn toggled(layout: &Layout, slot: usize) -> Layout {
+    let mut new = *layout;
+    new.path_b[slot] = !new.path_b[slot];
     new
 }
 
@@ -118,81 +203,161 @@ pub struct ChainOrder(AtomicU64);
 
 impl Default for ChainOrder {
     fn default() -> Self {
-        Self(AtomicU64::new(pack(&DEFAULT_ORDER)))
+        Self(AtomicU64::new(pack(&Layout::default())))
     }
 }
 
 impl ChainOrder {
-    pub fn get(&self) -> Order {
+    /// The whole board, read in one go.
+    pub fn layout(&self) -> Layout {
         unpack(self.0.load(Ordering::Acquire))
     }
 
+    pub fn get(&self) -> Order {
+        self.layout().order
+    }
+
+    pub fn set_layout(&self, layout: &Layout) {
+        self.0.store(pack(layout), Ordering::Release);
+    }
+
+    /// Changes the order only; the paths stay as they were.
     pub fn set(&self, order: &Order) {
-        self.0.store(pack(order), Ordering::Release);
+        let mut layout = self.layout();
+        layout.order = *order;
+        self.set_layout(&layout);
     }
 }
 
-/// Saved as the list of effect indices, first to last. A list that isn't seven different
-/// effects (a damaged or future session) loads as the default board.
+/// Saved as the list of effect indices, first to last (see `to_indices`). A list that isn't
+/// seven different effects (a damaged or future session) loads as the default board.
 impl<'a> PersistentField<'a, Vec<u8>> for ChainOrder {
     fn set(&self, new_value: Vec<u8>) {
-        ChainOrder::set(self, &from_indices(&new_value).unwrap_or(DEFAULT_ORDER));
+        self.set_layout(&from_indices(&new_value).unwrap_or_default());
     }
 
     fn map<F, R>(&self, f: F) -> R
     where
         F: Fn(&Vec<u8>) -> R,
     {
-        f(&self.get().iter().map(|&p| p as u8).collect())
+        f(&to_indices(&self.layout()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Pedal::*;
 
     #[test]
     fn every_board_packs_and_unpacks() {
-        let mut order = DEFAULT_ORDER;
-        order.reverse();
-        assert_eq!(unpack(pack(&order)), order);
-        let new_ones = [Pedal::Tuner, Pedal::Synth, Pedal::Fuzz, Pedal::Gate, Pedal::Reverb, Pedal::Wah, Pedal::Freeze];
-        assert_eq!(unpack(pack(&new_ones)), new_ones);
+        let mut layout: Layout = DEFAULT_ORDER.into();
+        layout.order.reverse();
+        layout.path_b[2] = true;
+        layout.path_b[4] = true;
+        assert_eq!(unpack(pack(&layout)), layout);
+        let new_ones = [Tuner, Synth, Fuzz, Gate, Reverb, Wah, Freeze];
+        assert_eq!(unpack(pack(&new_ones.into())).order, new_ones);
+        let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
+        assert_eq!(unpack(pack(&split.into())).order, split);
     }
 
     #[test]
     fn moving_a_pedal_shifts_the_ones_between() {
-        use Pedal::*;
-        assert_eq!(moved(&DEFAULT_ORDER, 6, 0), [Eq, Comp, Oct, Drive, Filter, Chorus, Delay]);
-        assert_eq!(moved(&DEFAULT_ORDER, 0, 2), [Oct, Drive, Comp, Filter, Chorus, Delay, Eq]);
-        assert_eq!(moved(&DEFAULT_ORDER, 3, 3), DEFAULT_ORDER);
+        let moved_order = |from, to| moved(&DEFAULT_ORDER.into(), from, to).order;
+        assert_eq!(moved_order(6, 0), [Eq, Comp, Oct, Drive, Filter, Chorus, Delay]);
+        assert_eq!(moved_order(0, 2), [Oct, Drive, Comp, Filter, Chorus, Delay, Eq]);
+        assert_eq!(moved_order(3, 3), DEFAULT_ORDER);
+    }
+
+    #[test]
+    fn a_moved_effect_keeps_its_path() {
+        let mut layout: Layout = DEFAULT_ORDER.into();
+        layout.path_b[6] = true;
+        let m = moved(&layout, 6, 0);
+        assert_eq!(m.order[0], Eq);
+        assert!(m.path_b[0]);
+        assert!(m.path_b.iter().skip(1).all(|&b| !b));
     }
 
     #[test]
     fn choosing_an_effect_swaps_it_in_and_never_doubles_one() {
-        use Pedal::*;
+        let with_order = |slot, pedal| with(&DEFAULT_ORDER.into(), slot, pedal).order;
         // A new effect replaces the one in the slot.
-        assert_eq!(with(&DEFAULT_ORDER, 0, Tuner), [Tuner, Oct, Drive, Filter, Chorus, Delay, Eq]);
+        assert_eq!(with_order(0, Tuner), [Tuner, Oct, Drive, Filter, Chorus, Delay, Eq]);
         // One already on the board trades places.
-        assert_eq!(with(&DEFAULT_ORDER, 0, Eq), [Eq, Oct, Drive, Filter, Chorus, Delay, Comp]);
-        assert_eq!(with(&DEFAULT_ORDER, 2, Drive), DEFAULT_ORDER);
+        assert_eq!(with_order(0, Eq), [Eq, Oct, Drive, Filter, Chorus, Delay, Comp]);
+        assert_eq!(with_order(2, Drive), DEFAULT_ORDER);
+    }
+
+    #[test]
+    fn a_new_effect_takes_the_path_of_its_slot() {
+        let mut layout: Layout = [Comp, Split, Drive, Merge, Eq, Delay, Oct].into();
+        layout.path_b[2] = true;
+        let put = with(&layout, 2, Tuner);
+        assert_eq!(put.order[2], Tuner);
+        assert!(put.path_b[2]);
+        // A trade swaps the two effects with their paths.
+        let traded = with(&layout, 4, Drive);
+        assert_eq!(traded.order[2], Eq);
+        assert_eq!(traded.order[4], Drive);
+        assert!(traded.path_b[4] && !traded.path_b[2]);
+    }
+
+    #[test]
+    fn toggling_a_slot_moves_its_effect_to_the_other_path() {
+        let layout: Layout = [Comp, Split, Drive, Merge, Eq, Delay, Oct].into();
+        let t = toggled(&layout, 2);
+        assert!(t.path_b[2]);
+        assert_eq!(toggled(&t, 2), layout);
     }
 
     #[test]
     fn a_bad_saved_board_loads_as_the_default() {
         let chain = ChainOrder::default();
         PersistentField::set(&chain, vec![7, 8, 9, 10, 14, 15, 16]);
-        assert_eq!(chain.get()[0], Pedal::Tuner);
-        for bad in [vec![0, 0, 1, 2, 3, 4, 5], vec![0, 1, 2], vec![0, 1, 2, 3, 4, 5, 31]] {
+        assert_eq!(chain.get()[0], Tuner);
+        for bad in [vec![0, 0, 1, 2, 3, 4, 5], vec![0, 1, 2], vec![0, 1, 2, 3, 4, 5, 31], vec![2, 0, 1, 2, 3, 4, 5, 6, 7]] {
             PersistentField::set(&chain, bad.clone());
-            assert_eq!(chain.get(), DEFAULT_ORDER, "{bad:?}");
+            assert_eq!(chain.layout(), Layout::default(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_board_saved_by_v0_3_0_loads_as_one_straight_path() {
+        // Seven indices, no version and no paths: what PR 6 and earlier wrote.
+        let chain = ChainOrder::default();
+        PersistentField::set(&chain, vec![6, 0, 1, 2, 3, 4, 5]);
+        let layout = chain.layout();
+        assert_eq!(layout.order, [Eq, Comp, Oct, Drive, Filter, Chorus, Delay]);
+        assert_eq!(layout.path_b, [false; SLOTS]);
+        assert!(paths_of(&layout.order).is_none());
     }
 
     #[test]
     fn the_saved_form_is_the_list_of_indices() {
         let chain = ChainOrder::default();
-        chain.set(&moved(&DEFAULT_ORDER, 6, 0));
+        chain.set(&moved(&DEFAULT_ORDER.into(), 6, 0).order);
         assert_eq!(chain.map(|v| v.clone()), vec![6, 0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_board_with_paths_saves_in_version_2_and_loads_back() {
+        let split: Layout = [Comp, Split, Drive, Oct, Merge, Eq, Delay].into();
+        let layout = toggled(&toggled(&split, 2), 3);
+        let saved = to_indices(&layout);
+        assert_eq!(saved, vec![2, 0, 17, 2 + 32, 1 + 32, 18, 6, 5]);
+        assert_eq!(from_indices(&saved), Some(layout));
+        // Every board with no path B saves exactly as before.
+        assert_eq!(to_indices(&split), vec![0, 17, 2, 1, 18, 6, 5]);
+    }
+
+    #[test]
+    fn split_and_merge_find_their_paths() {
+        assert_eq!(paths_of(&[Comp, Split, Drive, Merge, Eq, Delay, Oct]), Some((1, Some(3))));
+        assert_eq!(paths_of(&[Comp, Split, Drive, Eq, Delay, Oct, Tuner]), Some((1, None)));
+        // A Merge before the Split does nothing, and there's no path.
+        assert_eq!(paths_of(&[Merge, Comp, Split, Drive, Eq, Delay, Oct]), Some((2, None)));
+        assert_eq!(paths_of(&DEFAULT_ORDER), None);
     }
 }

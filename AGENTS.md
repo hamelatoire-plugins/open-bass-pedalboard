@@ -1,6 +1,6 @@
 # Open Bass Pedalboard
 
-A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: seven slots each holding one of seventeen bass-voiced effects (compressor, octaver, amp drive, envelope filter, chorus, delay, graphic EQ, tuner, synth, fuzz, noise gate, phaser, flanger, tremolo, reverb, wah, freeze) in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
+A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: seven slots each holding one of seventeen bass-voiced effects (compressor, octaver, amp drive, envelope filter, chorus, delay, graphic EQ, tuner, synth, fuzz, noise gate, phaser, flanger, tremolo, reverb, wah, freeze) or a Split or Merge (ADR 0019), in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. A Split sends the chain down two paths, A and B, that a Merge joins again. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
 
 ## Commands
 
@@ -15,21 +15,21 @@ Check changes to the editor in a host or the standalone, since the tests only co
 ## Where things are
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
-- `src/chain.rs`: which effect is in each slot, saved with the session as one atomic word (ADR 0013, ADR 0018). `Pedal`'s numbers are saved: never renumber them, add new effects at the end.
+- `src/chain.rs`: which effect is in each slot, and which path (A or B) it's on, saved with the session as one atomic word (ADR 0013, ADR 0018, ADR 0019). `Pedal`'s numbers are saved: never renumber them, add new effects at the end. `Split` (17) and `Merge` (18) are the last two.
 - `src/layout.rs`: each pedal's saved width and how a row shares its room (ADR 0014). The editor only.
 - `src/effects.rs`: the ten effects added in ADR 0018. `src/pitch.rs` and `src/analyzer.rs`: the tuner's pitch detection, copied unchanged from Open Guitar Tuner; a fix goes there too.
-- `src/pedals.rs`: the seven pedals and the `Board` that runs them in the saved order (ADR 0003, ADR 0004, ADR 0013). `Settings` holds the defaults every parameter takes.
-- `src/lib.rs`: parameters, one nested group per pedal, and what the editor reads. `src/editor.rs`: the window: a stompbox per pedal with its knobs, footswitch and a display drawn from the same helpers the engine uses (`comp_gain_db`, `drive_tone_stack`, `filter_q`, `eq_band`, `Coeffs::magnitude_db`), wired by a cable in signal order. Check it at the minimum size (900 x 600) too.
+- `src/pedals.rs`: the pedals and the `Board` that runs them in the saved order (ADR 0003, ADR 0004, ADR 0013). `Board::run_paths` runs the effects between a Split and its Merge on path A or B, with `Splitter` (the crossover, or both paths at half level) and `Merger` (levels, pans, phase flip) either side. `Settings` holds the defaults every parameter takes.
+- `src/lib.rs`: parameters, one nested group per pedal, and what the editor reads. `src/editor.rs`: the window: a stompbox per pedal with its knobs, footswitch and a display drawn from the same helpers the engine uses (`comp_gain_db`, `drive_tone_stack`, `filter_q`, `eq_band`, `Coeffs::magnitude_db`), wired by a cable in signal order. With a Split the paths are two lanes under the top row (`path_cables`, `path_switch`). Check it at the minimum size (900 x 600) too.
 - Every effect is voiced for bass guitar: keep the low end solid (crossovers, low cuts, clean-lows blends) and track down to 25 Hz.
 - A new pedal or control goes into `Settings`, the pedal, `BassPedalboardParams`, the editor and `param_defaults_match_the_engine_defaults`.
 
 ## Rules the code depends on
 
 - **Real-time safe `process`:** allocate nothing in `process` and never lock on the audio thread. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
-- **The order is one atomic word:** the editor writes the whole order with `ChainOrder::set` and the board fades around a change (`changing_the_order_fades_instead_of_clicking`). Don't store it in pieces.
+- **The order is one atomic word:** the editor writes the whole board (order and paths) with `ChainOrder::set_layout` and the board fades around a change (`changing_the_order_fades_instead_of_clicking`, `moving_an_effect_to_the_other_path_fades_instead_of_clicking`). Don't store it in pieces.
 - **Everything off is a bit-exact bypass, and nothing adds latency:** `every_pedal_off_is_a_bit_exact_bypass`, ADR 0003. Pedals start off.
 - **No NaNs or denormals out:** non-finite input is treated as silence and outputs are flushed (`nan_free_with_everything_on_at_extremes`).
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, enum variant `#[id]`s, nested `id_prefix`es, the `order` and `widths` persist keys and `Pedal`'s numbers (ADR 0013, ADR 0014). A replaced control keeps its id as a hidden, unused parameter so old sessions load (`the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden`, ADR 0010, 0011, 0015, 0016). Hosts also save `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0008), the installer's `AppId` (ADR 0007) and the macOS package identifiers (ADR 0009). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, enum variant `#[id]`s, nested `id_prefix`es, the `order` and `widths` persist keys and `Pedal`'s numbers (ADR 0013, ADR 0014). `order` is seven numbers (version 1) or the number 2 and seven numbers, each with 32 added on path B (version 2, ADR 0019); keep both readable. The split and merge parameters are `split_*` and `merge_*`. A replaced control keeps its id as a hidden, unused parameter so old sessions load (`the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden`, ADR 0010, 0011, 0015, 0016). Hosts also save `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0008), the installer's `AppId` (ADR 0007) and the macOS package identifiers (ADR 0009). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests

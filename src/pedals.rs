@@ -1,7 +1,7 @@
 //! The pedals and the board that chains them. Order is fixed, as on a real board:
 //! compressor, octaver, overdrive, envelope filter, chorus, delay, EQ (ADR 0003).
 
-use crate::chain::{Order, Pedal, DEFAULT_ORDER};
+use crate::chain::{Layout, Order, Pedal};
 pub use crate::effects::*;
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use std::f32::consts::TAU;
@@ -113,6 +113,8 @@ pub struct Settings {
     pub reverb: ReverbSettings,
     pub wah: WahSettings,
     pub freeze: FreezeSettings,
+    pub split: SplitSettings,
+    pub merge: MergeSettings,
 }
 
 impl Default for Settings {
@@ -138,6 +140,8 @@ impl Default for Settings {
             reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25 },
             wah: WahSettings { on: false, position: 0.5, q: 0.4, mix: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
+            split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
+            merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
         }
     }
 }
@@ -703,6 +707,130 @@ impl Eq {
     }
 }
 
+// ------------------------------------------------------------ split and merge
+
+/// The Split pedal's controls (ADR 0019).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitSettings {
+    pub on: bool,
+    /// Crossover: lows to path A, highs to path B. Otherwise both paths get the whole signal.
+    pub crossover: bool,
+    pub freq_hz: f32,
+}
+
+/// The Merge pedal's controls (ADR 0019).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergeSettings {
+    pub on: bool,
+    pub level_a_db: f32,
+    pub level_b_db: f32,
+    /// Balance, -1 (left) to 1 (right). A mono bass ignores it.
+    pub pan_a: f32,
+    pub pan_b: f32,
+    pub flip_b: bool,
+}
+
+/// The butterworth stages that make a fourth-order Linkwitz-Riley crossover.
+const LR_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// The crossover's range, in Hz.
+pub const SPLIT_MIN_HZ: f32 = 50.0;
+pub const SPLIT_MAX_HZ: f32 = 400.0;
+
+/// Splits the signal into two paths. Both crossover bands are always run, so switching mode
+/// doesn't start from stale filter memory.
+struct Splitter {
+    crossover: bool,
+    lo: [[Biquad; 2]; MAX_CHANNELS],
+    hi: [[Biquad; 2]; MAX_CHANNELS],
+}
+
+impl Splitter {
+    fn new() -> Self {
+        Self { crossover: true, lo: [[Biquad::new(Coeffs::PASS); 2]; MAX_CHANNELS], hi: [[Biquad::new(Coeffs::PASS); 2]; MAX_CHANNELS] }
+    }
+
+    fn set(&mut self, sr: f32, s: &SplitSettings) {
+        self.crossover = s.crossover;
+        let lo = Coeffs::lowpass(sr, s.freq_hz, LR_Q);
+        let hi = Coeffs::highpass(sr, s.freq_hz, LR_Q);
+        for c in 0..MAX_CHANNELS {
+            for b in &mut self.lo[c] {
+                b.set(lo);
+            }
+            for b in &mut self.hi[c] {
+                b.set(hi);
+            }
+        }
+    }
+
+    /// Fills `a` and `b` from `x`. The two crossover bands add back up flat in magnitude (an
+    /// allpass), and each mode is half level per path in `Both`, so an unprocessed split and
+    /// merge at 0 dB come back as the input.
+    fn split(&mut self, x: &Frame, n: usize, a: &mut Frame, b: &mut Frame) {
+        for c in 0..n {
+            let lo = self.lo[c].iter_mut().fold(x[c], |v, f| f.process(v));
+            let hi = self.hi[c].iter_mut().fold(x[c], |v, f| f.process(v));
+            if self.crossover {
+                a[c] = lo;
+                b[c] = hi;
+            } else {
+                a[c] = x[c] * 0.5;
+                b[c] = x[c] * 0.5;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        for c in 0..MAX_CHANNELS {
+            for b in self.lo[c].iter_mut().chain(self.hi[c].iter_mut()) {
+                b.reset();
+            }
+        }
+    }
+}
+
+/// The gain on one channel of a path for its balance: unity at centre, the far side of the
+/// other channel is turned down.
+fn balance(pan: f32, channel: usize) -> f32 {
+    if channel == 0 {
+        (1.0 - pan).min(1.0)
+    } else {
+        (1.0 + pan).min(1.0)
+    }
+}
+
+/// Joins the two paths. Its footswitch fades the controls in and out, so off is a plain sum.
+struct Merger {
+    fade: Fade,
+    /// Each path's level, with the sign of B's phase flip.
+    level: [f32; 2],
+    pan: [f32; 2],
+}
+
+impl Merger {
+    fn new(sr: f32) -> Self {
+        Self { fade: Fade::new(false, sr), level: [1.0, 1.0], pan: [0.0, 0.0] }
+    }
+
+    fn set(&mut self, s: &MergeSettings) {
+        self.fade.set(s.on);
+        self.level = [db_to_gain(s.level_a_db), db_to_gain(s.level_b_db) * if s.flip_b { -1.0 } else { 1.0 }];
+        self.pan = [s.pan_a, s.pan_b];
+    }
+
+    fn merge(&mut self, a: &Frame, b: &Frame, n: usize, out: &mut Frame) {
+        let f = self.fade.next();
+        for c in 0..n {
+            let gain = |path: usize| {
+                let pan = if n == 2 { balance(self.pan[path], c) } else { 1.0 };
+                let target = self.level[path] * pan;
+                1.0 + (target - 1.0) * f
+            };
+            out[c] = a[c] * gain(0) + b[c] * gain(1);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------- board
 
 /// What the editor shows about the pedals' insides.
@@ -720,6 +848,15 @@ pub struct Readout {
     pub phaser_phase: f32,
     pub flanger_phase: f32,
     pub tremolo_phase: f32,
+}
+
+/// What the board runs: the order and paths, and whether the Split is on (ADR 0019). A change
+/// to any of them fades through silence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Setup {
+    layout: Layout,
+    split: bool,
+    crossover: bool,
 }
 
 pub struct Board {
@@ -743,20 +880,23 @@ pub struct Board {
     reverb: Reverb,
     wah: Wah,
     freeze: Freeze,
-    /// The order the pedals run in, and the one to change to (ADR 0013).
-    order: Order,
-    next: Order,
-    /// The output's gain while the order changes: it fades out, the order swaps, and it fades
-    /// back in, so moving a pedal doesn't click. 1 otherwise.
+    splitter: Splitter,
+    merger: Merger,
+    /// What's running, and what to change to (ADR 0013).
+    active: Setup,
+    next: Setup,
+    /// The output's gain while the board changes: it fades out, the change is made, and it
+    /// fades back in, so moving a pedal doesn't click. 1 otherwise.
     swap_gain: f32,
     swap_step: f32,
 }
 
-/// How long the output takes to fade out, and back in, when the order changes.
+/// How long the output takes to fade out, and back in, when the board changes.
 pub const SWAP_FADE_MS: f32 = 5.0;
 
 impl Board {
     pub fn new(sample_rate: f32) -> Self {
+        let setup = Setup { layout: Layout::default(), split: false, crossover: true };
         let mut board = Self {
             sample_rate,
             input: 1.0,
@@ -778,8 +918,10 @@ impl Board {
             reverb: Reverb::new(sample_rate),
             wah: Wah::new(sample_rate),
             freeze: Freeze::new(sample_rate),
-            order: DEFAULT_ORDER,
-            next: DEFAULT_ORDER,
+            splitter: Splitter::new(),
+            merger: Merger::new(sample_rate),
+            active: setup,
+            next: setup,
             swap_gain: 1.0,
             swap_step: 1.0 / (SWAP_FADE_MS * 0.001 * sample_rate),
         };
@@ -805,6 +947,7 @@ impl Board {
         self.reverb.reset();
         self.wah.reset();
         self.freeze.reset();
+        self.splitter.reset();
     }
 
     /// Applies the controls for the next block. Cheap, and allocation free.
@@ -829,84 +972,142 @@ impl Board {
         self.reverb.set(&s.reverb);
         self.wah.set(&s.wah);
         self.freeze.set(&s.freeze);
+        self.splitter.set(sr, &s.split);
+        self.merger.set(&s.merge);
+        self.next.split = s.split.on;
+        self.next.crossover = s.split.crossover;
+        self.retarget();
     }
 
-    /// Runs one frame of `channels` (1 or 2) samples through the chain, in place.
-    /// Changes the order the pedals run in. With any pedal on, the output fades out, the
-    /// order swaps, and it fades back in; with every pedal off the order changes nothing, so
-    /// it swaps at once.
-    pub fn set_order(&mut self, order: &Order) {
-        self.next = *order;
+    /// Changes the order and paths the pedals run in. With any pedal on, the output fades out,
+    /// the change is made, and it fades back in; with every pedal off it changes nothing, so
+    /// it's made at once.
+    pub fn set_order(&mut self, layout: &Layout) {
+        self.next.layout = *layout;
+        self.retarget();
+    }
+
+    /// The order the pedals run in.
+    pub fn order(&self) -> Order {
+        self.active.layout.order
+    }
+
+    /// Starts the change to `next` now if nothing audible is on.
+    fn retarget(&mut self) {
         if self.all_off() {
-            self.order = self.next;
+            self.active = self.next;
         }
     }
 
-    pub fn order(&self) -> Order {
-        self.order
-    }
-
-    fn fade(&self, pedal: Pedal) -> &Fade {
+    /// Whether `pedal` is fully off. Split and Merge are checked by the Split's flag instead.
+    fn pedal_off(&self, pedal: Pedal) -> bool {
         match pedal {
-            Pedal::Comp => &self.comp.fade,
-            Pedal::Oct => &self.oct.fade,
-            Pedal::Drive => &self.drive.fade,
-            Pedal::Filter => &self.filter.fade,
-            Pedal::Chorus => &self.chorus.fade,
-            Pedal::Delay => &self.delay.fade,
-            Pedal::Eq => &self.eq.fade,
-            Pedal::Tuner => &self.tuner.fade,
-            Pedal::Synth => &self.synth.fade,
-            Pedal::Fuzz => &self.fuzz.fade,
-            Pedal::Gate => &self.gate.fade,
-            Pedal::Phaser => &self.phaser.fade,
-            Pedal::Flanger => &self.flanger.fade,
-            Pedal::Tremolo => &self.tremolo.fade,
-            Pedal::Reverb => &self.reverb.fade,
-            Pedal::Wah => &self.wah.fade,
-            Pedal::Freeze => &self.freeze.fade,
+            Pedal::Comp => self.comp.fade.off(),
+            Pedal::Oct => self.oct.fade.off(),
+            Pedal::Drive => self.drive.fade.off(),
+            Pedal::Filter => self.filter.fade.off(),
+            Pedal::Chorus => self.chorus.fade.off(),
+            Pedal::Delay => self.delay.fade.off(),
+            Pedal::Eq => self.eq.fade.off(),
+            Pedal::Tuner => self.tuner.fade.off(),
+            Pedal::Synth => self.synth.fade.off(),
+            Pedal::Fuzz => self.fuzz.fade.off(),
+            Pedal::Gate => self.gate.fade.off(),
+            Pedal::Phaser => self.phaser.fade.off(),
+            Pedal::Flanger => self.flanger.fade.off(),
+            Pedal::Tremolo => self.tremolo.fade.off(),
+            Pedal::Reverb => self.reverb.fade.off(),
+            Pedal::Wah => self.wah.fade.off(),
+            Pedal::Freeze => self.freeze.fade.off(),
+            Pedal::Split | Pedal::Merge => true,
         }
     }
 
     /// True when nothing on the board or about to be on it would change the sound.
     fn all_off(&self) -> bool {
-        self.order.iter().chain(&self.next).all(|&p| self.fade(p).off())
+        !self.active.split
+            && !self.next.split
+            && self.active.layout.order.iter().chain(&self.next.layout.order).all(|&p| self.pedal_off(p))
     }
 
-    /// Runs one frame of `channels` (1 or 2) samples through the chain, in place.
+    /// Runs one pedal on `frame`. Split and Merge do nothing here; `run_paths` handles them.
+    fn run(&mut self, pedal: Pedal, frame: &mut Frame, n: usize) {
+        match pedal {
+            Pedal::Comp => self.comp.process(frame, n),
+            Pedal::Oct => self.oct.process(frame, n),
+            Pedal::Drive => self.drive.process(frame, n),
+            Pedal::Filter => self.filter.process(frame, n),
+            Pedal::Chorus => self.chorus.process(frame, n),
+            Pedal::Delay => self.delay.process(frame, n),
+            Pedal::Eq => self.eq.process(frame, n),
+            Pedal::Tuner => self.tuner.process(frame, n),
+            Pedal::Synth => self.synth.process(frame, n),
+            Pedal::Fuzz => self.fuzz.process(frame, n),
+            Pedal::Gate => self.gate.process(frame, n),
+            Pedal::Phaser => self.phaser.process(frame, n),
+            Pedal::Flanger => self.flanger.process(frame, n),
+            Pedal::Tremolo => self.tremolo.process(frame, n),
+            Pedal::Reverb => self.reverb.process(frame, n),
+            Pedal::Wah => self.wah.process(frame, n),
+            Pedal::Freeze => self.freeze.process(frame, n),
+            Pedal::Split | Pedal::Merge => {}
+        }
+    }
+
+    /// Runs the board with the Split on. Before the first Split the pedals run on the frame;
+    /// between it and the Merge (or the end) each runs on its own path; after the Merge they
+    /// run on the joined frame again. A Merge only does something after a Split.
+    fn run_paths(&mut self, layout: &Layout, frame: &mut Frame, n: usize) {
+        #[derive(PartialEq)]
+        enum Stage {
+            Main,
+            Paths,
+            Joined,
+        }
+        let mut stage = Stage::Main;
+        let mut a: Frame = *frame;
+        let mut b: Frame = *frame;
+        for (slot, &pedal) in layout.order.iter().enumerate() {
+            match (pedal, &stage) {
+                (Pedal::Split, Stage::Main) => {
+                    self.splitter.split(frame, n, &mut a, &mut b);
+                    stage = Stage::Paths;
+                }
+                (Pedal::Merge, Stage::Paths) => {
+                    self.merger.merge(&a, &b, n, frame);
+                    stage = Stage::Joined;
+                }
+                (_, Stage::Paths) if layout.path_b[slot] => self.run(pedal, &mut b, n),
+                (_, Stage::Paths) => self.run(pedal, &mut a, n),
+                _ => self.run(pedal, frame, n),
+            }
+        }
+        if stage == Stage::Paths {
+            self.merger.merge(&a, &b, n, frame);
+        }
+    }
+
+    /// Runs one frame of `channels` (1 or 2) samples through the board, in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         let n = samples.len().min(MAX_CHANNELS);
         let mut frame: Frame = [0.0; MAX_CHANNELS];
         for (f, s) in frame.iter_mut().zip(samples.iter()) {
             *f = if s.is_finite() { *s * self.input } else { 0.0 };
         }
-        for pedal in self.order {
-            match pedal {
-                Pedal::Comp => self.comp.process(&mut frame, n),
-                Pedal::Oct => self.oct.process(&mut frame, n),
-                Pedal::Drive => self.drive.process(&mut frame, n),
-                Pedal::Filter => self.filter.process(&mut frame, n),
-                Pedal::Chorus => self.chorus.process(&mut frame, n),
-                Pedal::Delay => self.delay.process(&mut frame, n),
-                Pedal::Eq => self.eq.process(&mut frame, n),
-                Pedal::Tuner => self.tuner.process(&mut frame, n),
-                Pedal::Synth => self.synth.process(&mut frame, n),
-                Pedal::Fuzz => self.fuzz.process(&mut frame, n),
-                Pedal::Gate => self.gate.process(&mut frame, n),
-                Pedal::Phaser => self.phaser.process(&mut frame, n),
-                Pedal::Flanger => self.flanger.process(&mut frame, n),
-                Pedal::Tremolo => self.tremolo.process(&mut frame, n),
-                Pedal::Reverb => self.reverb.process(&mut frame, n),
-                Pedal::Wah => self.wah.process(&mut frame, n),
-                Pedal::Freeze => self.freeze.process(&mut frame, n),
+        let setup = self.active;
+        if setup.split {
+            self.run_paths(&setup.layout, &mut frame, n);
+        } else {
+            for pedal in setup.layout.order {
+                self.run(pedal, &mut frame, n);
             }
         }
-        // Fade out to a pending order change, swap, and fade back in.
-        if self.next != self.order {
+        // Fade out to a pending change, make it, and fade back in.
+        if self.next != self.active {
             self.swap_gain -= self.swap_step;
             if self.swap_gain <= 0.0 {
                 self.swap_gain = 0.0;
-                self.order = self.next;
+                self.active = self.next;
             }
         } else if self.swap_gain < 1.0 {
             self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
@@ -936,6 +1137,8 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::chain::DEFAULT_ORDER;
 
     const SR: f32 = 48_000.0;
 
@@ -1309,11 +1512,11 @@ mod tests {
         let run_with = |order: &Order| {
             let mut board = Board::new(SR);
             board.set_block(&s);
-            board.set_order(order);
+            board.set_order(&(*order).into());
             run(&mut board, 1.0, 55.0)
         };
         let normal = run_with(&DEFAULT_ORDER);
-        let eq_first = run_with(&moved(&DEFAULT_ORDER, 6, 0));
+        let eq_first = run_with(&moved(&DEFAULT_ORDER.into(), 6, 0).order);
         let diff: f32 = normal.iter().zip(&eq_first).map(|(a, b)| (a - b).abs()).sum::<f32>() / normal.len() as f32;
         assert!(diff > 0.01, "{diff}");
     }
@@ -1333,7 +1536,7 @@ mod tests {
         let mut quietest = f32::MAX;
         for i in 0..48_000 {
             if i == 20_000 {
-                board.set_order(&moved(&DEFAULT_ORDER, 6, 0));
+                board.set_order(&moved(&DEFAULT_ORDER.into(), 6, 0));
             }
             let mut x = [0.3 * (TAU * 60.0 * i as f32 / SR).sin()];
             board.process(&mut x);
@@ -1353,7 +1556,7 @@ mod tests {
     fn with_every_pedal_off_the_order_swaps_at_once_and_stays_bit_exact() {
         use crate::chain::moved;
         let mut board = Board::new(SR);
-        board.set_order(&moved(&DEFAULT_ORDER, 6, 0));
+        board.set_order(&moved(&DEFAULT_ORDER.into(), 6, 0));
         assert_eq!(board.order()[0], Pedal::Eq);
         for i in 0..2_000 {
             let x = note(i, 55.0);
@@ -1427,5 +1630,200 @@ mod tests {
         let out = run(&mut board, 2.0, 41.2);
         assert!(rms(&out) > 0.02);
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 5.0));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::chain::Pedal::*;
+
+    const SR: f32 = 48_000.0;
+
+    /// A board with `order`, with the effects in `path_b` slots on path B.
+    fn board_with(order: [Pedal; 7], path_b: &[usize], s: &Settings) -> Board {
+        let mut layout: Layout = order.into();
+        for &slot in path_b {
+            layout.path_b[slot] = true;
+        }
+        let mut board = Board::new(SR);
+        board.set_block(s);
+        board.set_order(&layout);
+        board
+    }
+
+    /// Settings with the Split on, in the given mode, and the Merge's controls as they are.
+    fn split_on(crossover: bool, freq_hz: f32) -> Settings {
+        let mut s = Settings::default();
+        s.split.on = true;
+        s.split.crossover = crossover;
+        s.split.freq_hz = freq_hz;
+        s
+    }
+
+    /// `seconds` of a sine, mono, out of `board`.
+    fn sine(board: &mut Board, freq: f32, amp: f32, seconds: f32) -> Vec<f32> {
+        (0..(seconds * SR) as usize)
+            .map(|i| {
+                let mut x = [amp * (TAU * freq * i as f32 / SR).sin()];
+                board.process(&mut x);
+                x[0]
+            })
+            .collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    /// The last 0.2 s of a run, once the board has settled.
+    fn settled(x: &[f32]) -> &[f32] {
+        &x[x.len() - 9_600..]
+    }
+
+    #[test]
+    fn the_crossover_adds_back_up_flat_at_every_frequency() {
+        for freq in [40.0, 80.0, 120.0, 250.0, 600.0, 2_000.0] {
+            let mut board = board_with([Split, Drive, Merge, Comp, Oct, Eq, Delay], &[], &split_on(true, 120.0));
+            let out = sine(&mut board, freq, 0.3, 0.6);
+            let ratio = rms(settled(&out)) / (0.3 / 2f32.sqrt());
+            assert!((ratio - 1.0).abs() < 0.01, "{freq} Hz: {ratio}");
+        }
+    }
+
+    #[test]
+    fn both_paths_at_0_db_add_back_to_the_input_with_no_latency() {
+        let mut board = board_with([Split, Drive, Merge, Comp, Oct, Eq, Delay], &[1], &split_on(false, 120.0));
+        let input: Vec<f32> = (0..24_000).map(|i| 0.3 * (TAU * 220.0 * i as f32 / SR).sin()).collect();
+        let out: Vec<f32> = input
+            .iter()
+            .map(|&x| {
+                let mut y = [x];
+                board.process(&mut y);
+                y[0]
+            })
+            .collect();
+        // Sample for sample from the start (after the board's first fade-in), so no delay.
+        for i in 9_600..input.len() {
+            assert!((out[i] - input[i]).abs() < 1e-5, "{i}: {} vs {}", out[i], input[i]);
+        }
+    }
+
+    #[test]
+    fn a_split_that_is_off_is_a_bit_exact_bypass() {
+        let mut s = Settings::default();
+        s.merge.on = true;
+        s.merge.level_b_db = -20.0;
+        s.merge.flip_b = true;
+        // Every effect off, the Merge on and its paths set, but the Split is off: one straight path.
+        let mut board = board_with([Split, Drive, Merge, Comp, Oct, Eq, Delay], &[1, 2], &s);
+        for i in 0..6_000 {
+            let x = 0.5 * (TAU * 55.0 * i as f32 / SR).sin();
+            let mut y = [x, -x];
+            board.process(&mut y);
+            assert_eq!(y, [x, -x]);
+        }
+    }
+
+    #[test]
+    fn an_effect_on_path_b_leaves_the_lows_on_path_a_alone() {
+        // Drive on a 30 Hz tone: on path A (the lows) it changes the tone, on B (the highs) it
+        // hardly touches it, since the crossover at 120 Hz keeps the tone out of B.
+        let mut s = split_on(true, 120.0);
+        s.drive.on = true;
+        s.drive.drive = 0.6;
+        let mut baseline = board_with([Split, Merge, Comp, Oct, Eq, Delay, Chorus], &[], &split_on(true, 120.0));
+        let base = sine(&mut baseline, 30.0, 0.3, 0.6);
+        let mut lane_a = board_with([Split, Drive, Merge, Comp, Oct, Eq, Delay], &[], &s);
+        let on_a = sine(&mut lane_a, 30.0, 0.3, 0.6);
+        let mut lane_b = board_with([Split, Drive, Merge, Comp, Oct, Eq, Delay], &[1], &s);
+        let on_b = sine(&mut lane_b, 30.0, 0.3, 0.6);
+        let change = |x: &[f32]| -> f32 { settled(x).iter().zip(settled(&base)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) };
+        let (a, b) = (change(&on_a), change(&on_b));
+        assert!(a > 0.02, "drive on the lows should change them: {a}");
+        assert!(b < a / 3.0, "drive on the highs should barely touch the lows: {b} vs {a}");
+    }
+
+    #[test]
+    fn merge_levels_set_each_path() {
+        let mut s = split_on(false, 120.0);
+        s.merge.on = true;
+        s.merge.level_b_db = -60.0;
+        let mut board = board_with([Split, Merge, Comp, Oct, Eq, Delay, Chorus], &[], &s);
+        // Both at 0 dB gives the input. With B at -60 dB only half of it is left, path A's.
+        let out = sine(&mut board, 220.0, 0.3, 0.6);
+        let ratio = rms(settled(&out)) / (0.3 / 2f32.sqrt());
+        assert!((ratio - 0.5).abs() < 0.01, "{ratio}");
+    }
+
+    #[test]
+    fn the_phase_flip_inverts_path_b() {
+        // Crossover, B flipped: a tone well above the crossover comes through B only, inverted.
+        let mut s = split_on(true, 120.0);
+        s.merge.on = true;
+        s.merge.flip_b = true;
+        let mut board = board_with([Split, Merge, Comp, Oct, Eq, Delay, Chorus], &[], &s);
+        let out = sine(&mut board, 1_000.0, 0.3, 0.6);
+        let x: Vec<f32> = (0..out.len()).map(|i| 0.3 * (TAU * 1_000.0 * i as f32 / SR).sin()).collect();
+        let dot: f32 = settled(&out).iter().zip(settled(&x)).map(|(a, b)| a * b).sum();
+        assert!(dot < 0.0, "flipped B should oppose the input: {dot}");
+    }
+
+    #[test]
+    fn a_merge_pan_places_each_path_in_stereo() {
+        // Both paths carry the same tone. Path A panned fully left, B in the middle: the left
+        // channel carries both, the right only B.
+        let mut s = split_on(false, 120.0);
+        s.merge.on = true;
+        s.merge.pan_a = -1.0;
+        let mut board = board_with([Split, Merge, Comp, Oct, Eq, Delay, Chorus], &[], &s);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for i in 0..24_000 {
+            let x = 0.3 * (TAU * 220.0 * i as f32 / SR).sin();
+            let mut y = [x, x];
+            board.process(&mut y);
+            left.push(y[0]);
+            right.push(y[1]);
+        }
+        let ratio = rms(&settled(&right).to_vec()) / rms(settled(&left));
+        assert!((ratio - 0.5).abs() < 0.02, "{ratio}");
+    }
+
+    #[test]
+    fn moving_an_effect_to_the_other_path_fades_instead_of_clicking() {
+        use crate::chain::toggled;
+        let mut s = split_on(true, 120.0);
+        s.drive.on = true;
+        s.drive.drive = 0.8;
+        let layout: Layout = [Split, Drive, Merge, Comp, Oct, Eq, Delay].into();
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&layout);
+        let mut prev = 0.0;
+        let mut worst = 0.0f32;
+        let mut quietest = f32::MAX;
+        for i in 0..48_000 {
+            if i == 20_000 {
+                board.set_order(&toggled(&layout, 1));
+            }
+            let mut x = [0.3 * (TAU * 60.0 * i as f32 / SR).sin()];
+            board.process(&mut x);
+            worst = worst.max((x[0] - prev).abs());
+            prev = x[0];
+            if (20_000..20_000 + 480).contains(&i) {
+                quietest = quietest.min(x[0].abs());
+            }
+        }
+        assert!(worst < 0.1, "{worst}");
+        assert!(quietest < 1e-3, "{quietest}");
+    }
+
+    #[test]
+    fn the_split_and_merge_are_each_a_pedal_on_the_board() {
+        // Each is a slot like any other effect: the picker can put it anywhere.
+        let layout: Layout = [Split, Drive, Merge, Comp, Oct, Eq, Delay].into();
+        assert_eq!(crate::chain::paths_of(&layout.order), Some((0, Some(2))));
+        assert_eq!(Pedal::from_index(17), Some(Split));
+        assert_eq!(Pedal::from_index(18), Some(Merge));
     }
 }

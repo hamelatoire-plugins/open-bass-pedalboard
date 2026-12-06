@@ -2,7 +2,8 @@
 
 A bass pedalboard in VST3 and CLAP formats (plus Audio Unit on macOS), written in Rust with
 [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui: seven pedals in one chain, each
-with its own footswitch and knobs, built to keep the low end solid. Free software under the
+with its own footswitch and knobs, built to keep the low end solid, and parallel paths to split the bass
+and join it again. Free software under the
 GPL-3.0-or-later.
 
 <img src="docs/screenshots/plugin.png" alt="Open Bass Pedalboard with five pedals on: seven coloured stompboxes wired in order by a cable from the input to the output, each with its knobs, a live display (gain reduction, octave waveform, clipping curve, filter sweep, chorus sweep, echoes, EQ curve) and a footswitch, and input and output meters">
@@ -53,6 +54,23 @@ up or down to turn it, hold Shift for fine steps, and double-click to reset it.
 
 How each pedal keeps the low end is in [ADR 0004](docs/adr/0004-bass-voiced-pedals.md). The
 overdrive doesn't oversample, so very high drive with the Tone knob up can alias.
+
+### Parallel paths
+
+A **Split** pedal sends the bass down two paths, A and B, and a **Merge** pedal joins them again
+([ADR 0019](docs/adr/0019-parallel-signal-paths-with-a-splitter-pedal.md)). Effects between the two
+are on path A or B: the **A/B** switch on each one puts it on the other path. Path A and path B
+are drawn as two lanes under the Split.
+
+- **Split**: **X-OVER** sends the lows (below the Crossover, 50 to 400 Hz, 120 Hz by default) to A and
+  the highs to B, so the lows stay clean while effects work on the highs. **BOTH** sends the whole
+  bass down each path at half level.
+- **Merge**: a Level and a Pan for each path, and **FLIP** inverts path B's phase.
+
+<img src="docs/screenshots/parallel-paths.png" alt="A split board: the compressor, the Split (crossover at 120 Hz), the Merge, the graphic EQ and the delay on the top row, with the octaver on path A and the amp drive on path B in two lanes under the split, joined to the merge by the cable">
+
+Split and Merge take slots, so a board with a split has up to five effects. Each effect appears once
+on the board, on either path. No latency, and sessions saved before this load as one path.
 
 ## Building
 

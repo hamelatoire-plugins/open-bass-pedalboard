@@ -1,7 +1,7 @@
 //! The window: the seven pedals as stompboxes on a board, wired by a cable from the input
 //! jack to the output jack in signal order, each with a live display of what it does.
 
-use crate::chain::{moved, with, Order, Pedal as Kind, DEFAULT_ORDER, SLOTS};
+use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind, SLOTS};
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pedals::{
@@ -55,6 +55,8 @@ const TREMOLO: Color32 = Color32::from_rgb(95, 215, 165);
 const REVERB: Color32 = Color32::from_rgb(160, 130, 215);
 const WAH: Color32 = Color32::from_rgb(210, 160, 95);
 const FREEZE: Color32 = Color32::from_rgb(140, 215, 245);
+const SPLIT: Color32 = Color32::from_rgb(120, 225, 200);
+const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(1120.0, 700.0);
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 600.0);
@@ -175,7 +177,8 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
         FontId::proportional(11.0),
         DIM,
     );
-    let order = p.order.get();
+    let layout = p.order.layout();
+    let order = layout.order;
     let on_of = |kind: Kind| p.on(kind);
     let count = order.iter().filter(|&&k| on_of(k).value()).count();
     // A row of lights, one per pedal in chain order, and how many are on.
@@ -190,7 +193,7 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
         painter.circle_filled(centre, 4.5, if on_of(kind).value() { pedal_color(kind) } else { Color32::from_gray(48) });
         x -= 14.0;
     }
-    if order != DEFAULT_ORDER || !p.widths.is_default() {
+    if layout != Layout::default() || !p.widths.is_default() {
         let button = Rect::from_min_max(Pos2::new(x - 108.0, rect.center().y - 10.0), Pos2::new(x - 8.0, rect.center().y + 10.0));
         let text = egui::RichText::new("RESET LAYOUT").size(10.0).color(TEXT);
         if ui
@@ -198,7 +201,7 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
             .on_hover_text("Put the pedals back in their usual order (compressor, octaver, overdrive, envelope filter, chorus, delay, EQ) and make them all the same width")
             .clicked()
         {
-            p.order.set(&DEFAULT_ORDER);
+            p.order.set_layout(&Layout::default());
             p.widths.reset();
         }
     }
@@ -223,64 +226,203 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let out_rect = Rect::from_min_max(Pos2::new(inner.right() - side, inner.top()), inner.max);
     let board = Rect::from_min_max(Pos2::new(in_rect.right() + gap, inner.top()), Pos2::new(out_rect.left() - gap, inner.bottom()));
     let row_h = (board.height() - row_gap) / 2.0;
-    let order = p.order.get();
+    let layout = p.order.layout();
+    let order = layout.order;
     let weights = p.widths.get();
-    // The slots on the board, in signal order: four along the top, three along the bottom,
-    // each as wide as its pedal's share of the row (ADR 0014).
+    let top = board.top();
+    let bottom = board.top() + row_h + row_gap;
+    let full = |y: f32| Rect::from_min_size(Pos2::new(board.left(), y), Vec2::new(board.width(), row_h));
+    let middle = board.left() + board.width() / 2.0;
+    let halves = [
+        Rect::from_min_max(Pos2::new(board.left(), bottom), Pos2::new(middle - gap / 2.0, bottom + row_h)),
+        Rect::from_min_max(Pos2::new(middle + gap / 2.0, bottom), Pos2::new(board.right(), bottom + row_h)),
+    ];
+    // The rows of slots, each with the area it's drawn in. Without a Split, two rows of slots
+    // in signal order (ADR 0014). With one (ADR 0019): the top row holds the pedals before the
+    // Split, the Split, and the Merge and the pedals after it; the two paths sit under it, A
+    // on the left, B on the right, between the Split and the Merge.
+    let split_merge = paths_of(&order);
+    let rows: Vec<(Vec<usize>, Rect)> = match split_merge {
+        None => vec![((0..4).collect(), full(top)), ((4..7).collect(), full(bottom))],
+        Some((split, merge)) => {
+            let lanes_end = merge.unwrap_or(SLOTS);
+            let mut top_row: Vec<usize> = (0..=split).collect();
+            if let Some(m) = merge {
+                top_row.extend(m..SLOTS);
+            }
+            let lane = |b: bool| -> Vec<usize> { (split + 1..lanes_end).filter(|&i| layout.path_b[i] == b).collect() };
+            vec![(top_row, full(top)), (lane(false), halves[0]), (lane(true), halves[1])]
+        }
+    };
     let mut slots = [Rect::NOTHING; SLOTS];
-    for (r, range) in ROWS.iter().enumerate() {
-        let n = range.len();
-        let row_weights: Vec<f32> = range.clone().map(|slot| weights[order[slot] as usize]).collect();
-        let widths = row_widths(&row_weights, board.width() - gap * (n - 1) as f32, MIN_PEDAL_WIDTH);
-        let top = board.top() + r as f32 * (row_h + row_gap);
-        let mut x = board.left();
-        for (slot, w) in range.clone().zip(widths) {
-            slots[slot] = Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, row_h));
+    for (row, area) in &rows {
+        if row.is_empty() {
+            continue;
+        }
+        let row_weights: Vec<f32> = row.iter().map(|&slot| weights[order[slot] as usize]).collect();
+        let widths = row_widths(&row_weights, area.width() - gap * (row.len() - 1) as f32, MIN_PEDAL_WIDTH);
+        let mut x = area.left();
+        for (&slot, w) in row.iter().zip(widths) {
+            slots[slot] = Rect::from_min_size(Pos2::new(x, area.top()), Vec2::new(w, row_h));
             x += w + gap;
         }
     }
 
     // The cable goes under everything, in signal order.
-    let jack_y = |r: Rect| r.top() + 62.0;
-    let y1 = jack_y(slots[0]);
-    let y2 = jack_y(slots[4]);
-    let mut route = vec![Pos2::new(in_rect.right(), y1)];
-    for (i, r) in slots.iter().enumerate() {
-        if i == 4 {
-            let turn_right = slots[3].right() + gap / 2.0;
-            let turn_left = board.left() - gap / 2.0;
-            let mid = slots[0].bottom() + row_gap / 2.0;
-            route.extend([Pos2::new(turn_right, y1), Pos2::new(turn_right, mid), Pos2::new(turn_left, mid), Pos2::new(turn_left, y2)]);
+    let input = Pos2::new(in_rect.right(), jack_y(slots[0]));
+    let output_y = jack_y(slots[0]);
+    match split_merge {
+        None => {
+            let y1 = jack_y(slots[0]);
+            let y2 = jack_y(slots[4]);
+            let mut route = vec![Pos2::new(in_rect.right(), y1)];
+            for (i, r) in slots.iter().enumerate() {
+                if i == 4 {
+                    let turn_right = slots[3].right() + gap / 2.0;
+                    let turn_left = board.left() - gap / 2.0;
+                    let mid = slots[0].bottom() + row_gap / 2.0;
+                    route.extend([Pos2::new(turn_right, y1), Pos2::new(turn_right, mid), Pos2::new(turn_left, mid), Pos2::new(turn_left, y2)]);
+                }
+                route.push(Pos2::new(r.left(), jack_y(*r)));
+                cable(ui, &route);
+                route = vec![Pos2::new(r.right(), jack_y(*r))];
+            }
+            route.push(Pos2::new(out_rect.left(), y2));
+            cable(ui, &route);
+            io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, y1, true);
+            io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, y2, false);
         }
-        route.push(Pos2::new(r.left(), jack_y(*r)));
-        cable(ui, &route);
-        route = vec![Pos2::new(r.right(), jack_y(*r))];
+        Some((split, merge)) => {
+            let output = Pos2::new(out_rect.left(), output_y);
+            let lanes: [Vec<usize>; 2] = [rows[1].0.clone(), rows[2].0.clone()];
+            path_cables(ui, &slots, &rows[0].0, [&lanes[0], &lanes[1]], split, merge, input, output, gap, bottom - row_gap / 2.0);
+            io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, output_y, true);
+            io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false);
+            for (name, lane, area) in [("PATH A", &lanes[0], halves[0]), ("PATH B", &lanes[1], halves[1])] {
+                if lane.is_empty() {
+                    let painter = ui.painter();
+                    painter.rect_stroke(area, 12.0, Stroke::new(1.0, GRID), StrokeKind::Inside);
+                    painter.text(area.center(), Align2::CENTER_CENTER, format!("{name}: EMPTY"), FontId::proportional(11.0), DIM);
+                }
+            }
+        }
     }
-    route.push(Pos2::new(out_rect.left(), y2));
-    cable(ui, &route);
-
-    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, y1, true);
-    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, y2, false);
 
     for (slot, (&kind, &rect)) in order.iter().zip(&slots).enumerate() {
         draw_pedal(ui, setter, kind, rect, slot + 1, p, shared);
     }
-    resize_borders(ui, p, &order, &slots, jack_y);
-    reorder(ui, p, &order, &slots);
-    effect_picker(ui, p, &order, &slots);
+    // A switch on each effect between a Split and a Merge, to put it on path A or B (ADR 0019).
+    if let Some((split, merge)) = split_merge {
+        for slot in split + 1..merge.unwrap_or(SLOTS) {
+            path_switch(ui, p, &layout, slots[slot], slot);
+        }
+    }
+    let borders: Vec<Vec<usize>> = rows.iter().map(|(row, _)| row.clone()).collect();
+    resize_borders(ui, p, &order, &slots, &borders);
+    reorder(ui, p, &layout, &slots);
+    effect_picker(ui, p, &layout, &slots);
 }
 
-/// The slots in each row of the board.
-const ROWS: [std::ops::Range<usize>; 2] = [0..4, 4..7];
+/// The height of a pedal's jacks: the cable runs through them.
+fn jack_y(r: Rect) -> f32 {
+    r.top() + 62.0
+}
+
+/// The cable of a board with paths (ADR 0019): from the input, along the top row to the Split,
+/// then down to each path and along it, and back up to the Merge, or on to the output when
+/// there's no Merge. `mid_y` is the gap between the rows, where the cable turns.
+#[allow(clippy::too_many_arguments)]
+fn path_cables(
+    ui: &egui::Ui,
+    slots: &[Rect; SLOTS],
+    top_row: &[usize],
+    lanes: [&Vec<usize>; 2],
+    split: usize,
+    merge: Option<usize>,
+    input: Pos2,
+    output: Pos2,
+    gap: f32,
+    mid_y: f32,
+) {
+    let jack_in = |r: Rect| Pos2::new(r.left(), jack_y(r));
+    let jack_out = |r: Rect| Pos2::new(r.right(), jack_y(r));
+    let mut prev = Some(input);
+    for &slot in top_row {
+        let r = slots[slot];
+        if slot == split {
+            if let Some(from) = prev {
+                cable(ui, &[from, jack_in(r)]);
+            }
+            let back = merge.map_or(output, |m| jack_in(slots[m]));
+            let back_x = merge.map_or(output.x, |m| slots[m].left()) - gap / 2.0;
+            for lane in lanes {
+                let turn_x = r.right() + gap / 2.0;
+                let mut route = vec![jack_out(r), Pos2::new(turn_x, jack_y(r)), Pos2::new(turn_x, mid_y)];
+                match (lane.first(), lane.last()) {
+                    (Some(&first), Some(&last)) => {
+                        let first_r = slots[first];
+                        let lane_in_x = first_r.left() - gap / 2.0;
+                        route.extend([Pos2::new(lane_in_x, mid_y), Pos2::new(lane_in_x, jack_y(first_r)), jack_in(first_r)]);
+                        cable(ui, &route);
+                        for pair in lane.windows(2) {
+                            cable(ui, &[jack_out(slots[pair[0]]), jack_in(slots[pair[1]])]);
+                        }
+                        let last_r = slots[last];
+                        let lane_out_x = last_r.right() + gap / 2.0;
+                        cable(
+                            ui,
+                            &[
+                                jack_out(last_r),
+                                Pos2::new(lane_out_x, jack_y(last_r)),
+                                Pos2::new(lane_out_x, mid_y),
+                                Pos2::new(back_x, mid_y),
+                                Pos2::new(back_x, back.y),
+                                back,
+                            ],
+                        );
+                    }
+                    _ => {
+                        route.extend([Pos2::new(back_x, mid_y), Pos2::new(back_x, back.y), back]);
+                        cable(ui, &route);
+                    }
+                }
+            }
+            prev = None;
+        } else if Some(slot) == merge {
+            // Both paths came in on the cable above; the joined signal leaves from here.
+            prev = Some(jack_out(r));
+        } else {
+            if let Some(from) = prev {
+                cable(ui, &[from, jack_in(r)]);
+            }
+            prev = Some(jack_out(r));
+        }
+    }
+    if let Some(from) = prev {
+        cable(ui, &[from, output]);
+    }
+}
+
+/// The switch on an effect between a Split and a Merge: which path it's on (ADR 0019).
+fn path_switch(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, rect: Rect, slot: usize) {
+    let on_b = layout.path_b[slot];
+    let button = Rect::from_center_size(Pos2::new(rect.right() - 30.0, rect.bottom() - 30.0), Vec2::new(30.0, 20.0));
+    let text = egui::RichText::new(if on_b { "B" } else { "A" }).size(11.0).strong().color(TEXT);
+    let hover = "Which path this effect is on: A or B, the two paths between the Split and the Merge. Click to put it on the other one";
+    if ui.put(button, egui::Button::new(text).fill(Color32::from_gray(50))).on_hover_text(hover).clicked() {
+        p.order.set_layout(&toggled(layout, slot));
+    }
+}
 
 /// The borders between neighbouring pedals: drag one to make the pedal on one side wider and
 /// the other narrower, double-click it to make them the same width (ADR 0014).
-fn resize_borders(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[Rect; SLOTS], jack_y: impl Fn(Rect) -> f32) {
+fn resize_borders(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[Rect; SLOTS], rows: &[Vec<usize>]) {
     let weights = p.widths.get();
-    for range in ROWS {
-        for slot in range.start..range.end - 1 {
-            let (left, right) = (slots[slot], slots[slot + 1]);
-            let (a, b) = (order[slot] as usize, order[slot + 1] as usize);
+    for row in rows {
+        for pair in row.windows(2) {
+            let (slot, next) = (pair[0], pair[1]);
+            let (left, right) = (slots[slot], slots[next]);
+            let (a, b) = (order[slot] as usize, order[next] as usize);
             let gap = Rect::from_min_max(Pos2::new(left.right() - 2.0, left.top()), Pos2::new(right.left() + 2.0, left.bottom()));
             let id = ui.scope_id().with(("border", slot));
             let response = ui
@@ -328,7 +470,8 @@ fn resize_borders(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, sl
 
 /// Dragging a pedal by its name strip moves it to the slot it's dropped on, and the pedals
 /// between shift over by one (ADR 0013).
-fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[Rect; SLOTS]) {
+fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: &[Rect; SLOTS]) {
+    let order = &layout.order;
     let drag_id = ui.scope_id().with("reorder");
     let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
     let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -350,7 +493,7 @@ fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[
         if response.drag_stopped() && dragging == Some(slot) {
             if let Some(to) = pointer.and_then(|pos| slots.iter().position(|r| r.contains(pos))) {
                 if to != slot {
-                    p.order.set(&moved(order, slot, to));
+                    p.order.set_layout(&moved(layout, slot, to));
                 }
             }
             dragging = None;
@@ -385,7 +528,8 @@ fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[
 
 /// The list of effects that opens under a pedal's name: picking one puts it in that slot, and
 /// one already on the board trades places with it (ADR 0018).
-fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slots: &[Rect; SLOTS]) {
+fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: &[Rect; SLOTS]) {
+    let order = &layout.order;
     let picker = ui.scope_id().with("picker");
     let Some(slot) = ui.data(|d| d.get_temp::<usize>(picker)).filter(|&s| s < SLOTS) else {
         return;
@@ -425,7 +569,7 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, order: &Order, slo
     let clicked_outside = ui.input(|i| i.pointer.any_click())
         && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos) && !slots[slot].contains(pos));
     if let Some(kind) = chosen {
-        p.order.set(&with(order, slot, kind));
+        p.order.set_layout(&with(layout, slot, kind));
     }
     if chosen.is_some() || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         ui.data_mut(|d| d.insert_temp(picker, usize::MAX));
@@ -451,6 +595,8 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Reverb => "REVERB",
         Kind::Wah => "WAH",
         Kind::Freeze => "FREEZE",
+        Kind::Split => "SPLIT",
+        Kind::Merge => "MERGE",
     }
 }
 
@@ -473,6 +619,8 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Reverb => REVERB,
         Kind::Wah => WAH,
         Kind::Freeze => FREEZE,
+        Kind::Split => SPLIT,
+        Kind::Merge => MERGE,
     }
 }
 
@@ -645,6 +793,29 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.freeze.swell, "SWELL", "How long the held note takes to fade in", 0.0),
         ]);
         freeze_display(ui, display, p, shared);
+        }
+        Kind::Split => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "SPLIT", color: SPLIT, on: &p.split.on, hover: "Sends the bass down two paths, A and B, until the MERGE. Put effects on either path with its A/B switch" });
+        knobs(ui, setter, r, SPLIT, &[
+            Knob::new(&p.split.freq, "CROSSOVER", "Where the lows (path A) meet the highs (path B). Only in X-OVER", 0.0).short("XO"),
+        ]);
+        let crossover = p.split.crossover.value();
+        if footer_switch(ui, display, if crossover { "X-OVER" } else { "BOTH" }, p.split.on.value(), "X-OVER: lows to path A, highs to path B, so clean lows and effects on the highs. BOTH: each path gets the whole bass. Click to switch") {
+            set(setter, &p.split.crossover, !crossover);
+        }
+        }
+        Kind::Merge => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "MERGE", color: MERGE, on: &p.merge.on, hover: "Joins the two paths back into one: a level and a pan for each, and a phase flip for B" });
+        knobs(ui, setter, r, MERGE, &[
+            Knob::new(&p.merge.level_a, "LEVEL A", "The level of path A", 0.0).short("A"),
+            Knob::new(&p.merge.level_b, "LEVEL B", "The level of path B", 0.0).short("B"),
+            Knob::new(&p.merge.pan_a, "PAN A", "Where path A sits: left, centre or right", 0.5).short("PAN A"),
+            Knob::new(&p.merge.pan_b, "PAN B", "Where path B sits: left, centre or right", 0.5).short("PAN B"),
+        ]);
+        let flip = p.merge.flip_b.value();
+        if footer_switch(ui, display, if flip { "FLIP" } else { "NORM" }, p.merge.on.value(), "FLIP inverts path B's phase, which can thin or thicken the sum. Click to switch") {
+            set(setter, &p.merge.flip_b, !flip);
+        }
         }
     }
 }
@@ -991,7 +1162,9 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
 /// A small two-way switch in a pedal's footer, opposite its ON/OFF label, under `display`.
 /// Returns true when clicked.
 fn footer_switch(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
-    let button = Rect::from_min_size(Pos2::new(display.right() - 42.0, display.bottom() + 21.0), Vec2::new(42.0, 18.0));
+    // 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
+    let width = (text.chars().count() as f32 * 7.0 + 18.0).max(42.0);
+    let button = Rect::from_min_size(Pos2::new(display.right() - width, display.bottom() + 21.0), Vec2::new(width, 18.0));
     let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
     ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
 }
