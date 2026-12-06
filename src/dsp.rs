@@ -40,6 +40,16 @@ impl Coeffs {
         (w.cos(), w.sin(), w.sin() / (2.0 * q as f64))
     }
 
+    /// The filter's gain at `freq`, in dB, for drawing its response.
+    pub fn magnitude_db(&self, sample_rate: f32, freq: f32) -> f32 {
+        let w = 2.0 * PI * freq as f64 / sample_rate as f64;
+        let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
+        let (b0, b1, b2, a1, a2) = (self.b0 as f64, self.b1 as f64, self.b2 as f64, self.a1 as f64, self.a2 as f64);
+        let num = (b0 + b1 * c1 + b2 * c2).powi(2) + (b1 * s1 + b2 * s2).powi(2);
+        let den = (1.0 + a1 * c1 + a2 * c2).powi(2) + (a1 * s1 + a2 * s2).powi(2);
+        (10.0 * (num / den).log10()) as f32
+    }
+
     pub fn lowpass(sample_rate: f32, freq: f32, q: f32) -> Self {
         let (c, _, alpha) = Self::parts(sample_rate, freq, q);
         let s = (1.0 - c) / 2.0;
@@ -263,6 +273,17 @@ mod tests {
         assert!((gain_at(hs, 48_000.0, 15_000.0) - db_to_gain(-12.0)).abs() < 0.05);
         let pk = Coeffs::peaking(48_000.0, 500.0, 1.0, 6.0);
         assert!((gain_at(pk, 48_000.0, 500.0) - db_to_gain(6.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn magnitude_matches_the_measured_gain() {
+        for c in [Coeffs::low_shelf(48_000.0, 100.0, 9.0), Coeffs::peaking(48_000.0, 500.0, 0.8, -6.0), Coeffs::lowpass(48_000.0, 800.0, 2.0)] {
+            for f in [40.0, 500.0, 2_000.0] {
+                let measured = 20.0 * gain_at(c, 48_000.0, f).log10();
+                assert!((c.magnitude_db(48_000.0, f) - measured).abs() < 0.3, "{c:?} at {f}: {measured}");
+            }
+        }
+        assert!(Coeffs::PASS.magnitude_db(48_000.0, 1_000.0).abs() < 1e-6);
     }
 
     #[test]

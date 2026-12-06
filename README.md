@@ -5,7 +5,7 @@ A bass pedalboard in VST3 and CLAP formats (plus Audio Unit on macOS), written i
 with its own footswitch and knobs, built to keep the low end solid. Free software under the
 GPL-3.0-or-later.
 
-<img src="docs/screenshots/plugin.png" alt="Open Bass Pedalboard: a card for each of the compressor, octaver, overdrive, envelope filter, chorus, delay and EQ with knobs and an ON/OFF footswitch, and a levels card with input and output knobs and meters">
+<img src="docs/screenshots/plugin.png" alt="Open Bass Pedalboard with five pedals on: seven coloured stompboxes wired in order by a cable from the input to the output, each with its knobs, a live display (gain reduction, octave waveform, clipping curve, filter sweep, chorus sweep, echoes, EQ curve) and a footswitch, and input and output meters">
 
 ## The pedals
 
@@ -21,7 +21,10 @@ Every pedal starts off, and with all of them off the sound passes through unchan
 6. **Delay**: Time (up to 1 s), Repeats and Mix. Each repeat is darker.
 7. **EQ**: Bass (100 Hz), Mid (500 Hz) and Treble (3 kHz), up to 12 dB each way.
 
-Plus **Input** and **Output** levels and meters. Mono or stereo. Footswitches fade over 10 ms, so
+Each pedal has a footswitch and a light, and a screen that shows what it does as you play: the
+compressor's curve and gain reduction, the octave under the note, the clipping curve, the
+filter's live cutoff, the chorus sweep, the echoes and the EQ curve. A cable runs from the input
+to the output in signal order. Plus **Input** and **Output** levels and meters. Mono or stereo. Footswitches fade over 10 ms, so
 switching doesn't click. No pedal adds latency. Drag the corner to resize the window. Drag a knob
 up or down to turn it, hold Shift for fine steps, and double-click to reset it.
 

@@ -113,7 +113,32 @@ struct Compressor {
     reduction_db: f32,
 }
 
-const COMP_RATIO: f32 = 4.0;
+pub const COMP_RATIO: f32 = 4.0;
+
+/// The compressor's threshold for a Sustain setting, in dB.
+pub fn comp_threshold_db(sustain: f32) -> f32 {
+    -4.0 - sustain * 36.0
+}
+
+/// The overdrive's gain into the clipper for a Drive setting.
+pub fn drive_gain(drive: f32) -> f32 {
+    60f32.powf(drive)
+}
+
+/// The overdrive's clipper: a slightly biased `tanh`, so it adds even harmonics.
+pub fn drive_curve(x: f32) -> f32 {
+    (x + 0.15).tanh() - 0.15f32.tanh()
+}
+
+/// The highest cutoff the envelope filter reaches for a Range setting, in Hz.
+pub fn filter_max_hz(range: f32) -> f32 {
+    500.0 * 8f32.powf(range)
+}
+
+/// The envelope filter's Q for a Resonance setting.
+pub fn filter_q(res: f32) -> f32 {
+    0.7 + res * 9.0
+}
 
 impl Compressor {
     fn new(sr: f32) -> Self {
@@ -130,7 +155,7 @@ impl Compressor {
 
     fn set(&mut self, s: &CompSettings) {
         self.fade.set(s.on);
-        self.threshold_db = -4.0 - s.sustain * 36.0;
+        self.threshold_db = comp_threshold_db(s.sustain);
         // Half of what the threshold takes off comes back, so more sustain isn't quieter.
         let makeup_db = -self.threshold_db * (1.0 - 1.0 / COMP_RATIO) * 0.6;
         self.makeup = db_to_gain(makeup_db + s.level_db);
@@ -264,7 +289,7 @@ impl Overdrive {
 
     fn set(&mut self, sr: f32, s: &DriveSettings) {
         self.fade.set(s.on);
-        self.gain = 60f32.powf(s.drive);
+        self.gain = drive_gain(s.drive);
         self.blend = s.blend;
         self.level = db_to_gain(s.level_db) * 0.7;
         let tone = Coeffs::lowpass(sr, 900.0 * 9f32.powf(s.tone), 0.707);
@@ -279,8 +304,8 @@ impl Overdrive {
             return;
         }
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
-            // A touch of bias gives the even harmonics of a tube drive; the filter removes its DC.
-            let hot = c.pre.process((*x * self.gain + 0.15).tanh() - 0.15f32.tanh());
+            // The bias in the curve leaves DC; the high-pass removes it.
+            let hot = c.pre.process(drive_curve(*x * self.gain));
             let wet = c.tone.process(hot) * self.level + *x * self.blend;
             *x += (wet - *x) * fade;
         }
@@ -312,7 +337,7 @@ struct EnvelopeFilter {
     cutoff: f32,
 }
 
-const FILTER_MIN_HZ: f32 = 90.0;
+pub const FILTER_MIN_HZ: f32 = 90.0;
 
 impl EnvelopeFilter {
     fn new(sr: f32) -> Self {
@@ -335,8 +360,8 @@ impl EnvelopeFilter {
     fn set(&mut self, s: &FilterSettings) {
         self.fade.set(s.on);
         self.sens = 2.0 + s.sens * 40.0;
-        self.f_max = 500.0 * 8f32.powf(s.range);
-        self.q = 0.7 + s.res * 9.0;
+        self.f_max = filter_max_hz(s.range);
+        self.q = filter_q(s.res);
         self.down = s.down;
         self.mix = s.mix;
     }
@@ -385,8 +410,8 @@ struct Chorus {
     mix: f32,
 }
 
-const CHORUS_CENTRE_MS: f32 = 14.0;
-const CHORUS_MAX_DEPTH_MS: f32 = 6.0;
+pub const CHORUS_CENTRE_MS: f32 = 14.0;
+pub const CHORUS_MAX_DEPTH_MS: f32 = 6.0;
 
 impl Chorus {
     fn new(sr: f32) -> Self {
