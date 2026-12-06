@@ -9,7 +9,7 @@ pub mod pedals;
 
 use pedals::{
     Board, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, OctSettings, Settings,
-    MAX_CHANNELS, MAX_DELAY_MS,
+    COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS,
 };
 
 /// The meters' floor, in dB.
@@ -61,6 +61,18 @@ fn percent(name: &str, default: f32) -> FloatParam {
         .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches('%').trim().parse::<f32>().ok().map(|v| v / 100.0)))
 }
 
+/// A time in ms on a log-like knob, shown with a decimal below 10 ms.
+fn time_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor: FloatRange::skew_factor(-2.0) })
+        .with_unit(" ms")
+        .with_value_to_string(Arc::new(|v| if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") }))
+}
+
+/// A graphic EQ slider: ±15 dB in half-dB steps.
+fn eq_param(name: &str, default: f32) -> FloatParam {
+    db_param(name, default, -EQ_RANGE_DB, EQ_RANGE_DB).with_step_size(0.5)
+}
+
 fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min, max })
         .with_smoother(SmoothingStyle::Linear(30.0))
@@ -68,24 +80,63 @@ fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_unit(" dB")
 }
 
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RatioParam {
+    #[id = "4"]
+    #[name = "4:1"]
+    Four,
+    #[id = "8"]
+    #[name = "8:1"]
+    Eight,
+    #[id = "12"]
+    #[name = "12:1"]
+    Twelve,
+    #[id = "20"]
+    #[name = "20:1"]
+    Twenty,
+}
+
+impl RatioParam {
+    pub fn ratio(self) -> f32 {
+        COMP_RATIOS[self as usize]
+    }
+}
+
 #[derive(Params)]
 pub struct CompParams {
     #[id = "on"]
     pub on: BoolParam,
-    #[id = "sustain"]
-    pub sustain: FloatParam,
+    #[id = "input"]
+    pub input: FloatParam,
+    #[id = "attack"]
+    pub attack: FloatParam,
+    #[id = "release"]
+    pub release: FloatParam,
+    #[id = "ratio"]
+    pub ratio: EnumParam<RatioParam>,
+    /// The output level. The id is from v0.1.0, where it was called Level.
     #[id = "level"]
-    pub level: FloatParam,
+    pub output: FloatParam,
+    /// v0.1.0's Sustain, kept so sessions saved with it still load. Hidden and unused: Input
+    /// took its place (ADR 0011).
+    #[id = "sustain"]
+    pub legacy_sustain: FloatParam,
 }
 
 #[derive(Params)]
 pub struct OctParams {
     #[id = "on"]
     pub on: BoolParam,
-    #[id = "sub"]
-    pub sub: FloatParam,
+    /// Direct level.
     #[id = "dry"]
     pub dry: FloatParam,
+    #[id = "up"]
+    pub up: FloatParam,
+    /// One octave down.
+    #[id = "sub"]
+    pub sub: FloatParam,
+    #[id = "sub2"]
+    pub sub2: FloatParam,
 }
 
 #[derive(Params)]
@@ -146,12 +197,37 @@ pub struct DelayParams {
 pub struct EqParams {
     #[id = "on"]
     pub on: BoolParam,
+    #[id = "b50"]
+    pub b50: FloatParam,
+    #[id = "b120"]
+    pub b120: FloatParam,
+    #[id = "b400"]
+    pub b400: FloatParam,
+    #[id = "b500"]
+    pub b500: FloatParam,
+    #[id = "b800"]
+    pub b800: FloatParam,
+    #[id = "b4k5"]
+    pub b4k5: FloatParam,
+    #[id = "b10k"]
+    pub b10k: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+    /// The three-band EQ's controls from v0.1.0, kept so sessions saved with it still load.
+    /// Hidden from hosts and unused: the graphic EQ replaced them (ADR 0010).
     #[id = "low"]
-    pub low: FloatParam,
+    pub legacy_low: FloatParam,
     #[id = "mid"]
-    pub mid: FloatParam,
+    pub legacy_mid: FloatParam,
     #[id = "high"]
-    pub high: FloatParam,
+    pub legacy_high: FloatParam,
+}
+
+impl EqParams {
+    /// The band sliders, in the order of `EQ_BANDS_HZ`.
+    pub fn bands(&self) -> [&FloatParam; EQ_BANDS] {
+        [&self.b50, &self.b120, &self.b400, &self.b500, &self.b800, &self.b4k5, &self.b10k]
+    }
 }
 
 #[derive(Params)]
@@ -185,13 +261,19 @@ impl Default for BassPedalboardParams {
             output: db_param("Output", d.output_db, -24.0, 12.0),
             comp: CompParams {
                 on: BoolParam::new("Compressor", d.comp.on),
-                sustain: percent("Sustain", d.comp.sustain),
-                level: db_param("Comp level", d.comp.level_db, -12.0, 12.0),
+                input: db_param("Comp input", d.comp.input_db, -12.0, 24.0),
+                attack: time_param("Attack", d.comp.attack_ms, 0.1, 50.0),
+                release: time_param("Release", d.comp.release_ms, 30.0, 1_500.0),
+                ratio: EnumParam::new("Ratio", RatioParam::Four),
+                output: db_param("Comp output", d.comp.output_db, -12.0, 24.0),
+                legacy_sustain: percent("Sustain (v0.1.0)", 0.5).hide(),
             },
             oct: OctParams {
                 on: BoolParam::new("Octaver", d.oct.on),
-                sub: percent("Octave down", d.oct.sub),
-                dry: percent("Octave dry", d.oct.dry),
+                dry: percent("Direct level", d.oct.dry),
+                up: percent("+1 octave level", d.oct.up),
+                sub: percent("-1 octave level", d.oct.sub),
+                sub2: percent("-2 octave level", d.oct.sub2),
             },
             drive: DriveParams {
                 on: BoolParam::new("Overdrive", d.drive.on),
@@ -234,9 +316,17 @@ impl Default for BassPedalboardParams {
             },
             eq: EqParams {
                 on: BoolParam::new("EQ", d.eq.on),
-                low: db_param("Low", d.eq.low_db, -12.0, 12.0),
-                mid: db_param("Mid", d.eq.mid_db, -12.0, 12.0),
-                high: db_param("High", d.eq.high_db, -12.0, 12.0),
+                b50: eq_param("EQ 50 Hz", d.eq.bands_db[0]),
+                b120: eq_param("EQ 120 Hz", d.eq.bands_db[1]),
+                b400: eq_param("EQ 400 Hz", d.eq.bands_db[2]),
+                b500: eq_param("EQ 500 Hz", d.eq.bands_db[3]),
+                b800: eq_param("EQ 800 Hz", d.eq.bands_db[4]),
+                b4k5: eq_param("EQ 4.5 kHz", d.eq.bands_db[5]),
+                b10k: eq_param("EQ 10 kHz", d.eq.bands_db[6]),
+                level: eq_param("EQ level", d.eq.level_db),
+                legacy_low: db_param("Low (v0.1.0)", 0.0, -12.0, 12.0).hide(),
+                legacy_mid: db_param("Mid (v0.1.0)", 0.0, -12.0, 12.0).hide(),
+                legacy_high: db_param("High (v0.1.0)", 0.0, -12.0, 12.0).hide(),
             },
         }
     }
@@ -249,8 +339,21 @@ impl BassPedalboardParams {
         Settings {
             input_db: self.input.value(),
             output_db: self.output.value(),
-            comp: CompSettings { on: self.comp.on.value(), sustain: self.comp.sustain.value(), level_db: self.comp.level.value() },
-            oct: OctSettings { on: self.oct.on.value(), sub: self.oct.sub.value(), dry: self.oct.dry.value() },
+            comp: CompSettings {
+                on: self.comp.on.value(),
+                input_db: self.comp.input.value(),
+                attack_ms: self.comp.attack.value(),
+                release_ms: self.comp.release.value(),
+                ratio: self.comp.ratio.value().ratio(),
+                output_db: self.comp.output.value(),
+            },
+            oct: OctSettings {
+                on: self.oct.on.value(),
+                sub: self.oct.sub.value(),
+                dry: self.oct.dry.value(),
+                up: self.oct.up.value(),
+                sub2: self.oct.sub2.value(),
+            },
             drive: DriveSettings {
                 on: self.drive.on.value(),
                 drive: self.drive.drive.value(),
@@ -278,7 +381,7 @@ impl BassPedalboardParams {
                 feedback: self.delay.feedback.value(),
                 mix: self.delay.mix.value(),
             },
-            eq: EqSettings { on: self.eq.on.value(), low_db: self.eq.low.value(), mid_db: self.eq.mid.value(), high_db: self.eq.high.value() },
+            eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
         }
     }
 }
@@ -433,6 +536,19 @@ mod tests {
         assert!(ids.iter().any(|i| i == "drive_drive") && ids.iter().any(|i| i == "comp_on"), "{ids:?}");
         let s = params.settings();
         assert!(![s.comp.on, s.oct.on, s.drive.on, s.filter.on, s.chorus.on, s.delay.on, s.eq.on].contains(&true));
+    }
+
+    #[test]
+    fn the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden() {
+        let params = BassPedalboardParams::default();
+        let map = params.param_map();
+        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain"] {
+            let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
+            assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
+        }
+        for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k", "eq_level"] {
+            assert!(map.iter().any(|(i, _, _)| i == id), "{id}");
+        }
     }
 
     #[test]
