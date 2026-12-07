@@ -72,6 +72,13 @@ are drawn as two lanes under the Split.
 Split and Merge take slots, so a board with a split has up to five effects. Each effect appears once
 on the board, on either path. No latency, and sessions saved before this load as one path.
 
+## Auto gain
+
+**AUTO**, under the Output level, keeps the board as loud as the bass going into it, so switching a drive, the NAM
+amp or a fuzz on changes the tone, not the volume ([ADR 0022](docs/adr/0022-auto-gain.md)). It cuts quickly and
+boosts slowly (3 dB a second at most), holds while you're not playing, and never boosts a tuner mute or a tail. The
+switch shows the gain it's applying; Output still sets the final level.
+
 ## Amp and cab
 
 **NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp, and **Cab IR** plays a speaker

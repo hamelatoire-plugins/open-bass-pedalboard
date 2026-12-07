@@ -428,15 +428,15 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
             }
             route.push(Pos2::new(out_rect.left(), y2));
             cable(ui, &route);
-            io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, y1, true);
-            io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, y2, false);
+            io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, y1, true, None);
+            io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, y2, false, Some(&p.auto_gain));
         }
         Some((split, merge)) => {
             let output = Pos2::new(out_rect.left(), output_y);
             let lanes: [Vec<usize>; 2] = [rows[1].0.clone(), rows[2].0.clone()];
             path_cables(ui, &slots, &rows[0].0, [&lanes[0], &lanes[1]], split, merge, input, output, gap, bottom - row_gap / 2.0);
-            io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, output_y, true);
-            io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false);
+            io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, output_y, true, None);
+            io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain));
             for (name, lane, area) in [("PATH A", &lanes[0], halves[0]), ("PATH B", &lanes[1], halves[1])] {
                 if lane.is_empty() {
                     let painter = ui.painter();
@@ -1014,6 +1014,7 @@ fn io_column(
     shared: &Shared,
     jack_y: f32,
     jack_right: bool,
+    auto: Option<&BoolParam>,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, BODY);
@@ -1023,9 +1024,28 @@ fn io_column(
     let knob_area = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 34.0), Vec2::new(rect.width(), 84.0));
     knob(ui, setter, param, "LEVEL", hover, Color32::from_gray(215), param.preview_normalized(0.0), 40.0, knob_area);
 
+    // Auto gain's switch, with the gain it's applying (ADR 0022).
+    let mut meters_top = knob_area.bottom() + 16.0;
+    if let Some(auto) = auto {
+        let on = auto.value();
+        let button = Rect::from_center_size(Pos2::new(rect.center().x, knob_area.bottom() + 8.0), Vec2::new(rect.width() - 16.0, 20.0));
+        let db = shared.auto_gain_db.load(Ordering::Relaxed);
+        let label = if on { format!("AUTO {db:+.1}") } else { "AUTO".to_owned() };
+        let text = egui::RichText::new(label).size(10.0).color(if on { Color32::BLACK } else { LABEL });
+        let fill = if on { LEVEL } else { Color32::from_gray(40) };
+        if ui
+            .put(button, egui::Button::new(text).fill(fill))
+            .on_hover_text("Auto gain: keeps the board as loud as the bass going into it, so switching pedals changes the tone, not the volume. It follows slowly and holds while you're not playing")
+            .clicked()
+        {
+            set(setter, auto, !on);
+        }
+        meters_top = button.bottom() + 14.0;
+    }
+
     // Meters, with a dB scale.
     let channels = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
-    let bars = Rect::from_min_max(Pos2::new(rect.center().x - 4.0, knob_area.bottom() + 16.0), Pos2::new(rect.center().x + 22.0, rect.bottom() - 34.0));
+    let bars = Rect::from_min_max(Pos2::new(rect.center().x - 4.0, meters_top), Pos2::new(rect.center().x + 22.0, rect.bottom() - 34.0));
     let y_of = |db: f32| bars.bottom() - ((db - METER_MIN) / (METER_MAX - METER_MIN)).clamp(0.0, 1.0) * bars.height();
     let painter = ui.painter();
     for db in [0.0, -12.0, -24.0, -36.0, -48.0] {
