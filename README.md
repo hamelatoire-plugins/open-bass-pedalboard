@@ -44,7 +44,7 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 
 ### Drive
 
-- **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. Tracked (the default) locks out double crossings, gates the octaves when the note stops and follows the lowest note of a chord; Classic is the flip as before
+- **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. The octaver locks out double crossings, gates the octaves when the note stops and follows the lowest note of a chord
   ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md), [ADR 0030](docs/adr/0030-octaver-tracking-research.md)).
 - **Amp drive:** Level, Blend, Presence and Drive, and a Bass, Mid and Treble tone stack. The BASS switch
   picks 80 or 40 Hz and the MID switch picks 500 Hz or 1 kHz ([ADR 0016](docs/adr/0016-amp-drive-with-a-tone-stack.md)).
@@ -75,7 +75,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 - **Chorus:** E.Level, Low Filter, Rate and Depth. Low Filter sets how much low end goes into the chorus, so the
   bass stays tight. The wet signal has a bucket-brigade roll-off ([ADR 0017](docs/adr/0017-chorus-low-filter.md),
   [ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Phaser:** Rate, Depth, Res, Mix and Character (a mild JFET stage, the default, or the ideal all-pass). Everything under 120 Hz passes untouched
+- **Phaser:** Rate, Depth, Res and Mix, through a mild JFET stage. Everything under 120 Hz passes untouched
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 - **Flanger:** Rate, Depth, Regen and Mix. The flanged copy is high-passed at 150 Hz, so the lows stay out of it
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
@@ -85,7 +85,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 - **Delay:** Time (up to 1 s), Repeats and Mix. Each repeat is darker, and the tape wow, flutter and saturation
   round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, with a network switch: Dense (the default, ADR 0032) or Classic, the original sound. The Low Cut on its input, about 190 Hz by default, keeps the reverb
+- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, on the Dense network (ADR 0032). The Low Cut on its input, about 190 Hz by default, keeps the reverb
   from muddying the bass ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
 ### Utility
