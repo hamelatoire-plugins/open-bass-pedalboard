@@ -8,6 +8,8 @@ mod editor;
 mod auto_gain_research;
 pub mod amp;
 pub mod analogue;
+#[cfg(test)]
+mod chorus_research;
 pub mod analyzer;
 pub mod auto_gain;
 pub mod convolver;
