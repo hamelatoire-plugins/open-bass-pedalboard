@@ -26,6 +26,8 @@ mod tremolo_research;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
+// The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
+pub mod stretch_fit;
 #[cfg(test)]
 mod freeze_research;
 pub mod layout;
@@ -36,12 +38,8 @@ pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
 pub mod user_presets;
-#[cfg(test)]
-mod crusher_research;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
-#[cfg(test)]
-mod tuner_research;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
@@ -76,6 +74,8 @@ pub struct Shared {
     pub channels: AtomicUsize,
     /// What the new effects show (ADR 0018), at the end of the last block.
     pub tuner_hz: AtomicF32,
+    pub tuner_fit_hz: AtomicF32,
+    pub tuner_reference_hz: AtomicF32,
     pub synth_hz: AtomicF32,
     pub gate_open: AtomicBool,
     pub gate_level_db: AtomicF32,
@@ -92,6 +92,8 @@ impl Default for Shared {
             filter_cutoff_hz: AtomicF32::new(0.0),
             channels: AtomicUsize::new(2),
             tuner_hz: AtomicF32::new(0.0),
+            tuner_fit_hz: AtomicF32::new(0.0),
+            tuner_reference_hz: AtomicF32::new(440.0),
             synth_hz: AtomicF32::new(0.0),
             gate_open: AtomicBool::new(false),
             gate_level_db: AtomicF32::new(FLOOR_DB),
@@ -400,6 +402,9 @@ pub struct TunerParams {
     pub on: BoolParam,
     #[id = "mute"]
     pub mute: BoolParam,
+    /// The A4 the tuner measures against (ADR 0049). A new id, added after `mute`.
+    #[id = "reference"]
+    pub reference: FloatParam,
 }
 
 /// The phaser's stage character (ADR 0033): the JFET stage is the default. Its ids are saved
@@ -666,6 +671,9 @@ pub struct BitcrusherParams {
     pub lows: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    /// The 8th-order anti-alias (ADR 0048). A new id, beside the others, so saved sessions load.
+    #[id = "alias"]
+    pub alias: BoolParam,
 }
 
 #[derive(Params)]
@@ -929,7 +937,14 @@ impl Default for BassPedalboardParams {
                 legacy_mid: db_param("Mid (v0.1.0)", 0.0, -12.0, 12.0).hide(),
                 legacy_high: db_param("High (v0.1.0)", 0.0, -12.0, 12.0).hide(),
             },
-            tuner: TunerParams { on: BoolParam::new("Tuner", d.tuner.on), mute: BoolParam::new("Tuner mute", d.tuner.mute) },
+            tuner: TunerParams {
+                on: BoolParam::new("Tuner", d.tuner.on),
+                mute: BoolParam::new("Tuner mute", d.tuner.mute),
+                reference: FloatParam::new("Tuner A4", d.tuner.reference_hz, FloatRange::Linear { min: 430.0, max: 450.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0))
+                    .with_step_size(0.1)
+                    .with_unit(" Hz"),
+            },
             synth: SynthParams {
                 on: BoolParam::new("Synth", d.synth.on),
                 dry: percent("Synth dry", d.synth.dry),
@@ -1025,6 +1040,7 @@ impl Default for BassPedalboardParams {
                 mix: percent("Bitcrusher mix", d.bitcrusher.mix),
                 lows: percent("Bitcrusher lows", d.bitcrusher.lows),
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
+                alias: BoolParam::new("Bitcrusher alias filter", d.bitcrusher.alias),
             },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
@@ -1172,7 +1188,7 @@ impl BassPedalboardParams {
                 mix: self.delay.mix.value(),
             },
             eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
-            tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value() },
+            tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value(), reference_hz: self.tuner.reference.value() },
             synth: SynthSettings {
                 on: self.synth.on.value(),
                 dry: self.synth.dry.value(),
@@ -1252,6 +1268,7 @@ impl BassPedalboardParams {
                 mix: self.bitcrusher.mix.value(),
                 lows: self.bitcrusher.lows.value(),
                 level_db: self.bitcrusher.level.value(),
+                alias: self.bitcrusher.alias.value(),
             },
             split: SplitSettings {
                 on: self.split.on.value(),
@@ -1440,6 +1457,8 @@ impl Plugin for OpenBassPedalboard {
         shared.comp_reduction_db.store(readout.comp_reduction_db, Ordering::Relaxed);
         shared.filter_cutoff_hz.store(readout.filter_cutoff_hz, Ordering::Relaxed);
         shared.tuner_hz.store(readout.tuner_hz, Ordering::Relaxed);
+        shared.tuner_fit_hz.store(readout.tuner_fit_hz, Ordering::Relaxed);
+        shared.tuner_reference_hz.store(readout.tuner_reference_hz, Ordering::Relaxed);
         shared.synth_hz.store(readout.synth_hz, Ordering::Relaxed);
         shared.gate_open.store(readout.gate_open, Ordering::Relaxed);
         shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
