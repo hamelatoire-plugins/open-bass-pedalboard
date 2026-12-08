@@ -27,6 +27,9 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
+/// Octaver research prototypes (ADR 0030, proposed): test-only, not wired into the plugin.
+#[cfg(test)]
+mod octaver_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
