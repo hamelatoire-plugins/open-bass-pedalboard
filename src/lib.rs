@@ -20,6 +20,9 @@ pub mod ir;
 pub mod loading;
 pub mod nam;
 pub mod resample;
+/// Octaver research prototypes (ADR 0030, proposed): test-only, not wired into the plugin.
+#[cfg(test)]
+mod octaver_research;
 pub mod chain;
 pub mod effects;
 #[cfg(test)]
