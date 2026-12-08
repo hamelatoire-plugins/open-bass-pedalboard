@@ -1,10 +1,24 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A built-in bass cabinet for the Cab IR pedal, with no file loaded
 
-Today the **Cab IR** pedal does nothing until a `.wav` impulse response is loaded (ADR 0021), so a preset or a fresh board with Cab on gives the bass straight through. The only cabinet-like sound without a file is the **Amp Drive**'s fixed 6 kHz low-pass (ADR 0016). This ADR proposes a built-in cabinet in the Cab IR pedal: four bass cabinet types, a sealed or ported enclosure, a mic position, and the same Mix, Low cut, High cut and Level as the file version. It is researched and prototyped, not built. The prototype is test-only (`src/cab_sim_research.rs`) and nothing in the plugin changes.
+Today the **Cab IR** pedal does nothing until a `.wav` impulse response is loaded (ADR 0021), so a preset or a fresh board with Cab on gives the bass straight through. The only cabinet-like sound without a file is the **Amp Drive**'s fixed 6 kHz low-pass (ADR 0016). This ADR proposes a built-in cabinet in the Cab IR pedal: four bass cabinet types, a sealed or ported enclosure, a mic position, and the same Mix, Low cut, High cut and Level as the file version. It is accepted and built: the built-in cabinet is in `src/cabinet.rs`, played by the Cab IR pedal in `src/amp.rs` when no IR file is loaded. The research prototype (`src/cab_sim_research.rs`) has been removed; its checks moved to `src/cabinet.rs`'s tests.
+
+## What was built
+
+- **Built-in mode (option A, parametric IIR).** The Cab IR pedal plays the built-in cabinet when no IR is loaded. Its stages are the design values in "The prototype": an enclosure (ported: a fourth-order high-pass at the tuning plus the port bump; sealed: a second-order high-pass at the corner), the speaker's cone peak and top roll-off, and the mic (off-axis top roll-off; near proximity lift). At most seven biquads per channel, zero latency, computed off the audio thread in `set`.
+- **Decided options.** The default is the 4x10 ported cabinet, on-axis, near. Old sessions with Cab on and no file now gain this cabinet. A loaded IR takes over from the built-in cabinet with the same crossfade as an IR change; an IR that fails to load keeps the built-in cabinet.
+- **New parameters, beside the old ids:** `cab_type` (8x10, 4x10, 1x15, 2x12), `cab_enclosure` (ported, sealed) and `cab_mic` (on-axis near, on-axis far, off-axis near, off-axis far). Mix, Low cut, High cut and Level keep their ids and meanings. The editor shows the built-in response curve when no IR is loaded, with three click-to-cycle selectors under the pedal.
+- **Not built.** Option C (the hybrid FIR) and option B (min-phase FIR) are not in the plugin; option C remains the upgrade path for measured targets. Option D (shipped IR files) is not built.
+- **Skipped by decision.** The two steps the ADR lists before building (measuring a real cabinet and listening on a real bass) were not done: the owner chose to build from these design targets and tune by ear later. The cabinet tables and mic shapes are therefore unverified against a real speaker.
+
+## Decisions (answered)
+
+1. Default cabinet mode: built-in 4x10 ported (the cabinet works with no file).
+2. Measure first: no. Built from these design targets.
+
 
 ## Findings
 

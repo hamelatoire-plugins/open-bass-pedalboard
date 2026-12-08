@@ -155,8 +155,12 @@ impl Default for Settings {
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
             nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
-            // A cabinet's low cut around 30 Hz and high cut around 5.7 kHz: a bass cab's range.
-            cab: CabSettings { on: false, mix: 1.0, level_db: 0.0, low_cut: 0.2, high_cut: 0.5 },
+            // A cabinet's low cut around 30 Hz and high cut around 5.7 kHz: a bass cab's range. With no IR
+            // loaded, the built-in 4x10 ported cabinet (ADR 0040).
+            cab: CabSettings {
+                on: false, mix: 1.0, level_db: 0.0, low_cut: 0.2, high_cut: 0.5,
+                cab_type: crate::cabinet::DEFAULT_TYPE, enclosure: crate::cabinet::DEFAULT_ENCLOSURE, mic: crate::cabinet::DEFAULT_MIC,
+            },
         }
     }
 }
