@@ -83,8 +83,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Time
 
-- **Delay:** Time (up to 1 s), Repeats and Mix. Each repeat is darker, and the tape wow, flutter and saturation
-  round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
+- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)).
 - **Reverb:** Decay, Tone, Low Cut, Mix and Duck, on the Dense network (ADR 0032). The Low Cut on its input, about 190 Hz by default, keeps the reverb
   from muddying the bass ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 

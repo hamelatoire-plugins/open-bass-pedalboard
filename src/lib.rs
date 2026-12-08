@@ -9,8 +9,6 @@ pub mod amp;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
-#[cfg(test)]
-mod delay_research;
 pub mod convolver;
 pub mod engine;
 pub mod ir;
@@ -351,6 +349,56 @@ pub struct ChorusParams {
     pub low_filter: FloatParam,
 }
 
+/// The delay's mode: a digital line, or a bucket-brigade's band limit and hold (ADR 0042).
+/// The variant ids are saved in sessions; add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayModeParam {
+    #[id = "digital"]
+    #[name = "Digital"]
+    Digital,
+    #[id = "bbd"]
+    #[name = "BBD"]
+    Bbd,
+}
+
+/// The tempo sync's note lengths, in beats (ADR 0042). The variant ids are saved in sessions.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayDivisionParam {
+    #[id = "1_16"]
+    #[name = "1/16"]
+    Sixteenth,
+    #[id = "1_8"]
+    #[name = "1/8"]
+    Eighth,
+    #[id = "1_8d"]
+    #[name = "1/8 dotted"]
+    EighthDotted,
+    #[id = "1_4"]
+    #[name = "1/4"]
+    Quarter,
+    #[id = "1_4d"]
+    #[name = "1/4 dotted"]
+    QuarterDotted,
+    #[id = "1_2"]
+    #[name = "1/2"]
+    Half,
+}
+
+impl DelayDivisionParam {
+    /// Every division, in menu order.
+    pub const ALL: [Self; 6] = [Self::Sixteenth, Self::Eighth, Self::EighthDotted, Self::Quarter, Self::QuarterDotted, Self::Half];
+
+    /// The note's length in beats.
+    pub fn beats(self) -> f32 {
+        [0.25, 0.5, 0.75, 1.0, 1.5, 2.0][self as usize]
+    }
+
+    /// The division nearest to a length in beats.
+    fn nearest(beats: f32) -> Self {
+        Self::ALL.into_iter().min_by(|a, b| (a.beats() - beats).abs().total_cmp(&(b.beats() - beats).abs())).unwrap_or(Self::Eighth)
+    }
+}
+
 #[derive(Params)]
 pub struct DelayParams {
     #[id = "on"]
@@ -361,6 +409,29 @@ pub struct DelayParams {
     pub feedback: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    /// The low cut on the repeats, in Hz (20 is flat). A new id (ADR 0042).
+    #[id = "low_cut"]
+    pub low_cut: FloatParam,
+    /// Digital or BBD. A new id (ADR 0042).
+    #[id = "mode"]
+    pub mode: EnumParam<DelayModeParam>,
+    /// The tape wow and flutter's scale, in percent. A new id (ADR 0042).
+    #[id = "wobble"]
+    pub wobble: FloatParam,
+    #[id = "duck"]
+    pub duck: BoolParam,
+    #[id = "duck_depth"]
+    pub duck_depth: FloatParam,
+    #[id = "duck_release"]
+    pub duck_release: FloatParam,
+    #[id = "sync"]
+    pub sync: BoolParam,
+    #[id = "division"]
+    pub division: EnumParam<DelayDivisionParam>,
+    #[id = "mod_depth"]
+    pub mod_depth: FloatParam,
+    #[id = "mod_rate"]
+    pub mod_rate: FloatParam,
 }
 
 #[derive(Params)]
@@ -1044,6 +1115,28 @@ impl Default for BassPedalboardParams {
                 .with_unit(" ms"),
                 feedback: percent("Feedback", d.delay.feedback),
                 mix: percent("Delay mix", d.delay.mix),
+                low_cut: FloatParam::new("Delay low cut", d.delay.low_cut_hz, FloatRange::Linear { min: 20.0, max: 150.0 })
+                    .with_step_size(1.0)
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| if v <= 20.5 { "flat".to_owned() } else { format!("{v:.0} Hz") })),
+                mode: EnumParam::new("Delay mode", if d.delay.bbd { DelayModeParam::Bbd } else { DelayModeParam::Digital }),
+                wobble: FloatParam::new("Delay wobble", d.delay.wobble, FloatRange::Linear { min: 0.0, max: 2.0 })
+                    .with_unit(" %")
+                    .with_value_to_string(Arc::new(|v| format!("{:.0}", v * 100.0)))
+                    .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches('%').trim().parse::<f32>().ok().map(|v| v / 100.0))),
+                duck: BoolParam::new("Delay duck", d.delay.duck),
+                duck_depth: percent("Duck depth", d.delay.duck_depth),
+                duck_release: FloatParam::new("Duck release", d.delay.duck_release_s, FloatRange::Linear { min: 0.05, max: 2.0 })
+                    .with_unit(" s")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                sync: BoolParam::new("Delay sync", d.delay.sync),
+                division: EnumParam::new("Delay division", DelayDivisionParam::nearest(d.delay.sync_beats)),
+                mod_depth: FloatParam::new("Delay mod depth", d.delay.mod_ms, FloatRange::Linear { min: 0.0, max: 2.0 })
+                    .with_unit(" ms")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                mod_rate: FloatParam::new("Delay mod rate", d.delay.mod_hz, FloatRange::Linear { min: 0.1, max: 5.0 })
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
             },
             eq: EqParams {
                 on: BoolParam::new("EQ", d.eq.on),
@@ -1310,6 +1403,16 @@ impl BassPedalboardParams {
                 time_ms: self.delay.time.value(),
                 feedback: self.delay.feedback.value(),
                 mix: self.delay.mix.value(),
+                low_cut_hz: self.delay.low_cut.value(),
+                bbd: self.delay.mode.value() == DelayModeParam::Bbd,
+                wobble: self.delay.wobble.value(),
+                duck: self.delay.duck.value(),
+                duck_depth: self.delay.duck_depth.value(),
+                duck_release_s: self.delay.duck_release.value(),
+                sync: self.delay.sync.value(),
+                sync_beats: self.delay.division.value().beats(),
+                mod_ms: self.delay.mod_depth.value(),
+                mod_hz: self.delay.mod_rate.value(),
             },
             eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
             tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value(), reference_hz: self.tuner.reference.value() },
@@ -1562,9 +1665,9 @@ impl Plugin for OpenBassPedalboard {
             return ProcessStatus::Normal;
         };
         let shared = &*self.shared;
+        board.set_tempo(context.transport().tempo);
         board.set_block(&self.params.settings());
         board.set_order(&self.params.order.layout());
-        board.set_tempo(context.transport().tempo);
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];

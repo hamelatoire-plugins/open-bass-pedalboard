@@ -3,7 +3,7 @@
 
 use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
-use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble};
+use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble, BBD_TONE_HZ};
 use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
@@ -89,10 +89,33 @@ pub struct ChorusSettings {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DelaySettings {
     pub on: bool,
+    /// The time in ms, when the delay isn't synced to the host's tempo.
     pub time_ms: f32,
     pub feedback: f32,
+    /// The wet level.
     pub mix: f32,
+    /// A high-pass in the loop, in Hz: a low cut on the repeats only (20 is flat). ADR 0042.
+    pub low_cut_hz: f32,
+    /// A bucket-brigade's band limit and sample-and-hold on the repeats, instead of a digital line.
+    pub bbd: bool,
+    /// Scales the tape wow and flutter: 1 is the shipped depth, 0 none.
+    pub wobble: f32,
+    /// Turns the repeats down while the dry bass plays.
+    pub duck: bool,
+    /// How far the repeats drop at full level: 0.6 is -8 dB.
+    pub duck_depth: f32,
+    /// How long the repeats take to come back after the bass stops, in seconds.
+    pub duck_release_s: f32,
+    /// Takes the time from the host's tempo, as `sync_beats` of a beat.
+    pub sync: bool,
+    pub sync_beats: f32,
+    /// A sine on the delay time: depth in ms and rate in Hz.
+    pub mod_ms: f32,
+    pub mod_hz: f32,
 }
+
+/// The delay's extra controls, where they're off or at the old sound's values (ADR 0042).
+pub const DELAY_LOW_CUT_DEFAULT_HZ: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqSettings {
@@ -143,7 +166,22 @@ impl Default for Settings {
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, tight: 1.0, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
             filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0 },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
-            delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
+            delay: DelaySettings {
+                on: false,
+                time_ms: 380.0,
+                feedback: 0.3,
+                mix: 0.25,
+                low_cut_hz: DELAY_LOW_CUT_DEFAULT_HZ,
+                bbd: false,
+                wobble: 1.0,
+                duck: false,
+                duck_depth: 0.6,
+                duck_release_s: 0.3,
+                sync: false,
+                sync_beats: 0.75,
+                mod_ms: 0.0,
+                mod_hz: 0.5,
+            },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
             tuner: TunerSettings { on: false, mute: true, reference_hz: 440.0 },
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
@@ -836,40 +874,144 @@ struct Delay {
     lines: [DelayLine; MAX_CHANNELS],
     /// Darkens each repeat.
     damping: [Biquad; MAX_CHANNELS],
+    /// The low cut in the loop (ADR 0042): a high-pass, only when `low_cut_on`.
+    low_cut: [Biquad; MAX_CHANNELS],
+    low_cut_on: bool,
+    low_cut_hz: f32,
+    /// The bucket-brigade's band limit on the input and output of the loop (ADR 0042).
+    bbd: bool,
+    bbd_in: [Biquad; MAX_CHANNELS],
+    bbd_out: [Biquad; MAX_CHANNELS],
+    bbd_hold: [f32; MAX_CHANNELS],
+    /// Samples the brigade takes per sample of audio, and its phase, which both channels share.
+    bbd_rate: f32,
+    bbd_phase: f32,
     /// The tape transport's wow and flutter on the delay time (ADR 0025).
     wobble: TapeWobble,
-    /// The delay in samples, gliding to its target so turning Time doesn't click.
-    current: f32,
-    target: f32,
-    glide: f32,
+    wobble_scale: f32,
+    /// The sine on the delay time: depth in samples and the phase step per sample.
+    mod_depth: f32,
+    mod_step: f32,
+    mod_phase: f32,
+    /// The ducker follows the dry level, and turns the repeats down (ADR 0042).
+    duck: bool,
+    duck_depth: f32,
+    duck_attack: f32,
+    duck_release: f32,
+    duck_env: f32,
+    /// The host's tempo, when it sends one (sync takes the time from it).
+    tempo: Option<f32>,
+    sync: bool,
+    sync_beats: f32,
+    /// The Time knob, in ms (used when sync is off, or the host sends no tempo).
+    time_ms: f32,
+    /// The delay in samples, gliding to its target so turning Time doesn't click. In f64: at two
+    /// seconds an f32 glide stalls about ten samples short, since its steps are below the ulp.
+    current: f64,
+    target: f64,
+    glide: f64,
     feedback: f32,
     mix: f32,
 }
 
-pub const MAX_DELAY_MS: f32 = 1000.0;
+pub const MAX_DELAY_MS: f32 = 2000.0;
+/// The ducker's threshold on the dry level: the repeats are fully ducked at this peak (ADR 0042).
+const DUCK_THRESHOLD: f32 = 0.1;
+/// The brigade's stages, as in the chorus (ADR 0042). The band limit follows its clock.
+const BBD_STAGES: f32 = 4096.0;
+
+/// The band limit of the brigade: a fifth of its clock's Nyquist, capped at the chorus's
+/// `BBD_TONE_HZ`, so a long delay (a slow clock) is darker.
+fn bbd_band_hz(time_ms: f32) -> f32 {
+    let clock = BBD_STAGES / (time_ms * 0.001);
+    (0.45 * clock).min(BBD_TONE_HZ)
+}
 
 impl Delay {
     fn new(sr: f32) -> Self {
         let damp = Biquad::new(Coeffs::lowpass(sr, 3500.0, 0.707));
+        let low = Biquad::new(Coeffs::highpass(sr, DELAY_LOW_CUT_DEFAULT_HZ, 0.707));
+        let band = Biquad::new(Coeffs::lowpass(sr, bbd_band_hz(380.0), 0.707));
         Self {
             fade: Fade::new(false, sr),
             sr,
-            lines: std::array::from_fn(|_| DelayLine::new((MAX_DELAY_MS * 0.001 * sr) as usize + 4)),
+            // Room for the longest time plus the wobble and the modulation, so a read never clamps.
+            lines: std::array::from_fn(|_| DelayLine::new(((MAX_DELAY_MS + 20.0) * 0.001 * sr) as usize + 4)),
             damping: [damp; MAX_CHANNELS],
+            low_cut: [low; MAX_CHANNELS],
+            low_cut_on: true,
+            low_cut_hz: DELAY_LOW_CUT_DEFAULT_HZ,
+            bbd: false,
+            bbd_in: [band; MAX_CHANNELS],
+            bbd_out: [band; MAX_CHANNELS],
+            bbd_hold: [0.0; MAX_CHANNELS],
+            bbd_rate: 1.0,
+            bbd_phase: 0.0,
             wobble: TapeWobble::default(),
-            current: 0.38 * sr,
-            target: 0.38 * sr,
-            glide: one_pole(sr, 0.05),
+            wobble_scale: 1.0,
+            mod_depth: 0.0,
+            mod_step: 0.0,
+            mod_phase: 0.0,
+            duck: false,
+            duck_depth: 0.6,
+            duck_attack: one_pole(sr, 0.005),
+            duck_release: one_pole(sr, 0.3),
+            duck_env: 0.0,
+            tempo: None,
+            sync: false,
+            sync_beats: 0.75,
+            time_ms: 380.0,
+            current: 0.38 * sr as f64,
+            target: 0.38 * sr as f64,
+            glide: one_pole(sr, 0.05) as f64,
             feedback: 0.3,
             mix: 0.25,
         }
     }
 
-    fn set(&mut self, s: &DelaySettings) {
+    /// The controls for the next block. Coefficients change in place, so a moving knob doesn't
+    /// click, and nothing here allocates.
+    fn set(&mut self, s: &DelaySettings, tempo: Option<f32>) {
         self.fade.set(s.on);
-        self.target = s.time_ms.clamp(1.0, MAX_DELAY_MS) * 0.001 * self.sr;
+        self.tempo = tempo;
+        self.time_ms = s.time_ms.clamp(1.0, MAX_DELAY_MS);
+        self.sync = s.sync;
+        self.sync_beats = s.sync_beats;
+        let ms = match tempo {
+            Some(bpm) if s.sync && bpm > 0.0 => (60_000.0 / bpm * s.sync_beats).clamp(1.0, MAX_DELAY_MS),
+            _ => self.time_ms,
+        };
+        self.target = (ms * 0.001 * self.sr) as f64;
         self.feedback = s.feedback.clamp(0.0, 0.95);
         self.mix = s.mix;
+        self.wobble_scale = s.wobble.clamp(0.0, 2.0);
+        self.mod_depth = s.mod_ms.clamp(0.0, 2.0) * 0.001 * self.sr;
+        self.mod_step = s.mod_hz.clamp(0.0, 10.0) / self.sr;
+
+        let hz = s.low_cut_hz.clamp(20.0, 150.0);
+        self.low_cut_on = hz > 20.0;
+        if self.low_cut_on && hz != self.low_cut_hz {
+            let c = Coeffs::highpass(self.sr, hz, 0.707);
+            for f in &mut self.low_cut {
+                f.set(c);
+            }
+        }
+        self.low_cut_hz = hz;
+
+        self.bbd = s.bbd;
+        if self.bbd {
+            let band = bbd_band_hz(ms);
+            let c = Coeffs::lowpass(self.sr, band, 0.707);
+            for f in self.bbd_in.iter_mut().chain(self.bbd_out.iter_mut()) {
+                f.set(c);
+            }
+            // Transfer rate over the sample rate: stages per delay sample, at most one per sample.
+            self.bbd_rate = (BBD_STAGES / (self.target.max(1.0) as f32)).min(1.0);
+        }
+
+        self.duck = s.duck;
+        self.duck_depth = s.duck_depth.clamp(0.0, 1.0);
+        self.duck_release = one_pole(self.sr, s.duck_release_s);
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -878,14 +1020,54 @@ impl Delay {
             return;
         }
         self.current += (self.target - self.current) * self.glide;
-        // The transport wobbles once per sample, for both channels.
-        let delay = self.current * (1.0 + self.wobble.next(self.sr));
+        // The transport wobbles once per sample, for both channels, and so does the modulation.
+        let wobble = self.wobble.next(self.sr) * self.wobble_scale;
+        self.mod_phase = (self.mod_phase + self.mod_step).fract();
+        let delay = self.current as f32 * (1.0 + wobble) + self.mod_depth * (TAU * self.mod_phase).sin();
+
+        // The ducker follows the loudest channel of the dry input.
+        let mut gain = 1.0;
+        if self.duck {
+            let level = frame[..n].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let k = if level > self.duck_env { self.duck_attack } else { self.duck_release };
+            self.duck_env += (level - self.duck_env) * k;
+            gain = 1.0 - self.duck_depth * (self.duck_env / DUCK_THRESHOLD).min(1.0);
+        }
+
+        // The brigade's clock: one step per sample of audio, shared by both channels.
+        let clock = if self.bbd {
+            self.bbd_phase += self.bbd_rate;
+            if self.bbd_phase >= 1.0 {
+                self.bbd_phase -= 1.0;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let line = &mut self.lines[c];
-            let echo = line.read(delay);
+            let mut echo = line.read(delay);
+            if self.bbd {
+                echo = self.bbd_out[c].process(echo);
+            }
+            let mut fb = self.damping[c].process(echo);
+            if self.low_cut_on {
+                fb = self.low_cut[c].process(fb);
+            }
             // The tape loop rounds off the loud repeats; quiet ones pass at unity.
-            line.push(*x + tape_saturate(self.damping[c].process(echo) * self.feedback));
-            let out = *x + echo * self.mix;
+            let mut write = *x + tape_saturate(fb * self.feedback);
+            if self.bbd {
+                let aa = self.bbd_in[c].process(write);
+                if clock {
+                    self.bbd_hold[c] = aa;
+                }
+                write = self.bbd_hold[c];
+            }
+            line.push(write);
+            let out = *x + echo * self.mix * gain;
             *x += (out - *x) * fade;
         }
     }
@@ -894,9 +1076,13 @@ impl Delay {
         for l in &mut self.lines {
             l.reset();
         }
-        for d in &mut self.damping {
+        for d in self.damping.iter_mut().chain(self.low_cut.iter_mut()).chain(self.bbd_in.iter_mut()).chain(self.bbd_out.iter_mut()) {
             d.reset();
         }
+        self.bbd_hold = [0.0; MAX_CHANNELS];
+        self.bbd_phase = 0.0;
+        self.duck_env = 0.0;
+        self.mod_phase = 0.0;
         self.wobble.reset();
     }
 }
@@ -1119,6 +1305,8 @@ pub struct Board {
     sample_rate: f32,
     input: f32,
     output: f32,
+    /// The host's tempo in BPM, when it sends one (the delay's sync takes it).
+    tempo: Option<f32>,
     comp: Compressor,
     oct: Octaver,
     drive: Overdrive,
@@ -1170,6 +1358,7 @@ impl Board {
             sample_rate,
             input: 1.0,
             output: 1.0,
+            tempo: None,
             comp: Compressor::new(sample_rate),
             oct: Octaver::new(sample_rate),
             drive: Overdrive::new(sample_rate),
@@ -1254,6 +1443,14 @@ impl Board {
         self.cab.has_ir()
     }
 
+    /// The host's tempo for the next block, in BPM (`None` when it sends none): the tremolo's
+    /// synced rate (ADR 0044) and the delay's sync (ADR 0042). Call before `set_block`. Cheap,
+    /// and allocation free.
+    pub fn set_tempo(&mut self, bpm: Option<f64>) {
+        self.tremolo.set_tempo(bpm);
+        self.tempo = bpm.filter(|b| b.is_finite() && *b > 0.0).map(|b| b as f32);
+    }
+
     /// Applies the controls for the next block. Cheap, and allocation free.
     pub fn set_block(&mut self, s: &Settings) {
         let sr = self.sample_rate;
@@ -1264,7 +1461,7 @@ impl Board {
         self.drive.set(sr, &s.drive);
         self.filter.set(&s.filter);
         self.chorus.set(&s.chorus);
-        self.delay.set(&s.delay);
+        self.delay.set(&s.delay, self.tempo);
         self.eq.set(sr, &s.eq);
         self.tuner.set(&s.tuner);
         self.synth.set(&s.synth);
@@ -1290,11 +1487,6 @@ impl Board {
     /// Changes the order and paths the pedals run in. With any pedal on, the output fades out,
     /// the change is made, and it fades back in; with every pedal off it changes nothing, so
     /// it's made at once.
-    /// The host's tempo for the next block, for the tremolo's synced rate (ADR 0044).
-    pub fn set_tempo(&mut self, bpm: Option<f64>) {
-        self.tremolo.set_tempo(bpm);
-    }
-
     pub fn set_order(&mut self, layout: &Layout) {
         self.next.layout = *layout;
         self.retarget();
@@ -2898,3 +3090,235 @@ mod builtin_tuner_tests {
 }
 
 
+
+/// The delay's behaviour (ADR 0042): the old sound's levels, the low cut, the brigade, ducking,
+/// tempo sync and the modulation. Measured on the board with only the delay on.
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    const SR: f32 = 48_000.0;
+
+    /// A board with only the delay on, after a second of silence so the time has glided.
+    fn delay_board(s: &mut Settings, tempo: Option<f64>) -> Board {
+        s.delay.on = true;
+        let mut board = Board::new(SR);
+        board.set_tempo(tempo);
+        board.set_block(s);
+        // Three seconds, so the time has glided to its target and the wobble has moved on.
+        for _ in 0..(3.0 * SR) as usize {
+            board.process(&mut [0.0]);
+        }
+        board
+    }
+
+    /// The wet signal: the board's output minus its dry input, which it always adds (the delay
+    /// adds its echoes to the dry).
+    fn run(board: &mut Board, x: &[f32]) -> Vec<f32> {
+        x.iter()
+            .map(|&v| {
+                let mut f = [v];
+                board.process(&mut f);
+                f[0] - v
+            })
+            .collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    fn burst(f: f32, amp: f32, burst_s: f32, total_s: f32) -> Vec<f32> {
+        let b = (burst_s * SR) as usize;
+        (0..(total_s * SR) as usize).map(|i| if i < b { amp * (TAU * f * i as f32 / SR).sin() } else { 0.0 }).collect()
+    }
+
+    /// The level of the repeat `k` (1-based) in dB against the burst's rms.
+    fn repeat_db(wet: &[f32], time_ms: f32, k: usize, burst_s: f32, amp: f32) -> f32 {
+        let t = (time_ms * 0.001 * SR) as usize * k;
+        let e = (t + (burst_s * SR) as usize).min(wet.len());
+        20.0 * (rms(&wet[t..e]) / (amp / 2f32.sqrt())).max(1e-9).log10()
+    }
+
+    /// Rising zero crossings' deviation from `f_nom`, in cents: (peak, rms).
+    fn cents(wet: &[f32], from: usize, f_nom: f32) -> (f32, f32) {
+        let mut prev: Option<f64> = None;
+        let (mut peak, mut sq, mut n) = (0f32, 0f64, 0usize);
+        for i in from.max(1)..wet.len() {
+            if wet[i - 1] < 0.0 && wet[i] >= 0.0 {
+                let t = (i - 1) as f64 + (-wet[i - 1] / (wet[i] - wet[i - 1])) as f64;
+                if let Some(tp) = prev {
+                    let c = 1200.0 * ((SR as f64 / (t - tp)) / f_nom as f64).log2();
+                    peak = peak.max(c.abs() as f32);
+                    sq += c * c;
+                    n += 1;
+                }
+                prev = Some(t);
+            }
+        }
+        (peak, (sq / n.max(1) as f64).sqrt() as f32)
+    }
+
+    fn impulse_wet(s: &mut Settings, tempo: Option<f64>, seconds: f32) -> Vec<f32> {
+        let mut board = delay_board(s, tempo);
+        let mut x = vec![0.0f32; (seconds * SR) as usize];
+        x[0] = 1.0;
+        run(&mut board, &x)
+    }
+
+    #[test]
+    fn the_default_repeats_keep_the_old_sound_per_lap() {
+        let mut s = Settings::default();
+        s.delay.feedback = 0.6;
+        s.delay.mix = 1.0;
+        let amp = 0.5;
+        let mut board = delay_board(&mut s, None);
+        let wet = run(&mut board, &burst(1000.0, amp, 0.1, 4.0));
+        let levels: Vec<f32> = (1..=8).map(|k| repeat_db(&wet, 380.0, k, 0.1, amp)).collect();
+        // Feedback 0.6 alone is -4.4 dB per lap; the loop's tone at 1 kHz adds a little (the
+        // board measured -4.7 dB on average before the ducking, the low cut and the rest).
+        let step = (levels[7] - levels[0]) / 7.0;
+        assert!((-5.2..-4.2).contains(&step), "{step} {levels:?}");
+    }
+
+    #[test]
+    fn the_low_cut_thins_the_repeats_and_flat_keeps_them() {
+        let amp = 0.5;
+        let level_at = |cut: f32, hz: f32| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.low_cut_hz = cut;
+            let mut board = delay_board(&mut s, None);
+            let wet = run(&mut board, &burst(hz, amp, 0.2, 1.6));
+            repeat_db(&wet, 380.0, 3, 0.2, amp)
+        };
+        // A 41 Hz low E keeps most of its level with the 40 Hz cut, and a 100 Hz cut takes it down.
+        assert!(level_at(20.0, 41.0) - level_at(100.0, 41.0) > 15.0);
+        assert!((level_at(20.0, 110.0) - level_at(40.0, 110.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn ducking_turns_the_repeats_down_while_the_bass_plays() {
+        let note = burst(110.0, 0.3, 1.5, 3.0);
+        let during = |duck: bool| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.duck = duck;
+            let mut board = delay_board(&mut s, None);
+            let wet = run(&mut board, &note);
+            rms(&wet[(1.0 * SR) as usize..(1.2 * SR) as usize])
+        };
+        let drop = 20.0 * (during(true) / during(false)).log10();
+        // Depth 0.6 is -8 dB at full level.
+        assert!((-9.0..-7.0).contains(&drop), "{drop}");
+    }
+
+    #[test]
+    fn tempo_sync_lands_a_dotted_eighth_on_the_grid() {
+        let mut s = Settings::default();
+        s.delay.sync = true;
+        s.delay.sync_beats = 0.75;
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        let wet = impulse_wet(&mut s, Some(120.0), 1.0);
+        let peak = wet.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        // 120 BPM dotted eighth is 375 ms = 18000 samples.
+        assert!((peak as i32 - 18_000).abs() <= 2, "{peak}");
+    }
+
+    #[test]
+    fn tempo_sync_without_a_host_tempo_uses_the_time_knob() {
+        let mut s = Settings::default();
+        s.delay.sync = true;
+        s.delay.time_ms = 100.0;
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        let wet = impulse_wet(&mut s, None, 0.5);
+        let peak = wet.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((peak as i32 - 4_800).abs() <= 2, "{peak}");
+    }
+
+    #[test]
+    fn the_delay_reaches_two_seconds() {
+        let mut s = Settings::default();
+        s.delay.time_ms = MAX_DELAY_MS;
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        let mut board = delay_board(&mut s, None);
+        let mut x = vec![0.0f32; (2.5 * SR) as usize];
+        x[0] = 1.0;
+        let wet = run(&mut board, &x);
+        let peak = wet.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((peak as i32 - 96_000).abs() <= 2, "{peak}");
+    }
+
+    #[test]
+    fn the_wobble_scale_turns_the_pitch_drift_off() {
+        let tone: Vec<f32> = (0..(6.0 * SR) as usize).map(|i| 0.5 * (TAU * 110.0 * i as f32 / SR).sin()).collect();
+        let pitch = |wobble: f32| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.0;
+            s.delay.mix = 1.0;
+            s.delay.wobble = wobble;
+            let mut board = delay_board(&mut s, None);
+            cents(&run(&mut board, &tone), (0.6 * SR) as usize, 110.0).0
+        };
+        assert!(pitch(0.0) < 0.2, "{}", pitch(0.0));
+        assert!(pitch(1.0) > 5.0, "{}", pitch(1.0));
+    }
+
+    #[test]
+    fn modulation_peaks_match_the_formula_in_cents() {
+        let tone: Vec<f32> = (0..(8.0 * SR) as usize).map(|i| 0.5 * (TAU * 110.0 * i as f32 / SR).sin()).collect();
+        let mut s = Settings::default();
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        s.delay.mod_ms = 0.5;
+        s.delay.mod_hz = 2.0;
+        let mut board = delay_board(&mut s, None);
+        let peak = cents(&run(&mut board, &tone), (0.6 * SR) as usize, 110.0).0;
+        // 1200 / ln 2 × depth (in s) × 2 pi × rate.
+        let analytic = 1200.0 / std::f32::consts::LN_2 * 0.5 * 0.001 * TAU * 2.0;
+        assert!((peak - analytic).abs() / analytic < 0.05, "{peak} vs {analytic}");
+    }
+
+    #[test]
+    fn the_bbd_darkens_the_repeats_and_the_digital_line_does_not() {
+        let share_above_2k = |bbd: bool| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.bbd = bbd;
+            let wet = impulse_wet(&mut s, None, 3.0);
+            let w = &wet[(0.6 * SR) as usize..];
+            let mut hp = Biquad::new(Coeffs::highpass(SR, 2000.0, 0.707));
+            let high: f32 = w.iter().map(|&v| hp.process(v)).map(|v| v * v).sum();
+            let all: f32 = w.iter().map(|v| v * v).sum();
+            high / all.max(1e-12)
+        };
+        assert!(share_above_2k(true) < 0.6 * share_above_2k(false));
+    }
+
+    #[test]
+    fn the_bbd_keeps_its_level() {
+        // A bass pluck's worth of repeats: the level of the whole tail is what matters here.
+        let level = |bbd: bool| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.bbd = bbd;
+            let mut board = delay_board(&mut s, None);
+            let wet = run(&mut board, &burst(110.0, 0.5, 0.3, 4.0));
+            rms(&wet[(0.6 * SR) as usize..])
+        };
+        let db = 20.0 * (level(true) / level(false)).log10();
+        assert!(db.abs() < 1.5, "{db}");
+    }
+}
