@@ -59,15 +59,23 @@ overdrive doesn't oversample, so very high drive with the Tone knob up can alias
 
 A **Split** pedal sends the bass down two paths, A and B, and a **Merge** pedal joins them again
 ([ADR 0019](docs/adr/0019-parallel-signal-paths-with-a-splitter-pedal.md)). Effects between the two
-are on path A or B: the **A/B** switch on each one puts it on the other path. Path A and path B
-are drawn as two lanes under the Split.
+are on path A or B: the **A/B** switch on each one puts it on the other path. With a Split the board
+shows one page at a time, MAIN, PATH A or PATH B, under an overview strip of the whole chain: click a
+tile to go to its page, or its light to turn the effect on or off ([ADR 0023](docs/adr/0023-board-pages-with-an-overview-strip.md)).
 
 - **Split**: **X-OVER** sends the lows (below the Crossover, 50 to 400 Hz, 120 Hz by default) to A and
   the highs to B, so the lows stay clean while effects work on the highs. **BOTH** sends the whole
   bass down each path at half level.
 - **Merge**: a Level and a Pan for each path, and **FLIP** inverts path B's phase.
 
-<img src="docs/screenshots/parallel-paths.png" alt="A split board: the compressor, the Split (crossover at 120 Hz), the Merge, the graphic EQ and the delay on the top row, with the octaver on path A and the amp drive on path B in two lanes under the split, joined to the merge by the cable">
+<img src="docs/screenshots/board-pages.png" alt="A split board on its main page: an overview strip of all seven effects on top, with MAIN, PATH A and PATH B tabs under it. The compressor, Split, Merge and delay are on the first row and the graphic EQ on the second, and a cable runs from the Split to the Merge under a PATH A + B label">
+
+<img src="docs/screenshots/board-pages-path-a.png" alt="The same board on its path A page: the overview strip with the amp drive highlighted on path A, and the amp drive drawn full width underneath">
+
+At the minimum size (900 x 600) the pedals on a split page are a little shorter than on a board with no Split, and the compressor's reduction readout is the tightest.
+
+<img src="docs/screenshots/board-pages-minimum-size.png" alt="The split board at 900 by 600 on its main page, with the overview strip and tabs above the pedals">
+
 
 Split and Merge take slots, so a board with a split has up to five effects. Each effect appears once
 on the board, on either path. No latency, and sessions saved before this load as one path.
