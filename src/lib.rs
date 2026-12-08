@@ -40,8 +40,6 @@ pub mod pedals;
 mod nam_research;
 pub mod preset_menu;
 pub mod user_presets;
-#[cfg(test)]
-mod crusher_research;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
 #[cfg(test)]
@@ -670,6 +668,9 @@ pub struct BitcrusherParams {
     pub lows: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    /// The 8th-order anti-alias (ADR 0048). A new id, beside the others, so saved sessions load.
+    #[id = "alias"]
+    pub alias: BoolParam,
 }
 
 #[derive(Params)]
@@ -1024,6 +1025,7 @@ impl Default for BassPedalboardParams {
                 mix: percent("Bitcrusher mix", d.bitcrusher.mix),
                 lows: percent("Bitcrusher lows", d.bitcrusher.lows),
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
+                alias: BoolParam::new("Bitcrusher alias filter", d.bitcrusher.alias),
             },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
@@ -1243,6 +1245,7 @@ impl BassPedalboardParams {
                 mix: self.bitcrusher.mix.value(),
                 lows: self.bitcrusher.lows.value(),
                 level_db: self.bitcrusher.level.value(),
+                alias: self.bitcrusher.alias.value(),
             },
             split: SplitSettings {
                 on: self.split.on.value(),

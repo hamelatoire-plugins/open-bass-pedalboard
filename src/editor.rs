@@ -1081,6 +1081,10 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.bitcrusher.level, "LEVEL", "The level of the crushed bass", p.bitcrusher.level.preview_normalized(0.0)),
         ]);
         crush_display(ui, display, p);
+        let alias = p.bitcrusher.alias.value();
+        if footer_switch(ui, display, if alias { "AA 8TH" } else { "AA 4TH" }, p.bitcrusher.on.value(), "The anti-alias before the held samples. 8TH cuts the alias harder, about 40 dB more, and darkens the top above about 2.7 kHz. 4TH is the crusher's own. Click to switch") {
+            set(setter, &p.bitcrusher.alias, !alias);
+        }
         }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
