@@ -27,6 +27,9 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
+// Test-only research prototypes for the synth's tracking (ADR 0034). Not in the plugin.
+#[cfg(test)]
+mod synth_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
