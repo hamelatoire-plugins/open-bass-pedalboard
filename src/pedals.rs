@@ -3,7 +3,7 @@
 
 use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
-use crate::analogue::{ln_cosh, tape_saturate, Adaa, TapeWobble, BBD_TONE_HZ};
+use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble};
 use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ pub struct ChorusSettings {
     pub depth: f32,
     /// The effect level.
     pub mix: f32,
-    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat.
+    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat. The cut is 4th order (ADR 0041).
     pub low_filter: f32,
 }
 
@@ -801,31 +801,29 @@ impl EnvelopeFilter {
 struct Chorus {
     fade: Fade,
     sr: f32,
-    lines: [DelayLine; MAX_CHANNELS],
-    /// Keeps the low end out of the chorus, so bass stays solid and mono.
-    highpass: [Biquad; MAX_CHANNELS],
-    /// The bucket brigade's tone: the wet signal's top end rolls off (ADR 0025).
-    bbd_tone: [Biquad; MAX_CHANNELS],
+    /// The bucket-brigade delay line of each channel (ADR 0041).
+    brigade: [BucketBrigade; MAX_CHANNELS],
+    /// The Low Filter: a 4th-order high-pass (two stages) on the wet, so the lows stay dry and mono.
+    highpass: [[Biquad; 2]; MAX_CHANNELS],
     phase: f32,
     rate_hz: f32,
     depth_ms: f32,
     mix: f32,
 }
 
-pub const CHORUS_CENTRE_MS: f32 = 14.0;
+/// Each channel's centre delay in ms: 12 ms left and 16 ms right, so the two channels' combs
+/// don't line up and the mono sum comb-filters less (ADR 0041).
+pub const CHORUS_CENTRE_MS: [f32; MAX_CHANNELS] = [12.0, 16.0];
 pub const CHORUS_MAX_DEPTH_MS: f32 = 6.0;
 
 impl Chorus {
     fn new(sr: f32) -> Self {
-        let len = (0.04 * sr) as usize + 4;
         let hp = Biquad::new(Coeffs::highpass(sr, 180.0, 0.707));
-        let tone = Biquad::new(Coeffs::lowpass(sr, BBD_TONE_HZ, 0.707));
         Self {
             fade: Fade::new(false, sr),
             sr,
-            lines: std::array::from_fn(|_| DelayLine::new(len)),
-            highpass: [hp; MAX_CHANNELS],
-            bbd_tone: [tone; MAX_CHANNELS],
+            brigade: std::array::from_fn(|_| BucketBrigade::new(sr)),
+            highpass: [[hp; 2]; MAX_CHANNELS],
             phase: 0.0,
             rate_hz: 0.8,
             depth_ms: 3.0,
@@ -836,8 +834,10 @@ impl Chorus {
     fn set(&mut self, s: &ChorusSettings) {
         self.fade.set(s.on);
         let low_cut = Coeffs::highpass(self.sr, chorus_low_cut_hz(s.low_filter), 0.707);
-        for h in &mut self.highpass {
-            h.set(low_cut);
+        for stages in &mut self.highpass {
+            for h in stages {
+                h.set(low_cut);
+            }
         }
         self.rate_hz = s.rate_hz;
         self.depth_ms = s.depth * CHORUS_MAX_DEPTH_MS;
@@ -852,20 +852,20 @@ impl Chorus {
         self.phase = (self.phase + self.rate_hz / self.sr).fract();
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let phase = self.phase + 0.25 * c as f32;
-            let delay_ms = CHORUS_CENTRE_MS + self.depth_ms * (phase * TAU).sin();
-            let line = &mut self.lines[c];
-            line.push(*x);
-            let wet = self.bbd_tone[c].process(self.highpass[c].process(line.read(delay_ms * 0.001 * self.sr)));
+            let delay_ms = CHORUS_CENTRE_MS[c] + self.depth_ms * (phase * TAU).sin();
+            let delayed = self.brigade[c].process(*x, delay_ms);
+            let [h1, h2] = &mut self.highpass[c];
+            let wet = h2.process(h1.process(delayed));
             let out = *x + wet * self.mix;
             *x += (out - *x) * fade;
         }
     }
 
     fn reset(&mut self) {
-        for l in &mut self.lines {
-            l.reset();
+        for b in &mut self.brigade {
+            b.reset();
         }
-        for h in self.highpass.iter_mut().chain(&mut self.bbd_tone) {
+        for h in self.highpass.iter_mut().flatten() {
             h.reset();
         }
     }
@@ -2101,8 +2101,8 @@ mod tests {
         s.chorus.mix = 1.0;
         s.chorus.depth = 0.0;
         s.chorus.low_filter = 0.0;
-        // At 1/14 ms the 14 ms-late copy is back in phase, so it adds to the note.
-        let freq = 1_000.0 / CHORUS_CENTRE_MS;
+        // At 1/12 ms the left channel's 12 ms-late copy is back in phase, so it adds to the note.
+        let freq = 1_000.0 / CHORUS_CENTRE_MS[0];
         let cut = steady_level(&s, freq, 0.1);
         s.chorus.low_filter = 1.0;
         let flat = steady_level(&s, freq, 0.1);
@@ -2350,6 +2350,51 @@ mod tests {
         // The bucket brigade's tone takes the top off the wet copy; the lows stay.
         assert!(db < -6.0, "{db}");
         assert!(wet_level(&mut ch, 120.0) > 0.5 * low, "the low end must stay in the chorus");
+    }
+
+    #[test]
+    fn the_brigade_delays_each_channel_by_its_centre() {
+        // With no depth the wet copy is a plain delay: an impulse comes back after 12 ms on the
+        // left and 16 ms on the right (ADR 0041), each within half a millisecond.
+        let mut ch = Chorus::new(SR);
+        ch.set(&ChorusSettings { on: true, rate_hz: 0.8, depth: 0.0, mix: 1.0, low_filter: 1.0 });
+        for _ in 0..9_600 {
+            ch.process(&mut [0.0, 0.0], MAX_CHANNELS);
+        }
+        let mut peak = [(0usize, 0.0f32); MAX_CHANNELS];
+        for i in 0..1_200 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let mut f = [x, x];
+            ch.process(&mut f, MAX_CHANNELS);
+            for c in 0..MAX_CHANNELS {
+                let w = (f[c] - x).abs();
+                if w > peak[c].1 {
+                    peak[c] = (i, w);
+                }
+            }
+        }
+        let want = [CHORUS_CENTRE_MS[0], CHORUS_CENTRE_MS[1]].map(|ms| ms * 0.001 * SR);
+        eprintln!("chorus impulse peaks: left {} right {} (want {:.0}, {:.0})", peak[0].0, peak[1].0, want[0], want[1]);
+        for c in 0..MAX_CHANNELS {
+            assert!((peak[c].0 as f32 - want[c]).abs() < 24.0, "channel {c}: {} vs {}", peak[c].0, want[c]);
+        }
+    }
+
+    #[test]
+    fn the_brigade_delay_follows_the_clock() {
+        // The brigade is 512 buckets on its clock, so the delay is the clock's period times 512:
+        // a 14 ms delay runs the clock at about 36.6 kHz.
+        let mut b = BucketBrigade::new(SR);
+        let mut peak = (0usize, 0.0f32);
+        for i in 0..1_000 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = b.process(x, 14.0).abs();
+            if y > peak.1 {
+                peak = (i, y);
+            }
+        }
+        let want = 0.014 * SR;
+        assert!((peak.0 as f32 - want).abs() < 24.0, "{} vs {want}", peak.0);
     }
 
     /// A board with `order` in its slots and `s` set.

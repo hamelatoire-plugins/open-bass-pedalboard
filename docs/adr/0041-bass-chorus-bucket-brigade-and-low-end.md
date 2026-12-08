@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A bass chorus with bucket-brigade sampling, a low end kept dry, and stereo spread
@@ -92,3 +92,14 @@ Not recommended for now: the compander (B). It adds 31 % CPU to the brigade and 
 - Any built option needs its tests in `pedals.rs`, a new id per control (the chorus's existing ids are kept), and `param_defaults_match_the_engine_defaults`.
 - The numbers were measured on one machine in one run; the CPU figures are a rough guide.
 - The next step is a listen on a real bass, DI and amped, at the low open strings, comparing the plugin's chorus against options A, B and D.
+
+## What was built
+
+Accepted and built on `next`, replacing the old chorus sound with no switch back (the old delay line and 2nd-order low cut are gone):
+
+- **D, 4th-order low cut:** the Low Filter is now a 4th-order high-pass on the wet (two stages at the same corner, 500 Hz at Cut down to 20 Hz at flat). No new control: the slope is part of the Low Filter.
+- **A, bucket-brigade delay:** `analogue::BucketBrigade` (512 buckets, anti-alias at 9 kHz, reconstruction at 7 kHz) replaces the chorus's delay line. Its clock sets the delay, and the ring is allocated once, so `process` still allocates nothing. The brigade's reconstruction filter replaces the old 6.5 kHz tone filter on the wet.
+- **F, centre offsets:** the centres are 12 ms left and 16 ms right (`CHORUS_CENTRE_MS`), the LFO phase stays 90 degrees apart.
+- **Not built:** the compander (B), hiss (C), the mono low band (E) and the antiphase LFO (G), as the ADR recommends.
+
+No parameter was added or replaced, so there are no new ids or hidden parameters. Tests: `the_brigade_delays_each_channel_by_its_centre` and `the_brigade_delay_follows_the_clock` in `pedals.rs` (moved from the prototype's clock check and its measurements), with the existing chorus roll-off and low-filter tests still passing. The prototype `src/chorus_research.rs` and its `mod` line are removed. The measurements above were taken on the prototype before it was removed; a listen on a real bass is still the next step.
