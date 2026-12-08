@@ -23,6 +23,8 @@ mod phaser_research;
 pub mod pitch;
 pub mod layout;
 pub mod pages;
+#[cfg(test)]
+mod split_research;
 pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
