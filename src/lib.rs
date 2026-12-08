@@ -27,6 +27,9 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
+// Amp-drive research prototypes (ADR 0035): test-only, not in the plugin.
+#[cfg(test)]
+mod amp_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
