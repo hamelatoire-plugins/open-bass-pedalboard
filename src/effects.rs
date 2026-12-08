@@ -504,7 +504,20 @@ pub struct FuzzSettings {
     /// fundamental stays solid however hard the fuzz is pushed.
     pub blend: f32,
     pub level_db: f32,
+    /// How far the note's own level sags the clipper's operating point, 0 to 1 (ADR 0036). At 0
+    /// the clipper is the static curve it always was.
+    pub bias: f32,
 }
+
+/// The most the bias can move the clipper's operating point, in units of its recent output
+/// (ADR 0036). At this value the folded 4th harmonic costs about 6 dB, which `FUZZ_ANTIALIAS_HZ`
+/// brings back under the static fuzz's level (see `fuzz_bias_does_not_alias_more_than_the_clean_fuzz`).
+pub const FUZZ_BIAS_MAX: f32 = 0.15;
+/// Low-passes the clipper's output so the even harmonics the bias adds fold back quieter (ADR 0036).
+pub const FUZZ_ANTIALIAS_HZ: f32 = 9_000.0;
+/// The coupling capacitor's charge rises fast on a loud note and bleeds back slowly (ADR 0036).
+pub const FUZZ_BIAS_RISE_S: f32 = 0.005;
+pub const FUZZ_BIAS_FALL_S: f32 = 0.25;
 
 /// The fuzz's gain for a Fuzz setting.
 pub fn fuzz_gain(fuzz: f32) -> f32 {
@@ -554,6 +567,14 @@ pub struct Fuzz {
     gain: f32,
     blend: f32,
     level: f32,
+    /// The bias's operating-point shift per unit of charge, and its per-sample charge rates.
+    bias_k: f32,
+    bias_rise: f32,
+    bias_fall: f32,
+    /// The coupling capacitor's charge per channel, following the clipper's output level.
+    charge: [f32; MAX_CHANNELS],
+    /// Low-passes the clipper's output so the folded harmonics the bias adds sit lower (ADR 0036).
+    anti: [Biquad; MAX_CHANNELS],
 }
 
 impl Fuzz {
@@ -569,6 +590,11 @@ impl Fuzz {
             gain: 10.0,
             blend: 0.0,
             level: 1.0,
+            bias_k: 0.0,
+            bias_rise: 1.0 - (-1.0 / (FUZZ_BIAS_RISE_S * sr)).exp(),
+            bias_fall: 1.0 - (-1.0 / (FUZZ_BIAS_FALL_S * sr)).exp(),
+            charge: [0.0; MAX_CHANNELS],
+            anti: [Biquad::new(Coeffs::lowpass(sr, FUZZ_ANTIALIAS_HZ, 0.707)); MAX_CHANNELS],
         }
     }
 
@@ -577,6 +603,7 @@ impl Fuzz {
         self.gain = fuzz_gain(s.fuzz);
         self.blend = s.blend;
         self.level = db_to_gain(s.level_db) * 0.6;
+        self.bias_k = FUZZ_BIAS_MAX * s.bias;
         let tone = Coeffs::lowpass(self.sr, fuzz_tone_hz(s.tone), 0.707);
         for t in &mut self.tone {
             t.set(tone);
@@ -589,8 +616,15 @@ impl Fuzz {
             return;
         }
         for (c, x) in frame[..n].iter_mut().enumerate() {
-            let clipped = self.adaa[c].process(*x * self.gain, fuzz_curve, fuzz_antiderivative);
-            let fuzzed = self.tone[c].process(self.dc[c].process(clipped));
+            // The operating point moves with the charge, so a loud note shifts the clipper and a
+            // decaying one lets it relax, which is the fuzz's sputter (ADR 0036). Bias 0 leaves
+            // the input alone.
+            let u = *x * self.gain - self.bias_k * self.charge[c];
+            let clipped = self.adaa[c].process(u, fuzz_curve, fuzz_antiderivative);
+            let r = clipped.abs();
+            let k = if r > self.charge[c] { self.bias_rise } else { self.bias_fall };
+            self.charge[c] += (r - self.charge[c]) * k;
+            let fuzzed = self.anti[c].process(self.tone[c].process(self.dc[c].process(clipped)));
             let first = self.lows[c][0].process(*x);
             let clean_lows = self.lows[c][1].process(first);
             let out = fuzzed * self.level + clean_lows * self.blend * 1.5;
@@ -604,6 +638,10 @@ impl Fuzz {
         }
         for a in &mut self.adaa {
             a.reset();
+        }
+        self.charge = [0.0; MAX_CHANNELS];
+        for b in &mut self.anti {
+            b.reset();
         }
     }
 }
@@ -1505,7 +1543,7 @@ mod tests {
     fn fuzz_adds_upper_harmonics_and_stays_bounded() {
         let upper_share = |fuzz: f32| {
             let mut fz = Fuzz::new(SR);
-            fz.set(&FuzzSettings { on: true, fuzz, tone: 1.0, blend: 0.0, level_db: 0.0 });
+            fz.set(&FuzzSettings { on: true, fuzz, tone: 1.0, blend: 0.0, level_db: 0.0, bias: 0.0 });
             let out = run(24_000, |i| sine(i, 55.0, 0.3), |f| fz.process(f, 1));
             assert!(out.iter().all(|v| v.abs() < 2.0));
             let mut hp = [Biquad::new(Coeffs::highpass(SR, 400.0, 0.707)), Biquad::new(Coeffs::highpass(SR, 400.0, 0.707))];
@@ -1525,13 +1563,101 @@ mod tests {
     fn fuzz_blend_brings_back_clean_lows_only() {
         let level = |blend: f32, hz: f32| {
             let mut fz = Fuzz::new(SR);
-            fz.set(&FuzzSettings { on: true, fuzz: 0.0, tone: 1.0, blend, level_db: -60.0 });
+            fz.set(&FuzzSettings { on: true, fuzz: 0.0, tone: 1.0, blend, level_db: -60.0, bias: 0.0 });
             rms(&run(24_000, |i| sine(i, hz, 0.1), |f| fz.process(f, 1))[12_000..])
         };
         // With the fuzz turned right down, Blend lets the fundamental of a low E through but
         // not the highs.
         assert!(level(1.0, 41.2) > 0.08, "{}", level(1.0, 41.2));
         assert!(level(1.0, 2_000.0) < 0.01, "{}", level(1.0, 2_000.0));
+    }
+
+    /// Amplitude of a sine at `hz` in `x`, from a Hann-windowed DFT (calibrated: a sine of
+    /// amplitude A reads A).
+    fn amp_at(x: &[f32], hz: f64) -> f64 {
+        let n = x.len();
+        let w = std::f64::consts::TAU * hz / SR as f64;
+        let (mut re, mut im, mut wsum) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let h = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (n as f64 - 1.0)).cos();
+            let (s, c) = (w * i as f64).sin_cos();
+            re += v as f64 * h * c;
+            im += v as f64 * h * s;
+            wsum += h;
+        }
+        2.0 * (re * re + im * im).sqrt() / wsum
+    }
+
+    fn fuzz_with_bias(bias: f32) -> Fuzz {
+        let mut fz = Fuzz::new(SR);
+        fz.set(&FuzzSettings { on: true, fuzz: 1.0, tone: 1.0, blend: 0.0, level_db: 0.0, bias });
+        fz
+    }
+
+    /// dBc of whatever lands at `at_hz` from a 7.3 kHz sine at fuzz 1, tone 1, blend 0 (the
+    /// ADR 0025 setting). 18.8 kHz is the folded 4th harmonic.
+    fn folded_dbc(bias: f32, at_hz: f64) -> f64 {
+        let mut fz = fuzz_with_bias(bias);
+        let out = run(24_000 + 14_400, |i| sine(i, 7_300.0, 0.3), |f| fz.process(f, 1));
+        let x = &out[14_400..];
+        20.0 * (amp_at(x, at_hz).max(1e-12) / amp_at(x, 7_300.0).max(1e-12)).log10()
+    }
+
+    /// The share of the 2nd to 8th harmonics' power that sits in the even ones, for a plucked
+    /// low E 1.5 s into its decay (decay constant 0.6 s).
+    fn even_share_late_in_a_pluck(bias: f32) -> f64 {
+        let mut fz = fuzz_with_bias(bias);
+        let pluck = |i: usize| {
+            let t = i as f64 / SR as f64;
+            (0.3 * (-t / 0.6).exp() * (std::f64::consts::TAU * 41.2 * t).sin()) as f32
+        };
+        let out = run(2 * 48_000, pluck, |f| fz.process(f, 1));
+        let x = &out[72_000..84_000];
+        let pows: Vec<f64> = (1..=8).map(|k| amp_at(x, 41.2 * k as f64).powi(2)).collect();
+        let total: f64 = pows[1..].iter().sum();
+        let even: f64 = [1usize, 3, 5, 7].iter().map(|&i| pows[i]).sum();
+        even / total
+    }
+
+    #[test]
+    fn fuzz_bias_stays_bounded_and_finite() {
+        let mut fz = fuzz_with_bias(1.0);
+        let out = run(48_000, |i| sine(i, 41.2, 1.0), |f| fz.process(f, 1));
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() < 2.0));
+    }
+
+    #[test]
+    fn fuzz_bias_does_not_alias_more_than_the_clean_fuzz() {
+        // ADR 0036: the drifting bias makes even harmonics that fold back to 18.8 kHz. The
+        // anti-alias low-pass after the clip keeps the full bias within 1 dB of the static fuzz's
+        // folded 4th as it stood before ADR 0036 (-87.2 dBc, measured here). Relative to the
+        // current static fuzz the bias still costs about 6 dB, so this bar is absolute.
+        const STATIC_FOLDED_4TH_DBC: f64 = -87.2;
+        let biased = folded_dbc(1.0, 18_800.0);
+        assert!(biased <= STATIC_FOLDED_4TH_DBC + 1.0, "biased {biased:.1} dBc");
+        assert!(folded_dbc(1.0, 11_500.0) <= folded_dbc(0.0, 11_500.0) + 1.0);
+    }
+
+    #[test]
+    fn fuzz_bias_makes_a_decaying_note_break_up() {
+        // The static fuzz's even share stays at zero as the note dies; the biased one's grows.
+        assert!(even_share_late_in_a_pluck(0.0) < 0.01, "{}", even_share_late_in_a_pluck(0.0));
+        assert!(even_share_late_in_a_pluck(1.0) > 0.02, "{}", even_share_late_in_a_pluck(1.0));
+    }
+
+    /// Prints the measurements ADR 0036 quotes. Run with `cargo test --lib print_fuzz_bias -- --nocapture --ignored`.
+    #[test]
+    #[ignore]
+    fn print_fuzz_bias_measurements() {
+        for bias in [0.0f32, 0.25, 0.5, 1.0] {
+            eprintln!(
+                "bias {bias}: folded 3rd {:.1}, 4th {:.1}, 5th {:.1} dBc; late pluck even share {:.3}",
+                folded_dbc(bias, 26_100.0),
+                folded_dbc(bias, 18_800.0),
+                folded_dbc(bias, 11_500.0),
+                even_share_late_in_a_pluck(bias)
+            );
+        }
     }
 
     #[test]

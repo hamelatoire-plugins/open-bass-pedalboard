@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
 pub mod amp;
-#[cfg(test)]
-mod fuzz_research;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
@@ -383,6 +381,8 @@ pub struct FuzzParams {
     pub blend: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    #[id = "bias"]
+    pub bias: FloatParam,
 }
 
 #[derive(Params)]
@@ -737,6 +737,7 @@ impl Default for BassPedalboardParams {
                 tone: percent("Fuzz tone", d.fuzz.tone),
                 blend: percent("Fuzz clean lows", d.fuzz.blend),
                 level: db_param("Fuzz level", d.fuzz.level_db, -18.0, 12.0),
+                bias: percent("Fuzz bias", d.fuzz.bias),
             },
             gate: GateParams {
                 on: BoolParam::new("Noise gate", d.gate.on),
@@ -953,6 +954,7 @@ impl BassPedalboardParams {
                 tone: self.fuzz.tone.value(),
                 blend: self.fuzz.blend.value(),
                 level_db: self.fuzz.level.value(),
+                bias: self.fuzz.bias.value(),
             },
             gate: GateSettings { on: self.gate.on.value(), threshold_db: self.gate.threshold.value(), release_ms: self.gate.release.value() },
             phaser: PhaserSettings {

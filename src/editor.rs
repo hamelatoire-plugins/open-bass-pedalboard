@@ -922,6 +922,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.fuzz.fuzz, "FUZZ", "How hard it's pushed, from grit to a square-wave buzz", 0.0),
             Knob::new(&p.fuzz.tone, "TONE", "Darker to brighter", 0.0),
             Knob::new(&p.fuzz.blend, "LOWS", "Clean bass under the fuzz, below about 250 Hz, so the fundamental stays solid", 0.0),
+            Knob::new(&p.fuzz.bias, "BIAS", "How much a loud note sags the clipper, so a decaying note breaks up and sputters. 0 is the static fuzz", 0.0),
             Knob::new(&p.fuzz.level, "LEVEL", "The level of the fuzz", p.fuzz.level.preview_normalized(0.0)),
         ]);
         fuzz_display(ui, display, p);
