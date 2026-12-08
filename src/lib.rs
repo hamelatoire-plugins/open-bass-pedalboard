@@ -8,6 +8,8 @@ pub mod amp;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
+#[cfg(test)]
+mod delay_research;
 pub mod convolver;
 pub mod engine;
 #[cfg(test)]
