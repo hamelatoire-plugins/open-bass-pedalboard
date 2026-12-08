@@ -10,6 +10,8 @@ mod fuzz_research;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
+#[cfg(test)]
+mod reverb_research;
 pub mod convolver;
 pub mod engine;
 #[cfg(test)]
