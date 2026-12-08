@@ -22,7 +22,6 @@ mod eq_research;
 pub mod nam;
 pub mod resample;
 #[cfg(test)]
-mod tremolo_research;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
@@ -49,8 +48,8 @@ pub mod cabinet;
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
-    SplitSettings, SynthSettings, TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB,
-    MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ,
+    SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
+    COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
 };
 
 /// The meters' floor, in dB.
@@ -561,6 +560,108 @@ pub struct ModParams {
     pub mix: FloatParam,
 }
 
+/// The tremolo's shape, lows, stereo and sync choices (ADR 0044). Their ids are saved in
+/// sessions, so add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloShapeParam {
+    #[id = "sine"]
+    #[name = "Sine"]
+    Sine,
+    #[id = "square"]
+    #[name = "Square"]
+    Square,
+    #[id = "optical"]
+    #[name = "Optical"]
+    Optical,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloLowsParam {
+    #[id = "pulse"]
+    #[name = "Pulse"]
+    Pulse,
+    #[id = "steady"]
+    #[name = "Steady"]
+    Steady,
+    #[id = "opposite"]
+    #[name = "Opposite"]
+    Opposite,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloStereoParam {
+    #[id = "same"]
+    #[name = "Same"]
+    Same,
+    #[id = "opposite"]
+    #[name = "Opposite"]
+    Opposite,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloSyncParam {
+    #[id = "free"]
+    #[name = "Free"]
+    Free,
+    #[id = "bar"]
+    #[name = "1/1"]
+    Bar,
+    #[id = "half"]
+    #[name = "1/2"]
+    Half,
+    #[id = "quarter"]
+    #[name = "1/4"]
+    Quarter,
+    #[id = "dotted_quarter"]
+    #[name = "1/4 dotted"]
+    DottedQuarter,
+    #[id = "eighth"]
+    #[name = "1/8"]
+    Eighth,
+    #[id = "triplet_eighth"]
+    #[name = "1/8 triplet"]
+    TripletEighth,
+    #[id = "sixteenth"]
+    #[name = "1/16"]
+    Sixteenth,
+}
+
+fn tremolo_shape_param(s: TremoloShape) -> TremoloShapeParam {
+    match s {
+        TremoloShape::Sine => TremoloShapeParam::Sine,
+        TremoloShape::Square => TremoloShapeParam::Square,
+        TremoloShape::Optical => TremoloShapeParam::Optical,
+    }
+}
+
+fn tremolo_lows_param(l: TremoloLows) -> TremoloLowsParam {
+    match l {
+        TremoloLows::Pulse => TremoloLowsParam::Pulse,
+        TremoloLows::Steady => TremoloLowsParam::Steady,
+        TremoloLows::Opposite => TremoloLowsParam::Opposite,
+    }
+}
+
+fn tremolo_stereo_param(s: TremoloStereo) -> TremoloStereoParam {
+    match s {
+        TremoloStereo::Same => TremoloStereoParam::Same,
+        TremoloStereo::Opposite => TremoloStereoParam::Opposite,
+    }
+}
+
+fn tremolo_sync_param(s: TremoloSync) -> TremoloSyncParam {
+    match s {
+        TremoloSync::Free => TremoloSyncParam::Free,
+        TremoloSync::Bar => TremoloSyncParam::Bar,
+        TremoloSync::Half => TremoloSyncParam::Half,
+        TremoloSync::Quarter => TremoloSyncParam::Quarter,
+        TremoloSync::DottedQuarter => TremoloSyncParam::DottedQuarter,
+        TremoloSync::Eighth => TremoloSyncParam::Eighth,
+        TremoloSync::TripletEighth => TremoloSyncParam::TripletEighth,
+        TremoloSync::Sixteenth => TremoloSyncParam::Sixteenth,
+    }
+}
+
 #[derive(Params)]
 pub struct TremoloParams {
     #[id = "on"]
@@ -569,8 +670,18 @@ pub struct TremoloParams {
     pub rate: FloatParam,
     #[id = "depth"]
     pub depth: FloatParam,
+    /// The old square switch (before ADR 0044), replaced by `shape`. Hidden and unused, so old
+    /// sessions still load.
     #[id = "square"]
     pub square: BoolParam,
+    #[id = "shape"]
+    pub shape: EnumParam<TremoloShapeParam>,
+    #[id = "lows"]
+    pub lows: EnumParam<TremoloLowsParam>,
+    #[id = "stereo"]
+    pub stereo: EnumParam<TremoloStereoParam>,
+    #[id = "sync"]
+    pub sync: EnumParam<TremoloSyncParam>,
 }
 
 #[derive(Params)]
@@ -990,11 +1101,15 @@ impl Default for BassPedalboardParams {
             },
             tremolo: TremoloParams {
                 on: BoolParam::new("Tremolo", d.tremolo.on),
-                rate: FloatParam::new("Tremolo rate", d.tremolo.rate_hz, FloatRange::Skewed { min: 0.5, max: 15.0, factor: FloatRange::skew_factor(-1.0) })
+                rate: FloatParam::new("Tremolo rate", d.tremolo.rate_hz, FloatRange::Skewed { min: TREMOLO_RATE_HZ.0, max: TREMOLO_RATE_HZ.1, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
                     .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
                 depth: percent("Tremolo depth", d.tremolo.depth),
-                square: BoolParam::new("Tremolo square", d.tremolo.square),
+                square: BoolParam::new("Tremolo square (replaced)", false).hide(),
+                shape: EnumParam::new("Tremolo shape", tremolo_shape_param(d.tremolo.shape)),
+                lows: EnumParam::new("Tremolo lows", tremolo_lows_param(d.tremolo.lows)),
+                stereo: EnumParam::new("Tremolo stereo", tremolo_stereo_param(d.tremolo.stereo)),
+                sync: EnumParam::new("Tremolo sync", tremolo_sync_param(d.tremolo.sync)),
             },
             reverb: ReverbParams {
                 on: BoolParam::new("Reverb", d.reverb.on),
@@ -1224,7 +1339,30 @@ impl BassPedalboardParams {
                 on: self.tremolo.on.value(),
                 rate_hz: self.tremolo.rate.value(),
                 depth: self.tremolo.depth.value(),
-                square: self.tremolo.square.value(),
+                shape: match self.tremolo.shape.value() {
+                    TremoloShapeParam::Sine => TremoloShape::Sine,
+                    TremoloShapeParam::Square => TremoloShape::Square,
+                    TremoloShapeParam::Optical => TremoloShape::Optical,
+                },
+                lows: match self.tremolo.lows.value() {
+                    TremoloLowsParam::Pulse => TremoloLows::Pulse,
+                    TremoloLowsParam::Steady => TremoloLows::Steady,
+                    TremoloLowsParam::Opposite => TremoloLows::Opposite,
+                },
+                stereo: match self.tremolo.stereo.value() {
+                    TremoloStereoParam::Same => TremoloStereo::Same,
+                    TremoloStereoParam::Opposite => TremoloStereo::Opposite,
+                },
+                sync: match self.tremolo.sync.value() {
+                    TremoloSyncParam::Free => TremoloSync::Free,
+                    TremoloSyncParam::Bar => TremoloSync::Bar,
+                    TremoloSyncParam::Half => TremoloSync::Half,
+                    TremoloSyncParam::Quarter => TremoloSync::Quarter,
+                    TremoloSyncParam::DottedQuarter => TremoloSync::DottedQuarter,
+                    TremoloSyncParam::Eighth => TremoloSync::Eighth,
+                    TremoloSyncParam::TripletEighth => TremoloSync::TripletEighth,
+                    TremoloSyncParam::Sixteenth => TremoloSync::Sixteenth,
+                },
             },
             reverb: ReverbSettings {
                 on: self.reverb.on.value(),
@@ -1406,6 +1544,7 @@ impl Plugin for OpenBassPedalboard {
         let shared = &*self.shared;
         board.set_block(&self.params.settings());
         board.set_order(&self.params.order.layout());
+        board.set_tempo(context.transport().tempo);
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
@@ -1508,6 +1647,20 @@ mod tests {
         for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k", "eq_level"] {
             assert!(map.iter().any(|(i, _, _)| i == id), "{id}");
         }
+    }
+
+    #[test]
+    fn the_tremolo_square_is_hidden_and_its_replacements_are_saved() {
+        let params = BassPedalboardParams::default();
+        let map = params.param_map();
+        let (_, ptr, _) = map.iter().find(|(i, _, _)| i == "trem_square").expect("trem_square is gone");
+        assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN));
+        for id in ["trem_shape", "trem_lows", "trem_stereo", "trem_sync"] {
+            assert!(map.iter().any(|(i, _, _)| i == id), "{id}");
+        }
+        // The new defaults: a steady bass band, mono, free-running and a sine.
+        let t = params.settings().tremolo;
+        assert_eq!((t.shape, t.lows, t.stereo, t.sync), (TremoloShape::Sine, TremoloLows::Steady, TremoloStereo::Same, TremoloSync::Free));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Tremolo for bass: an optical response, a steady bass band, stereo and tempo sync
@@ -159,9 +159,18 @@ Parameter ids and the saved shape numbers are permanent: new choices go at the e
 
 ## What was built
 
-- `src/tremolo_research.rs`, test-only (`#[cfg(test)]`): the shipped tremolo measured, a prototype that matches `effects::tremolo_gain` exactly (0 difference), the optical model, the split variants (complement at 2nd and 4th order, LR4), the harmonic mode, the stereo phase, the tempo rates, the phase drift and the cost. Ten tests; all pass.
-- `src/lib.rs`: the module registered after `pub mod resample;`.
-- The shipped pedal, its parameters and its sound are unchanged.
+The prototype in `src/tremolo_research.rs` is removed; its useful tests moved into `src/effects.rs`. The pedal now has:
+
+- **Lows** (`trem_lows`): Pulse, Steady or Opposite, **Steady by default**. Steady and Opposite use a Linkwitz-Riley 4th-order split at 250 Hz; Pulse is the full band with no filter.
+- **Shape** (`trem_shape`): Sine (default), Square and Optical, appended as the ADR proposed. The optical model is an LED with a 10 ms rise and 150 ms fall, with the dip recalibrated to the light's swing over each half cycle, so the full depth is reached at slow rates. **The attack and fall times are a model and are not yet checked by ear on a bass.**
+- **Stereo** (`trem_stereo`): Same (default) or Opposite (auto-pan, keeps the mono sum steady).
+- **Tempo sync** (`trem_sync`): Free (default, uses the rate knob), or 1/1, 1/2, 1/4, 1/4 dotted, 1/8, 1/8 triplet, 1/16 from the host's tempo. The LFO phase is in f64. The synced rate is held to the rate range, 0.25 to 16 Hz, which the rate knob now also uses (it was 0.5 to 15 Hz).
+- **Replaced control:** the old `square` switch keeps its id as a hidden, unused parameter (`trem_square`), so old sessions load. Old sessions with it on load as Sine; the new Shape choice replaces it.
+- **Defaults:** a new session, and an old one, sound with the new Steady bass band. Pulse stays as a choice, so the old full-band sound is one click away, as the Lows choice in this ADR specifies.
+
+Tests in `src/effects.rs` cover the Steady split (bass steady within 0.5 dB, top at the set depth), Pulse matching the old tremolo, Opposite anticorrelating, the stereo mono sum, the tempo rates and their clamp, the f64 phase over ten minutes, the optical dip reaching its depth, and the split being flat at zero depth. `src/lib.rs` tests the hidden `trem_square` and the new ids.
+
+Not checked: the editor. Its footer row now has four buttons, which may not fit the 140-px minimum pedal width. It needs a look in the standalone at the minimum size.
 
 ## Sources
 

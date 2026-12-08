@@ -1185,32 +1185,153 @@ impl Flanger {
 
 // --------------------------------------------------------------------- tremolo
 
+/// The tremolo's LFO shape (ADR 0044). Saved by number: add new shapes at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloShape {
+    Sine,
+    /// A choppy square wave instead of a smooth sine.
+    Square,
+    /// An LED and a photoresistor: the light rises fast and falls back slowly, so the dip is
+    /// quick and the swell slow.
+    Optical,
+}
+
+/// Which bands the tremolo moves (ADR 0044). Pulse moves the full band; Steady keeps the lows
+/// below the crossover level and pulses only the top, as a bass amp's tremolo does; Opposite
+/// moves the lows against the top, the harmonic tremolo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloLows {
+    Pulse,
+    Steady,
+    Opposite,
+}
+
+/// The right channel's phase against the left (ADR 0044): Same is mono, Opposite is auto-pan,
+/// and its mono sum doesn't move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloStereo {
+    Same,
+    Opposite,
+}
+
+/// Tempo sync (ADR 0044): Free runs at the rate knob, and each other choice runs one LFO cycle
+/// per division of the host's tempo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloSync {
+    Free,
+    Bar,
+    Half,
+    Quarter,
+    DottedQuarter,
+    Eighth,
+    TripletEighth,
+    Sixteenth,
+}
+
+impl TremoloSync {
+    /// The beats in one LFO cycle, or None when the rate is free.
+    pub fn beats_per_cycle(self) -> Option<f64> {
+        match self {
+            TremoloSync::Free => None,
+            TremoloSync::Bar => Some(4.0),
+            TremoloSync::Half => Some(2.0),
+            TremoloSync::Quarter => Some(1.0),
+            TremoloSync::DottedQuarter => Some(1.5),
+            TremoloSync::Eighth => Some(0.5),
+            TremoloSync::TripletEighth => Some(1.0 / 3.0),
+            TremoloSync::Sixteenth => Some(0.25),
+        }
+    }
+}
+
+/// The crossover between the lows and the top, and the Q of each Linkwitz-Riley section (ADR 0044).
+pub const TREMOLO_CROSSOVER_HZ: f32 = 250.0;
+const TREMOLO_LR4_Q: f32 = 0.7071;
+/// The tremolo's rate range in Hz, which a synced rate is held to.
+pub const TREMOLO_RATE_HZ: (f32, f32) = (0.25, 16.0);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TremoloSettings {
     pub on: bool,
     pub rate_hz: f32,
     pub depth: f32,
-    /// A choppy square wave instead of a smooth sine.
-    pub square: bool,
+    pub shape: TremoloShape,
+    pub lows: TremoloLows,
+    pub stereo: TremoloStereo,
+    pub sync: TremoloSync,
 }
 
-/// The tremolo's gain at LFO phase `phase` (0 to 1).
-pub fn tremolo_gain(phase: f32, depth: f32, square: bool) -> f32 {
+/// The tremolo's gain at LFO phase `phase` (0 to 1). The engine runs the optical shape's LDR
+/// model; here it's a sketch of the same lopsided dip, for the display.
+pub fn tremolo_gain(phase: f32, depth: f32, shape: TremoloShape) -> f32 {
     let s = (phase * TAU).sin();
-    let shape = if square { (6.0 * s).tanh() } else { s };
-    1.0 - depth * (0.5 + 0.5 * shape)
+    let dip = match shape {
+        TremoloShape::Sine => 0.5 + 0.5 * s,
+        TremoloShape::Square => 0.5 + 0.5 * (6.0 * s).tanh(),
+        TremoloShape::Optical => (0.5 + 0.5 * s).powi(2),
+    };
+    1.0 - depth * dip
 }
 
+/// The tremolo (ADR 0018, reworked in ADR 0044). The LFO runs in f64, so a synced rate stays on
+/// the beat over a long session. Its split and optical state is per channel and allocated in `new`.
 pub struct Tremolo {
     pub(crate) fade: Fade,
     sr: f32,
-    phase: f32,
+    /// LFO phase in cycles, 0 to 1.
+    phase: f64,
     s: TremoloSettings,
+    /// The host's tempo in beats per minute, when it reports one.
+    tempo: Option<f64>,
+    /// Optical shape: the LED light per channel, and the light's lowest and highest in the last
+    /// half cycle and the current one (a window that starts at the sine's trough).
+    light: [f32; MAX_CHANNELS],
+    window_phase: [f64; MAX_CHANNELS],
+    lo: [f32; MAX_CHANNELS],
+    hi: [f32; MAX_CHANNELS],
+    cur_lo: [f32; MAX_CHANNELS],
+    cur_hi: [f32; MAX_CHANNELS],
+    attack: f32,
+    release: f32,
+    /// The Linkwitz-Riley 4th-order crossover per channel: two low-pass and two high-pass sections.
+    low: [[Biquad; 2]; MAX_CHANNELS],
+    high: [[Biquad; 2]; MAX_CHANNELS],
 }
+
+/// The optical shape's LED: how fast the light rises and falls back (ADR 0044). These are a model;
+/// check them by ear on a real bass.
+const OPTICAL_ATTACK_S: f32 = 0.010;
+const OPTICAL_RELEASE_S: f32 = 0.150;
 
 impl Tremolo {
     pub fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), sr, phase: 0.0, s: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.5, square: false } }
+        let lp = Biquad::new(Coeffs::lowpass(sr, TREMOLO_CROSSOVER_HZ, TREMOLO_LR4_Q));
+        let hp = Biquad::new(Coeffs::highpass(sr, TREMOLO_CROSSOVER_HZ, TREMOLO_LR4_Q));
+        Self {
+            fade: Fade::new(false, sr),
+            sr,
+            phase: 0.0,
+            s: TremoloSettings {
+                on: false,
+                rate_hz: 4.0,
+                depth: 0.5,
+                shape: TremoloShape::Sine,
+                lows: TremoloLows::Steady,
+                stereo: TremoloStereo::Same,
+                sync: TremoloSync::Free,
+            },
+            tempo: None,
+            light: [0.5; MAX_CHANNELS],
+            window_phase: [0.0; MAX_CHANNELS],
+            lo: [0.0; MAX_CHANNELS],
+            hi: [1.0; MAX_CHANNELS],
+            cur_lo: [0.5; MAX_CHANNELS],
+            cur_hi: [0.5; MAX_CHANNELS],
+            attack: one_pole(sr, OPTICAL_ATTACK_S),
+            release: one_pole(sr, OPTICAL_RELEASE_S),
+            low: [[lp; 2]; MAX_CHANNELS],
+            high: [[hp; 2]; MAX_CHANNELS],
+        }
     }
 
     pub fn set(&mut self, s: &TremoloSettings) {
@@ -1218,23 +1339,113 @@ impl Tremolo {
         self.s = *s;
     }
 
+    /// The host's tempo for the next block, or None when it reports none (a synced rate then
+    /// falls back to the rate knob).
+    pub fn set_tempo(&mut self, bpm: Option<f64>) {
+        self.tempo = bpm;
+    }
+
     pub fn phase(&self) -> f32 {
-        self.phase
+        self.phase as f32
+    }
+
+    /// The LFO rate in Hz: the rate knob when free, or one cycle per division of the host's tempo.
+    fn rate(&self) -> f64 {
+        match (self.s.sync.beats_per_cycle(), self.tempo) {
+            (Some(beats), Some(bpm)) if bpm > 0.0 => {
+                (bpm / 60.0 / beats).clamp(TREMOLO_RATE_HZ.0 as f64, TREMOLO_RATE_HZ.1 as f64)
+            }
+            _ => self.s.rate_hz as f64,
+        }
+    }
+
+    /// One channel's dip for this sample, 0 (no dip) to 1 (the full depth). `offset` is the
+    /// channel's phase against the LFO, in cycles.
+    fn dip(&mut self, c: usize, offset: f64) -> f32 {
+        let p = (self.phase + offset).fract();
+        let drive = (p as f32 * TAU).sin();
+        match self.s.shape {
+            TremoloShape::Sine => 0.5 + 0.5 * drive,
+            TremoloShape::Square => 0.5 + 0.5 * (6.0 * drive).tanh(),
+            TremoloShape::Optical => self.optical(c, p, drive),
+        }
+    }
+
+    /// The LDR model. The light follows the LED with a fast rise and a slow fall. The dip is
+    /// recalibrated to the light's own swing over the last half cycle, so the full depth is
+    /// reached at slow rates and the dip shrinks at fast ones, as an LDR's does.
+    fn optical(&mut self, c: usize, p: f64, drive: f32) -> f32 {
+        let target = 0.5 + 0.5 * drive;
+        let k = if target > self.light[c] { self.attack } else { self.release };
+        self.light[c] += k * (target - self.light[c]);
+        let light = self.light[c];
+        let w = (p + 0.5).fract();
+        if w < self.window_phase[c] {
+            self.lo[c] = self.cur_lo[c];
+            self.hi[c] = self.cur_hi[c];
+            self.cur_lo[c] = light;
+            self.cur_hi[c] = light;
+        }
+        self.window_phase[c] = w;
+        self.cur_lo[c] = self.cur_lo[c].min(light);
+        self.cur_hi[c] = self.cur_hi[c].max(light);
+        let range = (self.hi[c] - self.lo[c]).max(0.25);
+        ((light - self.lo[c]) / range).clamp(0.0, 1.0)
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
         if fade == 0.0 {
+            // Off: keep the crossover's state at rest, so turning it on doesn't start from a stale one.
+            self.reset_filters();
             return;
         }
-        advance(&mut self.phase, self.s.rate_hz, self.sr);
-        let gain = tremolo_gain(self.phase, self.s.depth, self.s.square);
-        for x in &mut frame[..n] {
-            *x += (*x * gain - *x) * fade;
+        let rate = self.rate();
+        self.phase = (self.phase + rate / self.sr as f64).fract();
+        let depth = self.s.depth;
+        let split = self.s.lows != TremoloLows::Pulse;
+        for c in 0..n.min(MAX_CHANNELS) {
+            let offset = if c == 1 && self.s.stereo == TremoloStereo::Opposite { 0.5 } else { 0.0 };
+            let m = self.dip(c, offset);
+            let g_high = 1.0 - depth * m;
+            let x = frame[c];
+            let y = if split {
+                let (mut low, mut high) = (x, x);
+                for st in &mut self.low[c] {
+                    low = st.process(low);
+                }
+                for st in &mut self.high[c] {
+                    high = st.process(high);
+                }
+                let g_low = match self.s.lows {
+                    TremoloLows::Steady => 1.0,
+                    _ => 1.0 - depth * (1.0 - m),
+                };
+                low * g_low + high * g_high
+            } else {
+                x * g_high
+            };
+            frame[c] = x + (y - x) * fade;
         }
     }
 
-    pub fn reset(&mut self) {}
+    fn reset_filters(&mut self) {
+        for ch in self.low.iter_mut().chain(self.high.iter_mut()) {
+            for st in ch.iter_mut() {
+                st.reset();
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.reset_filters();
+        self.light = [0.5; MAX_CHANNELS];
+        self.window_phase = [0.0; MAX_CHANNELS];
+        self.lo = [0.0; MAX_CHANNELS];
+        self.hi = [1.0; MAX_CHANNELS];
+        self.cur_lo = [0.5; MAX_CHANNELS];
+        self.cur_hi = [0.5; MAX_CHANNELS];
+    }
 }
 
 // ---------------------------------------------------------------------- reverb
@@ -2484,10 +2695,180 @@ mod tests {
 
     #[test]
     fn tremolo_dips_by_its_depth() {
-        assert_eq!(tremolo_gain(0.25, 1.0, false), 0.0);
-        assert_eq!(tremolo_gain(0.75, 1.0, false), 1.0);
-        assert!((tremolo_gain(0.25, 0.5, false) - 0.5).abs() < 1e-6);
-        assert!(tremolo_gain(0.1, 1.0, true) < 0.05);
+        assert_eq!(tremolo_gain(0.25, 1.0, TremoloShape::Sine), 0.0);
+        assert_eq!(tremolo_gain(0.75, 1.0, TremoloShape::Sine), 1.0);
+        assert!((tremolo_gain(0.25, 0.5, TremoloShape::Sine) - 0.5).abs() < 1e-6);
+        assert!(tremolo_gain(0.1, 1.0, TremoloShape::Square) < 0.05);
+    }
+
+    /// The tremolo's channel-0 output for `secs` of a tone at `f`, with the settings given.
+    fn tremolo_run(s: TremoloSettings, tempo: Option<f64>, f: f32, secs: f32) -> Vec<f32> {
+        let sr = 48_000.0;
+        let mut t = Tremolo::new(sr);
+        t.set(&s);
+        t.set_tempo(tempo);
+        let n = (secs * sr) as usize;
+        (0..n)
+            .map(|i| {
+                let x = 0.5 * (TAU as f64 * f as f64 * i as f64 / sr as f64).sin() as f32;
+                let mut frame = [x, x];
+                t.process(&mut frame, 2);
+                frame[0]
+            })
+            .collect()
+    }
+
+    /// The tremolo's test settings: on, 4 Hz, the default depth.
+    fn on_at_4hz() -> TremoloSettings {
+        TremoloSettings {
+            on: true,
+            rate_hz: 4.0,
+            depth: 0.6,
+            shape: TremoloShape::Sine,
+            lows: TremoloLows::Pulse,
+            stereo: TremoloStereo::Same,
+            sync: TremoloSync::Free,
+        }
+    }
+
+    /// The amplitude envelope of the tone at `f` in `y`: a sliding quadrature sum over one tone
+    /// cycle, so it follows the amplitude and not the phase.
+    fn envelope(y: &[f32], f: f32) -> Vec<f32> {
+        let sr = 48_000.0f64;
+        let n = ((sr / f as f64).round() as usize).max(2);
+        let w = TAU as f64 * f as f64 / sr;
+        let (mut c, mut s) = (0.0f64, 0.0f64);
+        let mut out = vec![0.0f32; y.len()];
+        for i in 0..y.len() {
+            c += y[i] as f64 * (w * i as f64).cos();
+            s += y[i] as f64 * (w * i as f64).sin();
+            if i >= n {
+                let j = i - n;
+                c -= y[j] as f64 * (w * j as f64).cos();
+                s -= y[j] as f64 * (w * j as f64).sin();
+            }
+            out[i] = (2.0 / n as f64 * (c * c + s * s).sqrt()) as f32;
+        }
+        out
+    }
+
+    /// The envelope's swing in dB after 2 s of warm-up: 0 is steady, -8 is the 0.6 depth.
+    fn swing_db(y: &[f32], f: f32) -> f32 {
+        let env = envelope(y, f);
+        let s = &env[96_000..];
+        let lo = s.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = s.iter().cloned().fold(f32::MIN, f32::max);
+        20.0 * (lo / hi).log10()
+    }
+
+    #[test]
+    fn steady_lows_keep_the_bass_and_pulse_the_top() {
+        let s = TremoloSettings { lows: TremoloLows::Steady, ..on_at_4hz() };
+        let bass = swing_db(&tremolo_run(s, None, 41.2, 6.0), 41.2);
+        let top = swing_db(&tremolo_run(s, None, 1000.0, 6.0), 1000.0);
+        assert!(bass.abs() < 0.5, "bass swing {bass} dB");
+        assert!((top + 7.96).abs() < 0.3, "top swing {top} dB");
+    }
+
+    #[test]
+    fn pulse_moves_the_whole_band_as_the_old_tremolo_did() {
+        let s = on_at_4hz();
+        for f in [41.2f32, 1000.0] {
+            let db = swing_db(&tremolo_run(s, None, f, 6.0), f);
+            assert!((db + 7.96).abs() < 0.3, "{f} Hz swing {db} dB");
+        }
+    }
+
+    #[test]
+    fn opposite_lows_move_against_the_top() {
+        let s = TremoloSettings { lows: TremoloLows::Opposite, ..on_at_4hz() };
+        let bass = envelope(&tremolo_run(s, None, 41.2, 6.0), 41.2);
+        let top = envelope(&tremolo_run(s, None, 1000.0, 6.0), 1000.0);
+        let (b, t) = (&bass[96_000..], &top[96_000..]);
+        let mb = b.iter().sum::<f32>() / b.len() as f32;
+        let mt = t.iter().sum::<f32>() / t.len() as f32;
+        let (mut sbt, mut sbb, mut stt) = (0.0f32, 0.0f32, 0.0f32);
+        for (x, y) in b.iter().zip(t) {
+            sbt += (x - mb) * (y - mt);
+            sbb += (x - mb) * (x - mb);
+            stt += (y - mt) * (y - mt);
+        }
+        let r = sbt / (sbb * stt).sqrt();
+        assert!(r < -0.9, "bass and top envelopes correlate at {r}");
+    }
+
+    #[test]
+    fn stereo_opposite_keeps_the_mono_sum_steady() {
+        let s = TremoloSettings { stereo: TremoloStereo::Opposite, ..on_at_4hz() };
+        let sr = 48_000.0;
+        let mut t = Tremolo::new(sr);
+        t.set(&s);
+        let n = (6.0 * sr) as usize;
+        let mut mono = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = 0.5 * (TAU as f64 * 1000.0 * i as f64 / sr as f64).sin() as f32;
+            let mut frame = [x, x];
+            t.process(&mut frame, 2);
+            mono.push((frame[0] + frame[1]) * 0.5);
+        }
+        let db = swing_db(&mono, 1000.0);
+        assert!(db.abs() < 0.3, "mono sum swing {db} dB");
+    }
+
+    #[test]
+    fn tempo_sync_runs_one_cycle_per_division() {
+        let mut t = Tremolo::new(48_000.0);
+        t.set(&TremoloSettings { sync: TremoloSync::Quarter, ..on_at_4hz() });
+        t.set_tempo(Some(120.0));
+        assert!((t.rate() - 2.0).abs() < 1e-9);
+        t.set(&TremoloSettings { sync: TremoloSync::DottedQuarter, ..on_at_4hz() });
+        assert!((t.rate() - 120.0 / 60.0 / 1.5).abs() < 1e-9);
+        t.set(&TremoloSettings { sync: TremoloSync::TripletEighth, ..on_at_4hz() });
+        assert!((t.rate() - 6.0).abs() < 1e-9);
+        // Held to the rate range, and the knob is used when the host reports no tempo.
+        t.set(&TremoloSettings { sync: TremoloSync::Sixteenth, ..on_at_4hz() });
+        t.set_tempo(Some(600.0));
+        assert_eq!(t.rate(), TREMOLO_RATE_HZ.1 as f64);
+        t.set_tempo(None);
+        assert_eq!(t.rate(), 4.0);
+        t.set(&TremoloSettings { sync: TremoloSync::Free, ..on_at_4hz() });
+        t.set_tempo(Some(120.0));
+        assert_eq!(t.rate(), 4.0);
+    }
+
+    #[test]
+    fn the_f64_phase_stays_on_the_beat_for_ten_minutes() {
+        // Accumulating in f64 matches the exact phase to well under a sample at 15 Hz.
+        let (rate, sr) = (15.0f64, 48_000.0f64);
+        let mut phase = 0.0f64;
+        for _ in 0..(600.0 * sr) as usize {
+            phase = (phase + rate / sr).fract();
+        }
+        let exact = (rate * 600.0).fract();
+        let drift = (phase - exact).abs().min(1.0 - (phase - exact).abs());
+        assert!(drift < 1e-6, "drift {drift} of a cycle");
+    }
+
+    #[test]
+    fn the_optical_dip_reaches_its_depth_at_the_default_rate() {
+        let s = TremoloSettings { shape: TremoloShape::Optical, depth: 1.0, ..on_at_4hz() };
+        let y = tremolo_run(s, None, 1000.0, 6.0);
+        let env = envelope(&y, 1000.0);
+        let steady = &env[96_000..];
+        let lo = steady.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = steady.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(lo / hi < 0.2, "optical dips only to {}", lo / hi);
+    }
+
+    #[test]
+    fn the_steady_split_is_flat_at_zero_depth() {
+        // The Linkwitz-Riley sum has a flat magnitude, so at zero depth the bass and the top
+        // pass at their own level.
+        let s = TremoloSettings { depth: 0.0, lows: TremoloLows::Steady, ..on_at_4hz() };
+        for f in [41.2f32, 1000.0] {
+            let db = swing_db(&tremolo_run(s, None, f, 6.0), f);
+            assert!(db.abs() < 0.1, "{f} Hz at zero depth: {db} dB");
+        }
     }
 
     #[test]
