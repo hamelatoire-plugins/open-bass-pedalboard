@@ -36,7 +36,9 @@ Every pedal starts off, and with all of them off the sound passes through unchan
 Click a pedal's name to pick another effect for its slot ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 Besides the seven above there are ten more, all voiced for bass guitar:
 
-- **Tuner**: down to a five-string's low B, muting the bass while you tune (or not).
+- **Tuner**: built into the Input column, always first in the chain, so it never takes a slot
+  ([ADR 0026](docs/adr/0026-the-tuner-is-built-in-first.md)). It reads down to a five-string's low B, with
+  **TUNE** and **MUTE/THRU**.
 - **Synth**: follows your note with one of eleven voices, from Saw and Square to Wobble, Glide and Ghost.
 - **Fuzz**: with clean lows kept under it. **Noise gate**: threshold and release.
 - **Phaser** (above 120 Hz only), **flanger** (lows kept out) and **tremolo** (sine or square).

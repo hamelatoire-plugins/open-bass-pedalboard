@@ -320,7 +320,9 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let layout = p.order.layout();
     let order = layout.order;
     let on_of = |kind: Kind| p.on(kind);
-    let count = order.iter().filter(|&&k| on_of(k).value()).count();
+    // An empty slot (the old Tuner kind, ADR 0026) is never on.
+    let lit = |kind: Kind| kind != Kind::Tuner && on_of(kind).value();
+    let count = order.iter().filter(|&&k| lit(k)).count();
     // A row of lights, one per pedal in chain order, and how many are on.
     let mut x = rect.right();
     let text = if count == 0 { "all pedals off".to_owned() } else { format!("{count} of 7 on") };
@@ -330,7 +332,7 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     x -= 14.0;
     for &kind in order.iter().rev() {
         let centre = Pos2::new(x - 5.0, rect.center().y);
-        painter.circle_filled(centre, 4.5, if on_of(kind).value() { pedal_color(kind) } else { Color32::from_gray(48) });
+        painter.circle_filled(centre, 4.5, if lit(kind) { pedal_color(kind) } else { Color32::from_gray(48) });
         x -= 14.0;
     }
     if layout != Layout::default() || !p.widths.is_default() {
@@ -423,8 +425,8 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let input = Pos2::new(in_rect.right(), input_y);
     let output = Pos2::new(out_rect.left(), output_y);
     page_cables(ui, &slots, &rows, input, output, gap, row_gap, split_merge);
-    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, input_y, true, None);
-    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain));
+    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, input_y, true, None, Some(p));
+    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None);
 
     if rows.is_empty() {
         // An empty path says so, and how to fill it.
@@ -736,7 +738,8 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
         egui::Frame::popup(ui.style()).fill(Color32::from_rgb(30, 32, 38)).show(ui, |ui| {
             ui.set_min_width(190.0);
             ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).size(10.0).color(DIM));
-            for kind in Kind::ALL {
+            // The tuner is built into the input (ADR 0026), so it's not a slot's effect.
+            for kind in Kind::ALL.into_iter().filter(|&k| k != Kind::Tuner) {
                 let place = order.iter().position(|&k| k == kind);
                 let current = place == Some(slot);
                 ui.horizontal(|ui| {
@@ -781,7 +784,8 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Chorus => "CHORUS",
         Kind::Delay => "DELAY",
         Kind::Eq => "GRAPHIC EQ",
-        Kind::Tuner => "TUNER",
+        // The tuner is built into the input now (ADR 0026): in a slot, it's an empty slot.
+        Kind::Tuner => "EMPTY SLOT",
         Kind::Synth => "SYNTH",
         Kind::Fuzz => "FUZZ",
         Kind::Gate => "NOISE GATE",
@@ -807,7 +811,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Chorus => CHORUS,
         Kind::Delay => DELAY,
         Kind::Eq => EQ,
-        Kind::Tuner => TUNER,
+        Kind::Tuner => Color32::from_gray(95),
         Kind::Synth => SYNTH,
         Kind::Fuzz => FUZZ,
         Kind::Gate => GATE,
@@ -897,16 +901,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         pedal(ui, setter, r, &Pedal { number, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
         eq_panel(ui, setter, r, p);
         }
-        Kind::Tuner => {
-        let display = pedal(ui, setter, r, &Pedal { number, name: "TUNER", color: TUNER, on: &p.tuner.on, hover: "A tuner for bass, down to a five-string's low B" });
-        // No knobs: the screen takes the whole face.
-        let screen_rect = Rect::from_min_max(Pos2::new(display.left(), r.top() + 38.0), display.max);
-        tuner_display(ui, screen_rect, p, shared);
-        let mute = p.tuner.mute.value();
-        if footer_switch(ui, display, if mute { "MUTE" } else { "THRU" }, p.tuner.on.value(), "MUTE silences the bass while you tune, as a tuner pedal does. THRU lets it through. Click to switch") {
-            set(setter, &p.tuner.mute, !mute);
-        }
-        }
+        Kind::Tuner => empty_slot(ui, r, number),
         Kind::Synth => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "SYNTH", color: SYNTH, on: &p.synth.on, hover: "A monophonic bass synth that follows the note you play" });
         knobs(ui, setter, r, SYNTH, &[
@@ -1072,6 +1067,7 @@ fn io_column(
     jack_y: f32,
     jack_right: bool,
     auto: Option<&BoolParam>,
+    tuner: Option<&BassPedalboardParams>,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, BODY);
@@ -1083,6 +1079,10 @@ fn io_column(
 
     // Auto gain's switch, with the gain it's applying (ADR 0022).
     let mut meters_top = knob_area.bottom() + 16.0;
+    if let Some(p) = tuner {
+        let height = input_tuner(ui, setter, knob_area.bottom() + 2.0, rect, p, shared);
+        meters_top = knob_area.bottom() + 2.0 + height + 14.0;
+    }
     if let Some(auto) = auto {
         let on = auto.value();
         let button = Rect::from_center_size(Pos2::new(rect.center().x, knob_area.bottom() + 8.0), Vec2::new(rect.width() - 16.0, 20.0));
@@ -1588,40 +1588,65 @@ fn note_of(hz: f32) -> (&'static str, i32, f32) {
     (NOTE_NAMES[n.rem_euclid(12) as usize], n.div_euclid(12) - 1, (midi - nearest) * 100.0)
 }
 
-/// The note, big, with a needle for how far off it is.
-fn tuner_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {
-    let on = p.tuner.on.value();
-    let (painter, color) = screen(ui, rect, TUNER, on);
-    let hz = if on { shared.tuner_hz.load(Ordering::Relaxed) } else { 0.0 };
-    caption(&painter, rect, if on { "PLAY A NOTE" } else { "OFF" });
-    let meter = Rect::from_min_max(Pos2::new(rect.left() + 12.0, rect.bottom() - 26.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0));
-    // The scale: -50 to +50 cents, with the centre marked.
-    for c in [-50.0f32, -25.0, 0.0, 25.0, 50.0] {
-        let x = meter.center().x + c / 50.0 * meter.width() / 2.0;
-        let h = if c == 0.0 { 12.0 } else { 6.0 };
-        painter.line_segment([Pos2::new(x, meter.bottom()), Pos2::new(x, meter.bottom() - h)], Stroke::new(1.0, GRID));
-    }
-    if hz <= 0.0 {
-        painter.text(Pos2::new(rect.center().x, rect.center().y - 10.0), Align2::CENTER_CENTER, "—", FontId::proportional(34.0), DIM);
-        return;
-    }
-    let (name, octave, cents) = note_of(hz);
-    let in_tune = cents.abs() < 3.0;
-    let note_color = if in_tune { LEVEL } else if cents.abs() < 15.0 { WARM } else { HOT };
-    let size = (rect.height() * 0.38).clamp(20.0, 46.0);
-    painter.text(Pos2::new(rect.center().x, rect.center().y - 12.0), Align2::CENTER_CENTER, name, FontId::proportional(size), note_color);
-    painter.text(
-        Pos2::new(rect.center().x + size * 0.55, rect.center().y - 12.0 + size * 0.2),
-        Align2::LEFT_CENTER,
-        octave.to_string(),
-        FontId::proportional(size * 0.4),
-        LABEL,
-    );
-    value_text(&painter, rect, format!("{hz:.1} Hz"), color);
-    let x = meter.center().x + (cents / 50.0).clamp(-1.0, 1.0) * meter.width() / 2.0;
-    painter.line_segment([Pos2::new(x, meter.top() - 4.0), Pos2::new(x, meter.bottom())], Stroke::new(3.0, note_color));
-    painter.text(Pos2::new(rect.right() - 6.0, meter.top() - 6.0), Align2::RIGHT_BOTTOM, format!("{cents:+.0}¢"), FontId::proportional(10.0), LABEL);
+/// A slot with no effect: a board saved with the Tuner pedal in a slot, from before the tuner
+/// was built into the input (ADR 0026). Its name opens the effect list like any pedal's.
+fn empty_slot(ui: &egui::Ui, rect: Rect, number: usize) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 12.0, Color32::from_rgb(24, 26, 31));
+    painter.rect_stroke(rect, 12.0, Stroke::new(1.0, GRID), StrokeKind::Inside);
+    let badge = rect.left_top() + Vec2::new(20.0, 18.0);
+    painter.circle_filled(badge, 9.0, Color32::from_gray(50));
+    painter.text(badge, Align2::CENTER_CENTER, number.to_string(), FontId::proportional(11.0), LABEL);
+    let name = painter.text(badge + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "EMPTY SLOT", FontId::proportional(13.0), LABEL);
+    let tip = Pos2::new(name.right() + 8.0, name.center().y + 2.0);
+    painter.add(Path::convex_polygon(vec![tip + Vec2::new(-4.0, -3.0), tip + Vec2::new(4.0, -3.0), tip + Vec2::new(0.0, 2.0)], LABEL, Stroke::NONE));
+    painter.text(rect.center(), Align2::CENTER_CENTER, "Click the name to choose an effect", FontId::proportional(11.0), DIM);
 }
+
+/// The built-in tuner, in the Input column (ADR 0026): the note and how far off it is, the TUNE
+/// footswitch and MUTE or THRU. It hears the bass before any pedal. Returns the height it took.
+fn input_tuner(ui: &mut egui::Ui, setter: &ParamSetter, top: f32, column: Rect, p: &BassPedalboardParams, shared: &Shared) -> f32 {
+    let on = p.tuner.on.value();
+    let screen_rect = Rect::from_min_size(Pos2::new(column.left() + 8.0, top), Vec2::new(column.width() - 16.0, 44.0));
+    let painter = ui.painter_at(screen_rect);
+    painter.rect_filled(screen_rect, 6.0, SCREEN);
+    let hz = if on { shared.tuner_hz.load(Ordering::Relaxed) } else { 0.0 };
+    if hz > 0.0 {
+        let (name, octave, cents) = note_of(hz);
+        let color = if cents.abs() < 3.0 { LEVEL } else if cents.abs() < 15.0 { WARM } else { HOT };
+        painter.text(Pos2::new(screen_rect.center().x - 4.0, screen_rect.top() + 17.0), Align2::CENTER_CENTER, name, FontId::proportional(22.0), color);
+        painter.text(Pos2::new(screen_rect.center().x + 12.0, screen_rect.top() + 21.0), Align2::LEFT_CENTER, octave.to_string(), FontId::proportional(10.0), LABEL);
+        // A needle for -50 to +50 cents.
+        let bar = Rect::from_min_max(Pos2::new(screen_rect.left() + 6.0, screen_rect.bottom() - 9.0), Pos2::new(screen_rect.right() - 6.0, screen_rect.bottom() - 5.0));
+        painter.rect_filled(bar, 2.0, Color32::from_gray(30));
+        painter.line_segment([Pos2::new(bar.center().x, bar.top() - 2.0), Pos2::new(bar.center().x, bar.bottom() + 1.0)], Stroke::new(1.0, DIM));
+        let x = bar.center().x + (cents / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
+        painter.line_segment([Pos2::new(x, bar.top() - 3.0), Pos2::new(x, bar.bottom() + 2.0)], Stroke::new(3.0, color));
+    } else {
+        painter.text(screen_rect.center(), Align2::CENTER_CENTER, if on { "play a note" } else { "TUNER" }, FontId::proportional(10.0), DIM);
+    }
+    let tune = Rect::from_min_size(Pos2::new(screen_rect.left(), screen_rect.bottom() + 4.0), Vec2::new(screen_rect.width(), 20.0));
+    let text = egui::RichText::new("TUNE").size(10.0).color(if on { Color32::BLACK } else { LABEL });
+    if ui
+        .put(tune, egui::Button::new(text).fill(if on { TUNER } else { Color32::from_gray(40) }))
+        .on_hover_text("The tuner, always first in the chain: it hears your bass before any pedal, down to a five-string's low B")
+        .clicked()
+    {
+        set(setter, &p.tuner.on, !on);
+    }
+    let mute = p.tuner.mute.value();
+    let switch = Rect::from_min_size(Pos2::new(screen_rect.left(), tune.bottom() + 3.0), Vec2::new(screen_rect.width(), 16.0));
+    let text = egui::RichText::new(if mute { "MUTE" } else { "THRU" }).size(9.0).color(if on { TEXT } else { LABEL });
+    if ui
+        .put(switch, egui::Button::new(text).fill(Color32::from_gray(34)))
+        .on_hover_text("MUTE silences the board while the tuner is on, as a tuner pedal does. THRU lets the bass through. Click to switch")
+        .clicked()
+    {
+        set(setter, &p.tuner.mute, !mute);
+    }
+    switch.bottom() - top
+}
+
 
 /// The synth's voice, picked by clicking the arrows either side, and the note it's following.
 fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {

@@ -1071,7 +1071,8 @@ impl Board {
             Pedal::Chorus => self.chorus.fade.off(),
             Pedal::Delay => self.delay.fade.off(),
             Pedal::Eq => self.eq.fade.off(),
-            Pedal::Tuner => self.tuner.fade.off(),
+            // The tuner is built in, before the slots (ADR 0026); in a slot it's an empty slot.
+            Pedal::Tuner => true,
             Pedal::Synth => self.synth.fade.off(),
             Pedal::Fuzz => self.fuzz.fade.off(),
             Pedal::Gate => self.gate.fade.off(),
@@ -1089,7 +1090,8 @@ impl Board {
 
     /// True when nothing on the board or about to be on it would change the sound.
     fn all_off(&self) -> bool {
-        !self.active.split
+        self.tuner.fade.off()
+            && !self.active.split
             && !self.next.split
             && self.active.layout.order.iter().chain(&self.next.layout.order).all(|&p| self.pedal_off(p))
     }
@@ -1104,7 +1106,7 @@ impl Board {
             Pedal::Chorus => self.chorus.process(frame, n),
             Pedal::Delay => self.delay.process(frame, n),
             Pedal::Eq => self.eq.process(frame, n),
-            Pedal::Tuner => self.tuner.process(frame, n),
+            Pedal::Tuner => {}
             Pedal::Synth => self.synth.process(frame, n),
             Pedal::Fuzz => self.fuzz.process(frame, n),
             Pedal::Gate => self.gate.process(frame, n),
@@ -1223,6 +1225,9 @@ impl Board {
                 *x = if x.is_finite() { *x * self.input } else { 0.0 };
             }
             self.auto.listen_in(&frame[..n]);
+            // The built-in tuner hears the clean bass first, and mutes the board while it's on
+            // and set to MUTE (ADR 0026).
+            self.tuner.process(frame, n);
         }
         let setup = self.active;
         if setup.split {
@@ -1968,5 +1973,66 @@ mod split_tests {
         assert_eq!(crate::chain::paths_of(&layout.order), Some((0, Some(2))));
         assert_eq!(Pedal::from_index(17), Some(Split));
         assert_eq!(Pedal::from_index(18), Some(Merge));
+    }
+}
+
+#[cfg(test)]
+mod builtin_tuner_tests {
+    use super::*;
+    use crate::chain::{Layout, DEFAULT_ORDER};
+    use std::f32::consts::TAU;
+
+    const SR: f32 = 48_000.0;
+
+    fn low_e(i: usize) -> f32 {
+        0.3 * (TAU * 41.2 * i as f32 / SR).sin() + 0.1 * (TAU * 82.4 * i as f32 / SR).sin()
+    }
+
+    /// Runs a second of a low E through `board`, a chunk at a time, and returns the output.
+    fn play(board: &mut Board, start: usize) -> Vec<f32> {
+        let mut out = vec![];
+        for c in 0..(SR as usize / CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (t, f) in frames.iter_mut().enumerate() {
+                f[0] = low_e(start + c * CHUNK + t);
+            }
+            board.process_chunk(&mut frames, 1);
+            out.extend(frames.iter().map(|f| f[0]));
+        }
+        out
+    }
+
+    #[test]
+    fn the_tuner_is_built_in_and_needs_no_slot() {
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        assert!(!DEFAULT_ORDER.contains(&Pedal::Tuner));
+        let out = play(&mut board, 0);
+        assert!((board.readout().tuner_hz - 41.2).abs() < 0.3, "{}", board.readout().tuner_hz);
+        // MUTE silences the board once its 10 ms fade is through.
+        assert!(out[SR as usize / 2..].iter().all(|v| *v == 0.0));
+        // THRU lets the bass through untouched.
+        s.tuner.mute = false;
+        board.set_block(&s);
+        let out = play(&mut board, SR as usize);
+        assert!(out.iter().enumerate().all(|(i, v)| *v == low_e(SR as usize + i)));
+    }
+
+    #[test]
+    fn a_board_saved_with_the_tuner_in_a_slot_leaves_that_slot_empty() {
+        // A board from before ADR 0026, with the Tuner pedal in slot 1 and the tuner off.
+        let mut board = Board::new(SR);
+        board.set_order(&Layout::from([Pedal::Tuner, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq]));
+        let out = play(&mut board, 0);
+        assert!(out.iter().enumerate().all(|(i, v)| *v == low_e(i)), "the empty slot passes the bass through bit for bit");
+        // Turned on, the tuner still works, from the input, not the slot.
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        board.set_block(&s);
+        play(&mut board, SR as usize);
+        assert!((board.readout().tuner_hz - 41.2).abs() < 0.3);
     }
 }

@@ -49,6 +49,8 @@ impl Pedal {
         Pedal::Chorus,
         Pedal::Delay,
         Pedal::Eq,
+        // Built into the board's input since ADR 0026: never offered for a slot, and a saved
+        // board that has it loads with that slot empty. Kept so its number stays taken.
         Pedal::Tuner,
         Pedal::Synth,
         Pedal::Fuzz,
