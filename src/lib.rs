@@ -12,6 +12,8 @@ pub mod analogue;
 mod chorus_research;
 pub mod analyzer;
 pub mod auto_gain;
+#[cfg(test)]
+mod delay_research;
 pub mod convolver;
 pub mod engine;
 pub mod ir;
