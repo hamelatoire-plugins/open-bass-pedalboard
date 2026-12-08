@@ -1063,7 +1063,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         knobs(ui, setter, r, NAM, &[
             Knob::new(&p.nam.input, "INPUT", "The level into the capture: more drives it harder", p.nam.input.preview_normalized(0.0)),
             Knob::new(&p.nam.output, "OUTPUT", "The level out of the capture", p.nam.output.preview_normalized(0.0)).short("OUT"),
-            Knob::new(&p.nam.blend, "CLEAN", "Clean bass under the capture, like a DI beside the amp", 0.0),
+            Knob::new(&p.nam.crossover, "XOVER", "Where the clean bass stops: the lows below it skip the capture, like a DI beside the amp", p.nam.crossover.preview_normalized(0.0)).short("XO"),
         ]);
         nam_display(ui, display, p, files);
         let normalize = p.nam.normalize.value();
@@ -2083,8 +2083,14 @@ fn nam_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     if let Some(by) = m.modeled_by.as_deref() {
         lines.push((format!("by {by}"), DIM));
     }
+    if let Some(dbu) = m.input_level_dbu {
+        lines.push((format!("0 dBFS = {dbu:.1} dBu in"), DIM));
+    }
     if status.latency > 0 {
         lines.push((format!("resampled: {} samples of latency", status.latency), DIM));
+    }
+    if let Some(warning) = status.warning.as_deref() {
+        lines.push((warning.to_owned(), HOT));
     }
     let mut y = rest.top() + 6.0;
     for (text, c) in lines {
