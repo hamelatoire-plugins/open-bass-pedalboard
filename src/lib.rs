@@ -16,6 +16,8 @@ pub mod nam;
 pub mod resample;
 pub mod chain;
 pub mod effects;
+#[cfg(test)]
+mod phaser_research;
 pub mod pitch;
 pub mod layout;
 pub mod pages;
