@@ -27,6 +27,8 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
+#[cfg(test)]
+mod gate_lab;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
