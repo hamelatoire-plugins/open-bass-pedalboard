@@ -1,6 +1,6 @@
 # Open Bass Pedalboard
 
-A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: seven slots each holding one of nineteen bass-voiced effects (compressor, octaver, amp drive, envelope filter, chorus, delay, graphic EQ, tuner, synth, fuzz, noise gate, phaser, flanger, tremolo, reverb, wah, freeze, NAM Amp, Cab IR) or a Split or Merge (ADR 0019), in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. A Split sends the chain down two paths, A and B, that a Merge joins again. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
+A bass pedalboard plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui: seven slots each holding one of twenty bass-voiced effects (compressor, octaver, amp drive, envelope filter, chorus, delay, graphic EQ, tuner, synth, fuzz, noise gate, phaser, flanger, tremolo, reverb, wah, freeze, NAM Amp, Cab IR, bitcrusher) or a Split or Merge (ADR 0019), in a chain the user can reorder, each with a footswitch and knobs, voiced to keep the low end. A Split sends the chain down two paths, A and B, that a Merge joins again. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
 
 ## Commands
 
@@ -15,11 +15,11 @@ Check changes to the editor in a host or the standalone, since the tests only co
 ## Where things are
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
-- `src/chain.rs`: which effect is in each slot, and which path (A or B) it's on, saved with the session as one atomic word (ADR 0013, ADR 0018, ADR 0019). `Pedal`'s numbers are saved: never renumber them, add new effects at the end. `Split` is 17, `Merge` 18, `Nam` 19 and `Cab` 20.
+- `src/chain.rs`: which effect is in each slot, and which path (A or B) it's on, saved with the session as one atomic word (ADR 0013, ADR 0018, ADR 0019). `Pedal`'s numbers are saved: never renumber them, add new effects at the end. `Split` is 17, `Merge` 18, `Nam` 19, `Cab` 20 and `Crush` 21 (ADR 0025).
 - `src/user_presets.rs`: copied unchanged from Open Lo-fi (its ADR 0016): the preset files, with save, load, delete and the folder. Don't edit it here. `src/preset_menu.rs`: the header's preset menu and the board in a preset (ADR 0020). Presets leave out Input and Output (`KEPT`).
 - `src/pages.rs`: which page of a split board each slot is on, how a page's pedals make rows of four, and the saved `board-page` (ADR 0024). Editor only.
 - `src/layout.rs`: each pedal's saved width and how a row shares its room (ADR 0014). The editor only.
-- `src/effects.rs`: the ten effects added in ADR 0018. `src/pitch.rs` and `src/analyzer.rs`: the tuner's pitch detection, copied unchanged from Open Guitar Tuner; a fix goes there too.
+- `src/effects.rs`: the ten effects added in ADR 0018, and the bitcrusher (ADR 0025). `src/crusher.rs`, `src/quantize.rs` and `src/filter.rs`: the bitcrusher's DSP, copied unchanged from Open Bitcrusher (ADR 0025), so a fix goes there too. `src/pitch.rs` and `src/analyzer.rs`: the tuner's pitch detection, copied unchanged from Open Guitar Tuner; a fix goes there too.
 - `installer/`: the Windows installer (`windows/`, ADR 0007), the macOS package (`macos/`, ADR 0009) and the Linux packages (`linux/build.sh`: .deb, .rpm and Arch, system-wide, ADR 0023).
 - `src/analogue.rs`: the helpers that make the digital pedals sound more analogue (ADR 0025): anti-aliasing for the drive and fuzz clippers, the delay's tape wow and flutter, the chorus's bucket-brigade tone and the loop's saturation. Zero latency.
 - `src/auto_gain.rs`: auto gain, under Output (ADR 0022). Off, it's exactly unity; keep `switching_auto_gain_off_returns_to_a_bit_exact_bypass` passing.

@@ -34,7 +34,7 @@ Every pedal starts off, and with all of them off the sound passes through unchan
 ### More effects
 
 Click a pedal's name to pick another effect for its slot ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
-Besides the seven above there are ten more, all voiced for bass guitar:
+Besides the seven above there are eleven more, all voiced for bass guitar:
 
 - **Tuner**: down to a five-string's low B, muting the bass while you tune (or not).
 - **Synth**: follows your note with one of eleven voices, from Saw and Square to Wobble, Glide and Ghost.
@@ -42,12 +42,14 @@ Besides the seven above there are ten more, all voiced for bass guitar:
 - **Phaser** (above 120 Hz only), **flanger** (lows kept out) and **tremolo** (sine or square).
 - **Reverb**: with a low cut so it doesn't muddy the bass. **Wah**: a bass range, automatable.
 - **Freeze**: holds the note you just played.
+- **Bitcrusher**: bit depth and sample rate, with clean lows kept under the crush so the fundamental stays
+  solid ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md)).
 
 <img src="docs/screenshots/effect-picker.png" alt="The effect list open under a pedal's name, with all seventeen effects and the slot each is in">
 
 Each pedal has a footswitch and a light, and a screen that shows what it does as you play: the
 compressor's curve and gain-reduction lights, the octaves in the output wave, the clipping curve, the
-filter's live cutoff, the chorus sweep and the echoes; the EQ draws its curve behind its sliders. A cable runs from the input
+filter's live cutoff, the chorus sweep, the echoes and the bitcrusher's stepped wave; the EQ draws its curve behind its sliders. A cable runs from the input
 to the output in signal order. Plus **Input** and **Output** levels and meters. Mono or stereo. Footswitches fade over 10 ms, so
 switching doesn't click. No pedal adds latency. Drag the corner to resize the window. Drag a knob
 up or down to turn it, hold Shift for fine steps, and double-click to reset it.
