@@ -119,6 +119,7 @@ pub struct Settings {
     pub reverb: ReverbSettings,
     pub wah: WahSettings,
     pub freeze: FreezeSettings,
+    pub bitcrusher: BitcrusherSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
     pub nam: NamSettings,
@@ -149,6 +150,7 @@ impl Default for Settings {
             reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25 },
             wah: WahSettings { on: false, position: 0.5, q: 0.4, mix: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
+            bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
             nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
@@ -894,6 +896,7 @@ pub struct Board {
     reverb: Reverb,
     wah: Wah,
     freeze: Freeze,
+    bitcrusher: Bitcrusher,
     splitter: Splitter,
     merger: Merger,
     nam: NamPedal,
@@ -944,6 +947,7 @@ impl Board {
             reverb: Reverb::new(sample_rate),
             wah: Wah::new(sample_rate),
             freeze: Freeze::new(sample_rate),
+            bitcrusher: Bitcrusher::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
             nam: NamPedal::new(sample_rate),
@@ -978,6 +982,7 @@ impl Board {
         self.reverb.reset();
         self.wah.reset();
         self.freeze.reset();
+        self.bitcrusher.reset();
         self.splitter.reset();
         self.nam.reset();
         self.cab.reset();
@@ -1031,6 +1036,7 @@ impl Board {
         self.reverb.set(&s.reverb);
         self.wah.set(&s.wah);
         self.freeze.set(&s.freeze);
+        self.bitcrusher.set(&s.bitcrusher);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
         self.auto.set(s.auto_gain);
@@ -1081,6 +1087,7 @@ impl Board {
             Pedal::Reverb => self.reverb.fade.off(),
             Pedal::Wah => self.wah.fade.off(),
             Pedal::Freeze => self.freeze.fade.off(),
+            Pedal::Crush => self.bitcrusher.fade.off(),
             Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
             Pedal::Cab => self.cab.fade.off(),
             Pedal::Split | Pedal::Merge => true,
@@ -1114,6 +1121,7 @@ impl Board {
             Pedal::Reverb => self.reverb.process(frame, n),
             Pedal::Wah => self.wah.process(frame, n),
             Pedal::Freeze => self.freeze.process(frame, n),
+            Pedal::Crush => self.bitcrusher.process(frame, n),
             // These run a chunk at a time, in `run_chunk`.
             Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
         }
