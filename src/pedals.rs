@@ -52,6 +52,9 @@ pub struct DriveSettings {
     pub drive: f32,
     /// How much clean bass runs beside the drive, 0 to 1.
     pub blend: f32,
+    /// How much bass is cut before the clipper and put back after it, 0 to 1 (ADR 0035): less
+    /// low-end flub under drive. 0 is the amp drive without the tilt.
+    pub tight: f32,
     pub level_db: f32,
     pub bass_db: f32,
     pub mid_db: f32,
@@ -146,7 +149,7 @@ impl Default for Settings {
             auto_gain: false,
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, rms: true, two_stage: true, blend: 1.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0, tracked: true },
-            drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
+            drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, tight: 1.0, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
             filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0, band_pass: true },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
@@ -357,6 +360,13 @@ pub fn drive_gain(drive: f32) -> f32 {
 
 /// The bias in the overdrive's clipper: it makes the curve lopsided, so it adds even harmonics.
 pub const DRIVE_BIAS: f32 = 0.15;
+/// The Tight tilt (ADR 0035): a low shelf this many dB at full Tight, at this frequency, cut
+/// before the clipper and boosted back after it, so the clipper drives less bass.
+pub const DRIVE_TIGHT_DB: f32 = 6.0;
+pub const DRIVE_TIGHT_HZ: f32 = 200.0;
+/// Full Tight lifts the bass under drive by about 5 dB, because the clipper no longer squashes
+/// it (measured at drive 0.7, 55 Hz); this takes that back, at full Tight, from the level.
+pub const DRIVE_TIGHT_MAKEUP_DB: f32 = -5.0;
 
 /// The overdrive's clipper: a slightly biased `tanh`, so it adds even harmonics.
 pub fn drive_curve(x: f32) -> f32 {
@@ -607,6 +617,9 @@ impl Octaver {
 #[derive(Clone, Copy)]
 struct DriveChannel {
     pre: Biquad,
+    /// The Tight shelves: a cut before the clipper and its matching boost after.
+    tight_pre: Biquad,
+    tight_post: Biquad,
     cab: Biquad,
     tone: [Biquad; 4],
     /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
@@ -625,6 +638,8 @@ impl Overdrive {
     fn new(sr: f32) -> Self {
         let c = DriveChannel {
             pre: Biquad::new(Coeffs::highpass(sr, 30.0, 0.707)),
+            tight_pre: Biquad::new(Coeffs::PASS),
+            tight_post: Biquad::new(Coeffs::PASS),
             cab: Biquad::new(Coeffs::lowpass(sr, DRIVE_CAB_HZ, 0.707)),
             tone: [Biquad::new(Coeffs::PASS); 4],
             adaa: Adaa::default(),
@@ -636,9 +651,18 @@ impl Overdrive {
         self.fade.set(s.on);
         self.gain = drive_gain(s.drive);
         self.blend = s.blend;
-        self.level = db_to_gain(s.level_db) * 0.7;
+        self.level = db_to_gain(s.level_db + DRIVE_TIGHT_MAKEUP_DB * s.tight) * 0.7;
+        // At Tight 0 both shelves are exact pass-throughs, so the drive is what it was.
+        let (pre, post) = if s.tight > 0.0 {
+            let db = DRIVE_TIGHT_DB * s.tight;
+            (Coeffs::low_shelf(sr, DRIVE_TIGHT_HZ, -db), Coeffs::low_shelf(sr, DRIVE_TIGHT_HZ, db))
+        } else {
+            (Coeffs::PASS, Coeffs::PASS)
+        };
         let stack = drive_tone_stack(sr, s);
         for c in &mut self.channels {
+            c.tight_pre.set(pre);
+            c.tight_post.set(post);
             for (b, coeffs) in c.tone.iter_mut().zip(stack) {
                 b.set(coeffs);
             }
@@ -652,8 +676,9 @@ impl Overdrive {
         }
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             // The bias in the curve leaves DC; the high-pass removes it.
-            let clipped = c.adaa.process(*x * self.gain, drive_curve, drive_antiderivative);
-            let hot = c.cab.process(c.pre.process(clipped));
+            let driven = c.tight_pre.process(*x) * self.gain;
+            let clipped = c.adaa.process(driven, drive_curve, drive_antiderivative);
+            let hot = c.tight_post.process(c.cab.process(c.pre.process(clipped)));
             let toned = c.tone.iter_mut().fold(hot, |v, b| b.process(v));
             let wet = toned * self.level + *x * self.blend;
             *x += (wet - *x) * fade;
@@ -663,6 +688,8 @@ impl Overdrive {
     fn reset(&mut self) {
         for c in &mut self.channels {
             c.pre.reset();
+            c.tight_pre.reset();
+            c.tight_post.reset();
             c.cab.reset();
             c.adaa.reset();
             for b in &mut c.tone {
@@ -2186,6 +2213,83 @@ mod tests {
         let flat = steady_level(&s, 30.0, 0.05);
         s.drive.bass_db = 12.0;
         assert!(steady_level(&s, 30.0, 0.05) > flat * 2.5);
+    }
+
+    /// The amplitude of `hz` in `x`, by one DFT bin (exact for whole-Hz tones over a whole second).
+    fn tone_amp(x: &[f32], hz: f64) -> f64 {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let p = std::f64::consts::TAU * hz * i as f64 / SR as f64;
+            re += v as f64 * p.cos();
+            im -= v as f64 * p.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / x.len() as f64
+    }
+
+    fn to_db(a: f64) -> f64 {
+        20.0 * a.max(1e-12).log10()
+    }
+
+    /// The drive's output for `input`, one second, with the Tight setting given.
+    fn drive_out(tight: f32, drive: f32, input: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut s = Settings::default();
+        s.drive.on = true;
+        s.drive.drive = drive;
+        s.drive.blend = 0.0;
+        s.drive.tight = tight;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        (0..SR as usize)
+            .map(|i| {
+                let mut x = [input(i as f32 / SR)];
+                board.process(&mut x);
+                x[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tight_shelves_cancel_when_linear_leaving_only_its_makeup() {
+        // Small signal: the cut before the clipper and the boost after it cancel, so the only
+        // difference from Tight at 0 is the fixed makeup (ADR 0035).
+        for hz in [55.0f32, 110.0, 200.0, 440.0, 1_000.0, 5_000.0] {
+            let mut s = Settings::default();
+            s.drive.on = true;
+            s.drive.drive = 0.0;
+            s.drive.blend = 0.0;
+            let on = steady_level(&s, hz, 0.001);
+            s.drive.tight = 0.0;
+            let off = steady_level(&s, hz, 0.001);
+            let diff = 20.0 * (on / off).log10() - DRIVE_TIGHT_MAKEUP_DB;
+            assert!(diff.abs() < 0.5, "{hz} Hz: {diff:+.2} dB beyond the makeup");
+        }
+    }
+
+    #[test]
+    fn tight_cuts_the_low_intermodulation_under_drive() {
+        // Two notes a fifth apart: the products that land on the low strings (27, 28, 109, 137 Hz).
+        let low_im_db = |tight: f32| {
+            let out = drive_out(tight, 0.7, |t| {
+                0.15 * (std::f64::consts::TAU * 55.0 * t as f64).sin() as f32
+                    + 0.15 * (std::f64::consts::TAU * 82.0 * t as f64).sin() as f32
+            });
+            let fund = 0.5 * (tone_amp(&out, 55.0) + tone_amp(&out, 82.0));
+            let (a, b) = (tone_amp(&out, 27.0), tone_amp(&out, 28.0));
+            to_db((a * a + b * b).sqrt() / fund)
+        };
+        let (without, with) = (low_im_db(0.0), low_im_db(1.0));
+        assert!(without - with > 1.5, "Tight should cut the low products: {without:.1} -> {with:.1} dBc");
+    }
+
+    #[test]
+    fn tight_leaves_the_aliasing_alone() {
+        // A 7.3 kHz sine clipped hard folds back to 18.8 kHz (ADR 0025); a low shelf does not move it.
+        let fold_db = |tight: f32| {
+            let out = drive_out(tight, 1.0, |t| 0.5 * (std::f64::consts::TAU * 7_300.0 * t as f64).sin() as f32);
+            to_db(tone_amp(&out, 18_800.0) / tone_amp(&out, 7_300.0))
+        };
+        let (without, with) = (fold_db(0.0), fold_db(1.0));
+        assert!((with - without).abs() < 1.0, "fold-back {without:.1} -> {with:.1} dBc");
     }
 
     #[test]
