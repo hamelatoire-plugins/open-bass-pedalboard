@@ -130,6 +130,8 @@ Keep every current parameter id and add new ones beside them.
 
 ## What was built
 
+**Removed in the next major version.** The Low-pass mode is gone, with its BAND / LOW footer switch. Band-pass with the clean low is the only mode. `filter_mode` stays as a hidden, unused parameter (id `mode`), so old sessions still load.
+
 The "Recommended design" is built, with these choices where the ADR left the question open:
 
 - **Mode (`filter_mode`, new id, enum Band-pass / Low-pass, shown as a BAND / LOW switch on the footer's left).** The default is Band-pass, the researched sound, which is a change from the ADR's first draft (Low-pass). Band-pass is the wet path's SVF band-pass, unity peak, plus the clean low: a 120 Hz second-order low-pass of the input at 0.5, added inside the wet path so FX scales it and FX off with Dry up is still the bass unchanged. Low-pass is the old path, with the same operations and no clean low.

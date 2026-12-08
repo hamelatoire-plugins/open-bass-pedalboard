@@ -68,6 +68,8 @@ Parameter ids stay. New parameters are added beside the old ones, under a new `p
 
 ## Built
 
+**Removed in the next major version.** The Ideal character is gone, with its switch on the phaser's title. The JFET stage is the only one. `phaser_character` stays as a hidden, unused parameter (id `character`), so old sessions still load.
+
 Accepted on the user's word that the researched sound becomes the default. What is in the plugin:
 
 - **Character control** (`phaser_character`, `PhaserCharacter`, ids `jfet` and `ideal`). `JFET` is the default: a mild stage with tanh drive 2 and bias 0.1 inside each of the four all-pass stages. `Ideal` is the all-pass the plugin had before. Click the phaser's screen title to switch. The ideal stage is the same first-order all-pass, written as a trapezoidal integrator, so its sound is unchanged apart from floating-point rounding.

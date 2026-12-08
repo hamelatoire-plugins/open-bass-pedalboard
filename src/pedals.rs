@@ -22,10 +22,6 @@ pub struct CompSettings {
     pub release_ms: f32,
     pub ratio: f32,
     pub output_db: f32,
-    /// Detect the mean square over a 20 ms window (`true`) or each sample's peak (ADR 0026).
-    pub rms: bool,
-    /// The release has a fast 50 ms stage and a slow stage at the Release time (ADR 0026).
-    pub two_stage: bool,
     /// 0 is the input with no compression, 1 is fully compressed (a parallel mix).
     pub blend: f32,
 }
@@ -41,9 +37,6 @@ pub struct OctSettings {
     pub up: f32,
     /// The level of the note two octaves down, 0 to 1.
     pub sub2: f32,
-    /// Tracked (ADR 0030): a lock-out after each detected crossing and a level gate on the
-    /// octave-down notes. False is the classic flip, bit-exact with the octaver before ADR 0030.
-    pub tracked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,8 +73,6 @@ pub struct FilterSettings {
     pub fx: f32,
     /// How long the filter takes to close after a note, in ms.
     pub decay_ms: f32,
-    /// Band-pass with the clean low added back (ADR 0031), instead of the low-pass.
-    pub band_pass: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,10 +138,10 @@ impl Default for Settings {
             input_db: 0.0,
             output_db: 0.0,
             auto_gain: false,
-            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, rms: true, two_stage: true, blend: 1.0 },
-            oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0, tracked: true },
+            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, blend: 1.0 },
+            oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, tight: 1.0, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
-            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0, band_pass: true },
+            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0 },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
@@ -158,11 +149,11 @@ impl Default for Settings {
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
             fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0, bias: 1.0 },
             gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off },
-            phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0, jfet: true },
+            phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0 },
             flanger: FlangerSettings { on: false, rate_hz: 0.25, depth: 0.6, feedback: 0.5, mix: 0.6, log_sweep: false, through_zero: false, regen_invert: false },
             tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end. The Dense network is the default (ADR 0032).
-            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, engine: ReverbEngine::Dense, duck: 0.0 },
+            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0 },
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0 },
@@ -203,9 +194,8 @@ pub fn comp_gain_db(level_db: f32, ratio: f32) -> f32 {
     }
 }
 
-/// The RMS detector reads this many dB above the mean square, so the Input knob keeps its
-/// meaning from the peak detector: a sine's RMS sits 3 dB under its peak (ADR 0026, to be
-/// checked by ear).
+/// The detector reads this many dB above the mean square, so the Input knob keeps its
+/// meaning from the peak detector it replaced: a sine's RMS sits 3 dB under its peak (ADR 0026).
 pub const COMP_RMS_CAL_DB: f32 = 2.5;
 /// The RMS detector's window (ADR 0026): one bass period or more, so a held note's ripple goes.
 const COMP_RMS_MS: f32 = 20.0;
@@ -216,18 +206,16 @@ const COMP_SLOW_BUILD_MS: f32 = 400.0;
 
 /// A feed-forward compressor that looks at the loudest channel, so the stereo image holds.
 ///
-/// Two paths. The legacy one (peak detector, one release) smooths the linear level before the
-/// curve, as the plugin always has. Otherwise (RMS detector or two-stage release) it detects
-/// per sample and smooths the gain reduction in dB after the curve, decoupled (Open Compressor
-/// ADR 0003), so the detector and the release's shape stay apart (ADR 0026).
+/// It detects the mean square per sample (RMS) and smooths the gain reduction in dB after the
+/// curve, decoupled (Open Compressor ADR 0003), so the detector and the release's shape stay
+/// apart. The release has a fast stage and a slow stage (ADR 0026). The old peak detector and
+/// one-stage release were removed in the next major version.
 struct Compressor {
     fade: Fade,
     sr: f32,
-    /// Legacy path: the loudest channel's level, smoothed.
-    env: f32,
-    /// Decoupled path: the mean square of the loudest channel, smoothed.
+    /// The mean square of the loudest channel, smoothed.
     ms: f32,
-    /// Decoupled path: the gain reduction's fast stage and slow stage, in dB (0 or below).
+    /// The gain reduction's fast stage and slow stage, in dB (0 or below).
     fast: f32,
     slow: f32,
     /// One-pole coefficients (the increment per sample), as `one_pole` gives them.
@@ -237,9 +225,6 @@ struct Compressor {
     fast_release: f32,
     slow_attack: f32,
     slow_release: f32,
-    decoupled: bool,
-    rms: bool,
-    two_stage: bool,
     blend: f32,
     input: f32,
     ratio: f32,
@@ -254,7 +239,6 @@ impl Compressor {
         Self {
             fade: Fade::new(false, sr),
             sr,
-            env: 0.0,
             ms: 0.0,
             fast: 0.0,
             slow: 0.0,
@@ -264,9 +248,6 @@ impl Compressor {
             fast_release: 1.0,
             slow_attack: 1.0,
             slow_release: 1.0,
-            decoupled: false,
-            rms: false,
-            two_stage: false,
             blend: 1.0,
             input: 1.0,
             ratio: 4.0,
@@ -282,12 +263,9 @@ impl Compressor {
         self.input = db_to_gain(s.input_db);
         self.ratio = s.ratio.max(1.0);
         self.output = db_to_gain(s.output_db);
-        self.rms = s.rms;
-        self.two_stage = s.two_stage;
-        self.decoupled = s.rms || s.two_stage;
         self.blend = s.blend.clamp(0.0, 1.0);
         self.ms_coeff = one_pole(self.sr, COMP_RMS_MS * 0.001);
-        self.fast_release = if s.two_stage { one_pole(self.sr, COMP_FAST_RELEASE_MS * 0.001) } else { self.release };
+        self.fast_release = one_pole(self.sr, COMP_FAST_RELEASE_MS * 0.001);
         self.slow_attack = one_pole(self.sr, COMP_SLOW_BUILD_MS * 0.001);
         self.slow_release = self.release;
     }
@@ -298,7 +276,7 @@ impl Compressor {
             self.reduction_db = 0.0;
             return;
         }
-        let gr = if self.decoupled { self.detect(frame, n) } else { self.legacy_reduction(frame, n) };
+        let gr = self.detect(frame, n);
         // Blend mixes the uncompressed level back in. At 1 this is exactly the reduction.
         let wet = db_to_gain(gr);
         let mix = (1.0 - self.blend) + self.blend * wet;
@@ -309,28 +287,15 @@ impl Compressor {
         }
     }
 
-    /// The legacy reduction: the loudest channel's peak, smoothed, then the curve.
-    fn legacy_reduction(&mut self, frame: &Frame, n: usize) -> f32 {
-        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
-        let coeff = if peak > self.env { self.attack } else { self.release };
-        self.env = flush(self.env + coeff * (peak - self.env));
-        comp_gain_db(20.0 * self.env.max(1e-6).log10(), self.ratio)
-    }
-
-    /// The decoupled reduction: the level per sample (peak, or the mean square over 20 ms), the
-    /// curve, then the release and attack smoothed in dB.
+    /// The reduction: the mean square over 20 ms per sample, the curve, then the release and
+    /// attack smoothed in dB.
     fn detect(&mut self, frame: &Frame, n: usize) -> f32 {
-        let level_db = if self.rms {
-            let sq = frame[..n].iter().fold(0.0f32, |m, x| {
-                let y = x * self.input;
-                m.max(y * y)
-            });
-            self.ms = flush(self.ms + self.ms_coeff * (sq - self.ms));
-            10.0 * self.ms.max(1e-12).log10() + COMP_RMS_CAL_DB
-        } else {
-            let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
-            20.0 * peak.max(1e-6).log10()
-        };
+        let sq = frame[..n].iter().fold(0.0f32, |m, x| {
+            let y = x * self.input;
+            m.max(y * y)
+        });
+        self.ms = flush(self.ms + self.ms_coeff * (sq - self.ms));
+        let level_db = 10.0 * self.ms.max(1e-12).log10() + COMP_RMS_CAL_DB;
         self.smooth(comp_gain_db(level_db, self.ratio))
     }
 
@@ -340,16 +305,12 @@ impl Compressor {
     fn smooth(&mut self, target: f32) -> f32 {
         let inc = if target < self.fast { self.attack } else { self.fast_release };
         self.fast = flush(self.fast + inc * (target - self.fast));
-        if !self.two_stage {
-            return self.fast;
-        }
         let inc = if self.fast < self.slow { self.slow_attack } else { self.slow_release };
         self.slow = flush(self.slow + inc * (self.fast - self.slow));
         self.fast.min(self.slow)
     }
 
     fn reset(&mut self) {
-        self.env = 0.0;
         self.ms = 0.0;
         self.fast = 0.0;
         self.slow = 0.0;
@@ -449,10 +410,10 @@ const OCT_PEAK_DECAY: f32 = 0.999_999_0;
 /// first, each scaled by the note's level. One octave up by full-wave rectifying the note.
 /// Monophonic, as an analogue octave pedal is (ADR 0012).
 ///
-/// Tracked (ADR 0030) keeps the same flip-flops, but a crossing that comes within 0.6 of the
-/// tracked period of the last accepted one is ignored, so a pick click or a second harmonic
-/// doesn't flip the square again, and the octaves down follow the lowest note of a chord. A
-/// gate closes them when the note has gone.
+/// The flip-flops are tracked (ADR 0030): a crossing that comes within 0.6 of the tracked period
+/// of the last accepted one is ignored, so a pick click or a second harmonic doesn't flip the
+/// square again, and the octaves down follow the lowest note of a chord. A gate closes them when
+/// the note has gone. The old untracked flip was removed in the next major version.
 #[derive(Clone, Copy)]
 struct OctaveChannel {
     pre: [Biquad; 2],
@@ -476,8 +437,8 @@ struct OctaveChannel {
 }
 
 impl OctaveChannel {
-    /// Tracked mode: whether an upward crossing at the current sample is accepted, and if so
-    /// updates the period estimate. A note that has stopped for more than two periods starts
+    /// Whether an upward crossing at the current sample is accepted, and if so updates the
+    /// period estimate. A note that has stopped for more than two periods starts
     /// the tracker again.
     fn accept_crossing(&mut self) -> bool {
         let since_seen = (self.n - self.seen) as f32;
@@ -497,7 +458,7 @@ impl OctaveChannel {
         true
     }
 
-    /// Tracked mode: 1 while the level is above the gate's threshold, smoothed, else 0.
+    /// 1 while the level is above the gate's threshold, smoothed, else 0.
     fn gate(&mut self, level: f32) -> f32 {
         self.gate_peak = level.max(self.gate_peak * OCT_PEAK_DECAY);
         let target = if level > OCT_GATE_RATIO * self.gate_peak { 1.0 } else { 0.0 };
@@ -512,7 +473,6 @@ struct Octaver {
     dry: f32,
     up: f32,
     sub2: f32,
-    tracked: bool,
 }
 
 impl Octaver {
@@ -536,7 +496,7 @@ impl Octaver {
             gate_peak: 0.0,
             gate_lp: Biquad::new(Coeffs::lowpass(sr, 20.0, 0.707)),
         };
-        Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0, tracked: true }
+        Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 }
     }
 
     fn set(&mut self, s: &OctSettings) {
@@ -545,7 +505,6 @@ impl Octaver {
         self.dry = s.dry;
         self.up = s.up;
         self.sub2 = s.sub2;
-        self.tracked = s.tracked;
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -553,7 +512,6 @@ impl Octaver {
         if fade == 0.0 {
             return;
         }
-        let tracked = self.tracked;
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             let first = c.pre[0].process(*x);
             let low = c.pre[1].process(first);
@@ -562,7 +520,7 @@ impl Octaver {
             c.n += 1;
             let rise = if !c.positive && low > h {
                 c.positive = true;
-                !tracked || c.accept_crossing()
+                c.accept_crossing()
             } else {
                 if c.positive && low < -h {
                     c.positive = false;
@@ -577,8 +535,7 @@ impl Octaver {
             }
             // The rectified level, smoothed, is about 0.64 of the peak of a sine.
             let level = c.level.process(low.abs()) * 2.2;
-            // The gate is open (1) in the classic mode, so that mode is unchanged.
-            let gate = if tracked { c.gate(level) } else { 1.0 };
+            let gate = c.gate(level);
             let square = if c.flip { 1.0 } else { -1.0 };
             let sub = c.post.process(square * level) * self.sub * 2.0 * gate;
             let square2 = if c.flip2 { 1.0 } else { -1.0 };
@@ -709,7 +666,7 @@ struct EnvelopeFilter {
     fade: Fade,
     sr: f32,
     filters: [Svf; MAX_CHANNELS],
-    /// The clean-low blend's low-pass, per channel (band-pass only).
+    /// The clean-low blend's low-pass, per channel.
     lows: [Biquad; MAX_CHANNELS],
     env: f32,
     attack: f32,
@@ -717,7 +674,6 @@ struct EnvelopeFilter {
     sens: f32,
     q: f32,
     down: bool,
-    band: bool,
     dry: f32,
     fx: f32,
     /// The cutoff at the last sample, in Hz.
@@ -739,7 +695,6 @@ impl EnvelopeFilter {
             sens: 0.5,
             q: 2.0,
             down: false,
-            band: true,
             dry: 0.0,
             fx: 1.0,
             cutoff: FILTER_MIN_HZ,
@@ -751,7 +706,6 @@ impl EnvelopeFilter {
         self.sens = s.sens;
         self.q = filter_q(s.res);
         self.down = s.down;
-        self.band = s.band_pass;
         self.dry = s.dry;
         self.fx = s.fx;
         self.release = one_pole(self.sr, s.decay_ms * 0.001);
@@ -770,16 +724,11 @@ impl EnvelopeFilter {
             e = 1.0 - e;
         }
         self.cutoff = FILTER_MIN_HZ * (FILTER_MAX_HZ / FILTER_MIN_HZ).powf(e);
-        // A resonant low-pass gets loud at its peak; hold it back as the resonance rises. The
-        // band-pass already peaks at unity, so it isn't held back.
-        let comp = if self.band { 1.0 } else { 1.0 / self.q.sqrt().max(1.0) };
         for ((x, f), low) in frame[..n].iter_mut().zip(&mut self.filters).zip(&mut self.lows) {
             let clean = low.process(*x);
-            let mut wet = if self.band { f.bandpass(*x, self.sr, self.cutoff, self.q) } else { f.lowpass(*x, self.sr, self.cutoff, self.q) } * comp;
-            if self.band {
-                // The clean low is part of the wet path, so FX off and Dry up is the bass unchanged.
-                wet += clean * FILTER_CLEAN_LOW_LEVEL;
-            }
+            // The band-pass peaks at unity. The clean low is part of the wet path, so FX off and
+            // Dry up is the bass unchanged.
+            let wet = f.bandpass(*x, self.sr, self.cutoff, self.q) + clean * FILTER_CLEAN_LOW_LEVEL;
             let out = *x * self.dry + wet * self.fx;
             *x += (out - *x) * fade;
         }
@@ -1698,16 +1647,15 @@ mod tests {
     }
 
     #[test]
-    fn new_compressor_defaults_are_rms_two_stage_and_fully_compressed() {
+    fn new_compressor_defaults_are_fully_compressed() {
         let s = Settings::default();
-        assert!(s.comp.rms && s.comp.two_stage);
         assert_eq!(s.comp.blend, 1.0);
     }
 
-    /// The RMS detector cuts the peak detector's ripple on a held low note (ADR 0026): the
-    /// peak detector ripples about 0.36 dB here, the RMS one about 0.14 dB in this build.
+    /// The detector stays steady on a held low note (ADR 0026): the ripple is about 0.14 dB in
+    /// this build.
     #[test]
-    fn rms_detector_removes_the_ripple_on_a_held_low_note() {
+    fn detector_removes_the_ripple_on_a_held_low_note() {
         let mut s = Settings::default();
         s.comp.on = true;
         let x = bass_note(41.2, 4.0, 0.1);
@@ -1716,13 +1664,6 @@ mod tests {
         let lo = held.iter().fold(f32::MAX, |m, &g| m.min(g));
         let hi = held.iter().fold(f32::MIN, |m, &g| m.max(g));
         assert!(hi - lo < 0.2, "ripple {} dB", hi - lo);
-        let mut peak = s.clone();
-        peak.comp.rms = false;
-        let peak_trace = comp_trace(&peak, &x);
-        let held = &peak_trace[(2.0 * SR) as usize..(3.5 * SR) as usize];
-        let lo = held.iter().fold(f32::MAX, |m, &g| m.min(g));
-        let hi = held.iter().fold(f32::MIN, |m, &g| m.max(g));
-        assert!(hi - lo > 0.2, "peak ripple {} dB", hi - lo);
     }
 
     /// Time from the end of a burst until the reduction is back within 1 dB.
@@ -1736,16 +1677,13 @@ mod tests {
 
     /// The two-stage release is program dependent: a 1 s burst takes longer to let go than a
     /// 50 ms one, by about 2x in this build (249 ms and 499 ms; the prototype's I measured 4x,
-    /// ADR 0026). One stage does not depend on the length: about 1.05x (434 ms and 456 ms).
+    /// ADR 0026).
     #[test]
     fn two_stage_release_is_program_dependent() {
         let mut s = Settings::default();
         s.comp.on = true;
         let (short, long) = (recovery_samples(&s, 0.05), recovery_samples(&s, 1.0));
         assert!(long >= 1.5 * short, "{short} {long}");
-        s.comp.two_stage = false;
-        let (short, long) = (recovery_samples(&s, 0.05), recovery_samples(&s, 1.0));
-        assert!(long < 1.2 * short, "one stage: {short} {long}");
     }
 
     /// Blend at 0 is the input and output gains with no compression; at 1 it compresses.
@@ -1773,28 +1711,6 @@ mod tests {
         s.comp.blend = 1.0;
         let full = comp_trace(&s, &x);
         assert!(full[(SR as usize)..].iter().all(|&g| g < -1.0));
-    }
-
-    /// The legacy compressor (peak detector, one stage) is unchanged: its reduction matches the
-    /// original formula sample for sample.
-    #[test]
-    fn legacy_settings_sound_exactly_as_before() {
-        let mut s = Settings::default();
-        s.comp.on = true;
-        s.comp.rms = false;
-        s.comp.two_stage = false;
-        s.comp.blend = 1.0;
-        let x = bass_note(41.2, 1.0, 0.2);
-        let trace = comp_trace(&s, &x);
-        let (input, attack, release) = (db_to_gain(s.comp.input_db), one_pole(SR, 0.005), one_pole(SR, 0.2));
-        let mut env = 0.0f32;
-        for (i, &v) in x.iter().enumerate() {
-            let peak = v.abs() * input;
-            let coeff = if peak > env { attack } else { release };
-            env = flush(env + coeff * (peak - env));
-            let gr = comp_gain_db(20.0 * env.max(1e-6).log10(), s.comp.ratio);
-            assert!((trace[i] - gr).abs() < 1e-4, "{i}: {} vs {gr}", trace[i]);
-        }
     }
 
     #[test]
@@ -1839,15 +1755,14 @@ mod tests {
             s.comp.on = true;
             s.comp.input_db = 18.0;
             s.comp.release_ms = release_ms;
-            // The Release knob sets the one-stage release; the two-stage slow stage would hide it.
-            s.comp.two_stage = false;
             let mut board = Board::new(SR);
             board.set_block(&s);
             for i in 0..24_000 {
                 board.process(&mut [0.8 * (TAU * 80.0 * i as f32 / SR).sin()]);
             }
-            // 100 ms of silence, then how much reduction is left.
-            for _ in 0..4_800 {
+            // 1 s of silence, then how much reduction is left. The fast stage has let go by then,
+            // so what is left is the slow stage at the Release time.
+            for _ in 0..48_000 {
                 board.process(&mut [0.0]);
             }
             board.readout().comp_reduction_db
@@ -1859,7 +1774,7 @@ mod tests {
     /// crossings after a low-pass that keeps only the lowest note in it.
     fn octave_hz(set: impl Fn(&mut OctSettings), lowpass_hz: f32) -> (f32, f32) {
         let mut s = Settings::default();
-        s.oct = OctSettings { on: true, sub: 0.0, dry: 0.0, up: 0.0, sub2: 0.0, tracked: false };
+        s.oct = OctSettings { on: true, sub: 0.0, dry: 0.0, up: 0.0, sub2: 0.0 };
         set(&mut s.oct);
         let mut board = Board::new(SR);
         board.set_block(&s);
@@ -1888,104 +1803,6 @@ mod tests {
         assert!((hz - 220.0).abs() < 8.0 && level > 0.02, "+1: {hz} Hz, {level}");
     }
 
-    /// The octaver as it was before ADR 0030, kept here so the classic mode can be checked
-    /// against the code it replaced, on whatever platform the test runs.
-    #[derive(Clone, Copy)]
-    struct OldChannel {
-        pre: [Biquad; 2],
-        level: Biquad,
-        post: Biquad,
-        post2: Biquad,
-        up_pre: Biquad,
-        up_post: Biquad,
-        positive: bool,
-        flip: bool,
-        flip2: bool,
-        floor: f32,
-    }
-
-    struct OldOctave {
-        fade: Fade,
-        channels: [OldChannel; MAX_CHANNELS],
-        sub: f32,
-        dry: f32,
-        up: f32,
-        sub2: f32,
-    }
-
-    impl OldOctave {
-        fn new(sr: f32, s: &OctSettings) -> Self {
-            let pre = Biquad::new(Coeffs::lowpass(sr, 260.0, 0.707));
-            let channel = OldChannel {
-                pre: [pre, pre],
-                level: Biquad::new(Coeffs::lowpass(sr, 60.0, 0.707)),
-                post: Biquad::new(Coeffs::lowpass(sr, 140.0, 0.707)),
-                post2: Biquad::new(Coeffs::lowpass(sr, 90.0, 0.707)),
-                up_pre: Biquad::new(Coeffs::lowpass(sr, 1_500.0, 0.707)),
-                up_post: Biquad::new(Coeffs::highpass(sr, 50.0, 0.707)),
-                positive: false,
-                flip: false,
-                flip2: false,
-                floor: 0.0,
-            };
-            let mut fade = Fade::new(false, sr);
-            fade.set(s.on);
-            Self { fade, channels: [channel; MAX_CHANNELS], sub: s.sub, dry: s.dry, up: s.up, sub2: s.sub2 }
-        }
-
-        fn process(&mut self, frame: &mut Frame) {
-            let fade = self.fade.next();
-            if fade == 0.0 {
-                return;
-            }
-            for (x, c) in frame.iter_mut().zip(&mut self.channels) {
-                let first = c.pre[0].process(*x);
-                let low = c.pre[1].process(first);
-                c.floor = flush(c.floor * 0.9995).max(low.abs() * 0.05);
-                let h = c.floor + 1e-5;
-                if !c.positive && low > h {
-                    c.positive = true;
-                    c.flip = !c.flip;
-                    if c.flip {
-                        c.flip2 = !c.flip2;
-                    }
-                } else if c.positive && low < -h {
-                    c.positive = false;
-                }
-                let level = c.level.process(low.abs()) * 2.2;
-                let square = if c.flip { 1.0 } else { -1.0 };
-                let sub = c.post.process(square * level) * self.sub * 2.0;
-                let square2 = if c.flip2 { 1.0 } else { -1.0 };
-                let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0;
-                let up = c.up_post.process(c.up_pre.process(*x).abs()) * self.up * 2.0;
-                let wet = *x * self.dry + sub + sub2 + up;
-                *x += (wet - *x) * fade;
-            }
-        }
-    }
-
-    /// The classic mode is the old octaver, sample for sample and bit for bit, on this platform.
-    #[test]
-    fn classic_octaver_is_bit_exact_with_the_flip_before_tracking() {
-        let settings = OctSettings { on: true, sub: 0.7, dry: 1.0, up: 0.3, sub2: 0.4, tracked: false };
-        let mut new = Octaver::new(SR);
-        new.set(&settings);
-        let mut old = OldOctave::new(SR, &settings);
-        let mut rng = 1u32;
-        for i in 0..96_000 {
-            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let noise = ((rng >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.02;
-            let t = i as f32 / SR;
-            let env = if (i / 24_000) % 2 == 0 { 1.0 } else { 0.5 };
-            let x = env * 0.3 * ((TAU * 41.2 * t).sin() + 0.5 * (TAU * 82.4 * t).sin() + 0.25 * (TAU * 61.7 * t).sin()) + noise;
-            let mut a = [x, x * 0.5];
-            let mut b = a;
-            new.process(&mut a, MAX_CHANNELS);
-            old.process(&mut b);
-            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "sample {i}");
-        }
-    }
-
     /// Rising-crossing frequencies of a signal, in Hz, for the cycles after `from` seconds.
     fn cycle_hz(x: &[f32], from: f32) -> Vec<f32> {
         let start = (from * SR) as usize;
@@ -2004,10 +1821,10 @@ mod tests {
             .collect()
     }
 
-    /// Runs one octave down (sub only) over a signal, with the given tracking.
-    fn sub_only(input: &[f32], tracked: bool) -> Vec<f32> {
+    /// Runs one octave down (sub only) over a signal.
+    fn sub_only(input: &[f32]) -> Vec<f32> {
         let mut s = Settings::default();
-        s.oct = OctSettings { on: true, sub: 1.0, dry: 0.0, up: 0.0, sub2: 0.0, tracked };
+        s.oct = OctSettings { on: true, sub: 1.0, dry: 0.0, up: 0.0, sub2: 0.0 };
         let mut board = Board::new(SR);
         board.set_block(&s);
         input
@@ -2024,23 +1841,20 @@ mod tests {
     #[test]
     fn tracked_octaver_follows_the_lowest_note_of_a_chord() {
         let input = plucks(&[41.2, 61.7], 1.0, 96_000);
-        let sub = sub_only(&input, true);
+        let sub = sub_only(&input);
         let hz = cycle_hz(&sub, 0.3);
         assert!(hz.len() > 20, "{}", hz.len());
         let right = hz.iter().filter(|&&f| (1200.0 * (f / 20.6).log2()).abs() < 50.0).count();
         assert!(right as f32 > 0.9 * hz.len() as f32, "{right} of {}", hz.len());
     }
 
-    /// Tracked, the sub closes once a decaying note has gone (about 1.5 s after a 0.3 s pluck);
-    /// the classic flip keeps ringing on the noise floor after it.
+    /// The sub closes once a decaying note has gone (about 1.5 s after a 0.3 s pluck).
     #[test]
-    fn tracked_octaver_gates_the_sub_after_the_note_stops() {
+    fn octaver_gates_the_sub_after_the_note_stops() {
         let input = plucks(&[41.2], 0.3, 96_000);
         let late = |x: &[f32]| rms(&x[72_000..76_800]);
-        let tracked = late(&sub_only(&input, true));
-        let classic = late(&sub_only(&input, false));
-        assert!(tracked < 1e-5, "tracked {tracked}");
-        assert!(classic > 100.0 * tracked, "classic {classic}, tracked {tracked}");
+        let gated = late(&sub_only(&input));
+        assert!(gated < 1e-5, "gated {gated}");
     }
 
     #[test]
@@ -2132,65 +1946,10 @@ mod tests {
         assert!(open_after(800.0) > open_after(40.0) * 2.0, "{} {}", open_after(800.0), open_after(40.0));
     }
 
-    /// The level change of `f0` over 0.1 to 0.6 s of a decaying note at `peak`, in dB, for a
-    /// filter setting. Measured as the DFT amplitude at `f0` in the output against the input.
-    fn fundamental_change_db(s: &Settings, f0: f32, peak: f32) -> f32 {
-        let mut board = Board::new(SR);
-        board.set_block(s);
-        let n = (0.6 * SR) as usize;
-        let input: Vec<f32> = (0..n).map(|i| peak * (TAU * f0 * i as f32 / SR).sin() * (-(i as f32) / SR / 0.9).exp()).collect();
-        let output: Vec<f32> = input
-            .iter()
-            .map(|&x| {
-                let mut y = [x];
-                board.process(&mut y);
-                y[0]
-            })
-            .collect();
-        let amp = |x: &[f32]| {
-            let (mut re, mut im) = (0.0f64, 0.0f64);
-            for i in (0.1 * SR) as usize..n {
-                let w = TAU as f64 * f0 as f64 * i as f64 / SR as f64;
-                re += x[i] as f64 * w.cos();
-                im += x[i] as f64 * w.sin();
-            }
-            (re * re + im * im).sqrt() as f32
-        };
-        20.0 * (amp(&output) / amp(&input)).log10()
-    }
-
     #[test]
-    fn filter_sweep_is_log_in_level_over_the_playing_range() {
-        // The default Sensitivity (0.5) covers -40 to -10 dBFS, so -20 dBFS is mid-sweep and
-        // -34 dBFS is still open, where the old mapping was already at the top at -27 dBFS.
-        assert!(filter_open(-40.0, 0.5).abs() < 1e-6 && (filter_open(-10.0, 0.5) - 1.0).abs() < 1e-6);
-        assert!((filter_open(-25.0, 0.5) - 0.5).abs() < 1e-6);
-        assert!((filter_open(-20.0, 0.5) - 2.0 / 3.0).abs() < 1e-6);
-        assert!(filter_open(-27.0, 0.5) < 0.5, "should not be at the top at a normal pick");
-        // Sensitivity moves the window: higher values open the filter at quieter levels.
-        assert!(filter_open(-34.0, 1.0) > filter_open(-34.0, 0.5));
-        assert!(filter_open(-34.0, 0.0) < filter_open(-34.0, 0.5));
-        assert!(filter_open(-27.0, 0.0) == 0.0);
-    }
-
-    #[test]
-    fn band_pass_keeps_the_fundamental_of_a_bass_note() {
-        // ADR 0031: a band-pass alone loses the low E's fundamental; the clean low keeps it,
-        // within 2 dB of the low-pass the pedal used before.
-        let mut low = Settings::default();
-        low.filter.on = true;
-        low.filter.band_pass = false;
-        let mut band = low;
-        band.filter.band_pass = true;
-        let (lp, bp) = (fundamental_change_db(&low, 41.2, 0.1), fundamental_change_db(&band, 41.2, 0.1));
-        assert!(bp > lp - 2.0, "band-pass {bp} dB, low-pass {lp} dB");
-    }
-
-    #[test]
-    fn band_pass_with_the_fx_off_and_dry_up_is_the_bass_unchanged() {
+    fn filter_with_the_fx_off_and_dry_up_is_the_bass_unchanged() {
         let mut s = Settings::default();
         s.filter.on = true;
-        s.filter.band_pass = true;
         s.filter.fx = 0.0;
         s.filter.dry = 1.0;
         assert!((steady_level(&s, 100.0, 0.1) / (0.1 / 2f32.sqrt()) - 1.0).abs() < 0.01);

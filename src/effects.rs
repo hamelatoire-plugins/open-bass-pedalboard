@@ -868,8 +868,6 @@ pub struct PhaserSettings {
     pub depth: f32,
     pub feedback: f32,
     pub mix: f32,
-    /// The mild JFET stage (ADR 0033) rather than the ideal all-pass.
-    pub jfet: bool,
 }
 
 const PHASER_STAGES: usize = 4;
@@ -920,7 +918,7 @@ impl Phaser {
             lows: [[Biquad::new(Coeffs::lowpass(sr, PHASER_CROSSOVER_HZ, 0.707)); 2]; MAX_CHANNELS],
             highs: [[Biquad::new(Coeffs::highpass(sr, PHASER_CROSSOVER_HZ, 0.707)); 2]; MAX_CHANNELS],
             phase: 0.0,
-            s: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.5, feedback: 0.3, mix: 1.0, jfet: true },
+            s: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.5, feedback: 0.3, mix: 1.0 },
         }
     }
 
@@ -942,7 +940,6 @@ impl Phaser {
         // The JFET's saturation constants, once per frame (they depend on nothing per sample).
         let k_tb = (PHASER_JFET_DRIVE * PHASER_JFET_BIAS).tanh();
         let k_den = PHASER_JFET_DRIVE * (1.0 - k_tb * k_tb);
-        let jfet = self.s.jfet;
         for (c, x) in frame[..n].iter_mut().enumerate() {
             // The right channel's sweep runs a quarter cycle ahead.
             let lfo = 0.5 + 0.5 * ((self.phase + 0.25 * c as f32) * TAU).sin();
@@ -953,16 +950,15 @@ impl Phaser {
             let lows = self.lows[c][1].process(first);
             let first = self.highs[c][0].process(*x);
             let highs = self.highs[c][1].process(first);
-            // With the JFET stage the feedback is saturated too, which keeps the resonance bounded
-            // (ADR 0033): a loud note in the loop would otherwise run the stages out of their
-            // linear range and the peak would climb.
-            let fb = if jfet { (PHASER_JFET_FB * self.last[c]).tanh() / PHASER_JFET_FB } else { self.last[c] };
+            // The JFET stage saturates the feedback too, which keeps the resonance bounded (ADR
+            // 0033): a loud note in the loop would otherwise run the stages out of their linear
+            // range and the peak would climb.
+            let fb = (PHASER_JFET_FB * self.last[c]).tanh() / PHASER_JFET_FB;
             let mut y = highs + fb * self.s.feedback.clamp(0.0, 0.9);
             for z in &mut self.state[c] {
-                // A first-order all-pass as a trapezoidal integrator. Its response is the same
-                // as the bilinear all-pass y = a*x + z, and with the JFET stage the input to the
-                // integrator is saturated.
-                let input = if jfet { jfet_sat(y - *z, k_tb, k_den) } else { y - *z };
+                // A first-order all-pass as a trapezoidal integrator, with the JFET stage's
+                // saturated input (ADR 0033).
+                let input = jfet_sat(y - *z, k_tb, k_den);
                 let v = gg * input;
                 let lp = v + *z;
                 *z = flush(lp + v);
@@ -1172,16 +1168,16 @@ pub struct ReverbSettings {
     /// How much low end goes into the reverb: 0 is flat (20 Hz), 1 cuts below 500 Hz.
     pub low_cut: f32,
     pub mix: f32,
-    /// The network that makes the tail (ADR 0032).
-    pub engine: ReverbEngine,
     /// How far the wet level dips while the bass plays, 0 to 1. 0 is off (ADR 0032).
     pub duck: f32,
 }
 
-/// The reverb's networks. The variant ids are saved in sessions and presets: add new ones at the end.
+/// The reverb's network. The variant ids are saved in sessions and presets, so the old id stays
+/// readable; Dense is the only network (ADR 0032), and the Classic one was removed in the next
+/// major version.
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReverbEngine {
-    /// The Schroeder-Moorer network the board has always had: a metallic, unevenly dense tail.
+    /// Removed. Its id is kept only so old sessions load; the value is ignored.
     #[id = "classic"]
     #[name = "Classic"]
     Classic,
@@ -1199,55 +1195,6 @@ pub fn reverb_low_cut_hz(low_cut: f32) -> f32 {
 /// The time for the Dense tail to fall 60 dB at 1 kHz: 0.5 s at decay 0, 2 s at 0.5, 8 s at 1.
 pub fn dense_t60(decay: f32) -> f32 {
     0.5 * 16f32.powf(decay.clamp(0.0, 1.0))
-}
-
-/// How long the tail of `engine` at `decay` takes to fall 60 dB, for the editor's display.
-pub fn reverb_tail_seconds(engine: ReverbEngine, decay: f32) -> f32 {
-    match engine {
-        ReverbEngine::Dense => dense_t60(decay),
-        ReverbEngine::Classic => {
-            let feedback = 0.7 + decay.clamp(0.0, 1.0) * 0.28;
-            // Each pass round the longest comb (about 31 ms) loses this much: the time to -60 dB.
-            0.031 * (-60.0 / (20.0 * feedback.log10()))
-        }
-    }
-}
-
-/// The comb and allpass lengths of the classic Schroeder-Moorer reverb at 44.1 kHz.
-const COMBS: [usize; 4] = [1116, 1188, 1277, 1356];
-const ALLPASSES: [usize; 2] = [556, 441];
-/// The right channel's lines are this much longer, for a wide tail.
-const SPREAD: usize = 23;
-
-struct Comb {
-    buf: Vec<f32>,
-    pos: usize,
-    store: f32,
-}
-
-impl Comb {
-    fn process(&mut self, x: f32, feedback: f32, damp: f32) -> f32 {
-        let out = self.buf[self.pos];
-        self.store = flush(out * (1.0 - damp) + self.store * damp);
-        self.buf[self.pos] = flush(x + self.store * feedback);
-        self.pos = (self.pos + 1) % self.buf.len();
-        out
-    }
-}
-
-struct Allpass {
-    buf: Vec<f32>,
-    pos: usize,
-}
-
-impl Allpass {
-    fn process(&mut self, x: f32) -> f32 {
-        let delayed = self.buf[self.pos];
-        let out = delayed - x;
-        self.buf[self.pos] = flush(x + delayed * 0.5);
-        self.pos = (self.pos + 1) % self.buf.len();
-        out
-    }
 }
 
 /// The eight line lengths of the Dense network at 44.1 kHz (ADR 0032), 25 to 50 ms.
@@ -1388,13 +1335,8 @@ impl Dense {
 pub struct Reverb {
     pub(crate) fade: Fade,
     sr: f32,
-    combs: [Vec<Comb>; MAX_CHANNELS],
-    allpasses: [Vec<Allpass>; MAX_CHANNELS],
     dense: Dense,
-    engine: ReverbEngine,
     low_cut: Biquad,
-    feedback: f32,
-    damp: f32,
     mix: f32,
     /// Ducking: how far the wet dips with the bass, its envelope and the ballistics.
     duck: f32,
@@ -1405,18 +1347,11 @@ pub struct Reverb {
 
 impl Reverb {
     pub fn new(sr: f32) -> Self {
-        let scale = sr / 44_100.0;
-        let len = |l: usize, c: usize| (((l + SPREAD * c) as f32 * scale) as usize).max(4);
         Self {
             fade: Fade::new(false, sr),
             sr,
-            combs: std::array::from_fn(|c| COMBS.iter().map(|&l| Comb { buf: vec![0.0; len(l, c)], pos: 0, store: 0.0 }).collect()),
-            allpasses: std::array::from_fn(|c| ALLPASSES.iter().map(|&l| Allpass { buf: vec![0.0; len(l, c)], pos: 0 }).collect()),
-            low_cut: Biquad::new(Coeffs::PASS),
             dense: Dense::new(sr),
-            engine: ReverbEngine::Dense,
-            feedback: 0.84,
-            damp: 0.3,
+            low_cut: Biquad::new(Coeffs::PASS),
             mix: 0.3,
             duck: 0.0,
             duck_env: 0.0,
@@ -1427,9 +1362,6 @@ impl Reverb {
 
     pub fn set(&mut self, s: &ReverbSettings) {
         self.fade.set(s.on);
-        self.engine = s.engine;
-        self.feedback = 0.7 + s.decay.clamp(0.0, 1.0) * 0.28;
-        self.damp = 0.05 + (1.0 - s.tone.clamp(0.0, 1.0)) * 0.6;
         self.dense.set(dense_t60(s.decay), (1.0 - s.tone.clamp(0.0, 1.0)) * 0.8);
         self.mix = s.mix;
         self.duck = s.duck.clamp(0.0, 1.0);
@@ -1456,40 +1388,15 @@ impl Reverb {
         let dry = mono(frame, n);
         let duck = self.duck_gain(dry);
         let input = self.low_cut.process(dry);
-        let mut wet = [0f32; MAX_CHANNELS];
-        let gain = match self.engine {
-            ReverbEngine::Classic => {
-                for c in 0..n {
-                    let mut w: f32 = self.combs[c].iter_mut().map(|comb| comb.process(input * 0.03, self.feedback, self.damp)).sum();
-                    for ap in &mut self.allpasses[c] {
-                        w = ap.process(w);
-                    }
-                    wet[c] = w;
-                }
-                3.0
-            }
-            ReverbEngine::Dense => {
-                wet = self.dense.frame(input);
-                DENSE_OUT
-            }
-        };
+        let wet = self.dense.frame(input);
         for c in 0..n {
             let x = &mut frame[c];
-            let out = *x + wet[c] * self.mix * gain * duck;
+            let out = *x + wet[c] * self.mix * DENSE_OUT * duck;
             *x += (out - *x) * fade;
         }
     }
 
     pub fn reset(&mut self) {
-        for c in 0..MAX_CHANNELS {
-            for comb in &mut self.combs[c] {
-                comb.buf.fill(0.0);
-                comb.store = 0.0;
-            }
-            for ap in &mut self.allpasses[c] {
-                ap.buf.fill(0.0);
-            }
-        }
         self.dense.reset();
         self.duck_env = 0.0;
         self.low_cut.reset();
@@ -1979,9 +1886,9 @@ mod tests {
     }
 
     /// The steady-state gain in dB at `hz` with the LFO held at its middle (rate 0).
-    fn phaser_gain_db(hz: f32, jfet: bool, depth: f32, amp: f32) -> f32 {
+    fn phaser_gain_db(hz: f32, depth: f32, amp: f32) -> f32 {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth, feedback: 0.0, mix: 1.0, jfet });
+        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth, feedback: 0.0, mix: 1.0 });
         let out = run(38_400, |i| sine(i, hz, amp), |f| ph.process(f, 1));
         20.0 * (tone(&out[14_400..], hz) / amp).max(1e-9).log10()
     }
@@ -2076,46 +1983,32 @@ mod tests {
 
     #[test]
     fn phaser_leaves_the_low_end_alone() {
-        for jfet in [false, true] {
-            let mut ph = Phaser::new(SR);
-            ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet });
-            let out = run(48_000, |i| sine(i, 41.2, 0.3), |f| ph.process(f, 1));
-            let level: Vec<f32> = out[4_800..].chunks(4_800).map(rms).collect();
-            let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
-            // A low E barely moves as the phaser sweeps.
-            assert!(hi < lo * 1.15, "jfet {jfet}: {lo} {hi}");
-        }
+        let mut ph = Phaser::new(SR);
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
+        let out = run(48_000, |i| sine(i, 41.2, 0.3), |f| ph.process(f, 1));
+        let level: Vec<f32> = out[4_800..].chunks(4_800).map(rms).collect();
+        let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+        // A low E barely moves as the phaser sweeps.
+        assert!(hi < lo * 1.15, "{lo} {hi}");
     }
 
     #[test]
-    fn ideal_phaser_notches_at_the_validated_frequencies() {
-        // At the LFO's middle, with Depth 0.5 and mix 1, the four stages notch at 187.6 and
-        // 1049.5 Hz (ADR 0033's measured positions; the ideal stage is the same all-pass).
-        for hz in [187.6, 1_049.5] {
-            let gain = phaser_gain_db(hz, false, 0.5, 0.1);
-            assert!(gain < -15.0, "{hz} Hz: {gain} dB");
-        }
-    }
-
-    #[test]
-    fn phaser_keeps_the_bass_fundamentals_with_either_stage() {
+    fn phaser_keeps_the_bass_fundamentals() {
         // The E and its octave pass at about unity (ADR 0033: within a couple of dB at every
         // LFO position); the crossover at 120 Hz keeps the lows out of the sweep.
-        for jfet in [false, true] {
-            for hz in [41.2, 82.4] {
-                let gain = phaser_gain_db(hz, jfet, 0.5, 0.1);
-                assert!(gain.abs() < 2.0, "jfet {jfet} at {hz} Hz: {gain} dB");
-            }
+        for hz in [41.2, 82.4] {
+            let gain = phaser_gain_db(hz, 0.5, 0.1);
+            assert!(gain.abs() < 2.0, "{hz} Hz: {gain} dB");
         }
     }
 
     #[test]
-    fn jfet_stage_adds_mild_odd_harmonics_at_bass_levels() {
+    fn phaser_stage_adds_mild_odd_harmonics_at_bass_levels() {
         // A 165 Hz note at -12 dBFS. ADR 0033 measured H2 near -25 dBc and H3 near -47 dBc,
         // where the ideal stage adds almost nothing.
         let (amp, hz) = (0.25, 165.0);
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth: 0.5, feedback: 0.0, mix: 1.0, jfet: true });
+        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth: 0.5, feedback: 0.0, mix: 1.0 });
         let out = run(38_400, |i| sine(i, hz, amp), |f| ph.process(f, 1));
         let body = &out[14_400..];
         let fund = tone(body, hz);
@@ -2126,9 +2019,9 @@ mod tests {
     }
 
     #[test]
-    fn jfet_stage_stays_bounded_at_full_resonance() {
+    fn phaser_stays_bounded_at_full_resonance() {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet: true });
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
         let out = run(48_000, |i| sine(i, 165.0, 0.3), |f| ph.process(f, 1));
         // Without the saturated feedback this peaked near 8 (a 0.3 note in, a 9 dB jump out).
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 1.5), "{}", out.iter().fold(0.0f32, |a, v| a.max(v.abs())));
@@ -2259,7 +2152,7 @@ mod tests {
     #[test]
     fn phaser_and_flanger_change_the_sound_and_stay_bounded() {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet: false });
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
         let out = run(48_000, |i| sine(i, 440.0, 0.3), |f| ph.process(f, 1));
         let level: Vec<f32> = out.chunks(2_400).map(rms).collect();
         let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
@@ -2362,15 +2255,13 @@ mod tests {
 
     #[test]
     fn reverb_has_a_tail_that_dies_away() {
-        for engine in [ReverbEngine::Classic, ReverbEngine::Dense] {
-            let mut rv = Reverb::new(SR);
-            rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, engine, duck: 0.0 });
-            let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
-            let tail = rms(&out[9_600..19_200]);
-            assert!(tail > 1e-3, "{engine:?} {tail}");
-            assert!(rms(&out[86_000..]) < tail * 0.1, "{engine:?}");
-            assert!(out.iter().all(|v| v.is_finite()));
-        }
+        let mut rv = Reverb::new(SR);
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, duck: 0.0 });
+        let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
+        let tail = rms(&out[9_600..19_200]);
+        assert!(tail > 1e-3, "{tail}");
+        assert!(rms(&out[86_000..]) < tail * 0.1);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -2438,30 +2329,16 @@ mod tests {
     #[test]
     fn dense_stays_bounded_and_decays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 0.0 });
+        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, duck: 0.0 });
         let out = run(6 * 44_100, |i| if i < 4_800 { sine(i, 41.2, 0.9) } else { 0.0 }, |f| rv.process(f, 2));
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 10.0));
         assert!(rms(&out[5 * 44_100..]) < 1e-2);
     }
 
-    /// Wet energy of each network for the same burst, at a full mix.
-    fn wet_energy(engine: ReverbEngine) -> f32 {
-        let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine, duck: 0.0 });
-        let out = run(4 * SR as usize, |i| if i < 24_000 { sine(i, 110.0, 0.3) } else { 0.0 }, |f| rv.process(f, 1));
-        out.iter().map(|v| v * v).sum()
-    }
-
-    #[test]
-    fn dense_is_about_as_loud_as_classic() {
-        let ratio = (wet_energy(ReverbEngine::Dense) / wet_energy(ReverbEngine::Classic)).sqrt();
-        assert!((0.5..=2.0).contains(&ratio), "{ratio}");
-    }
-
     #[test]
     fn ducking_pulls_the_wet_down_while_the_bass_plays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 1.0 });
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, duck: 1.0 });
         for _ in 0..4_800 {
             rv.duck_gain(0.5);
         }

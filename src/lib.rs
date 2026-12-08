@@ -163,7 +163,8 @@ impl MainsParam {
     }
 }
 
-/// The envelope filter's mode (ADR 0031). The variant ids are saved in sessions; add new ones at the end.
+/// The envelope filter's old mode (ADR 0031). Its ids are saved in old sessions and ignored (removed in the
+/// next major version).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterModeParam {
     #[id = "band_pass"]
@@ -215,17 +216,22 @@ pub struct CompParams {
     /// took its place (ADR 0011).
     #[id = "sustain"]
     pub legacy_sustain: FloatParam,
-    /// The detector: Peak is the legacy one (ADR 0026). The default is RMS.
+    /// The detector choice from before ADR 0026. Hidden and unused: the RMS detector is the only
+    /// one now. Kept so old sessions load.
     #[id = "detect"]
-    pub detect: EnumParam<CompDetectParam>,
-    /// The release: 1 stage is the legacy one. The default is 2 stages (ADR 0026).
+    pub legacy_detect: EnumParam<CompDetectParam>,
+    /// The release choice from before ADR 0026. Hidden and unused: the two-stage release is the
+    /// only one now. Kept so old sessions load.
     #[id = "release_mode"]
-    pub release_mode: EnumParam<CompReleaseParam>,
+    pub legacy_release_mode: EnumParam<CompReleaseParam>,
     /// Blend: how much of the compressed signal is mixed with the input (ADR 0026).
     #[id = "blend"]
     pub blend: FloatParam,
 }
 
+/// The compressor's old detector and release choices (ADR 0026). Their ids are saved in old sessions,
+/// so they stay readable; the values are ignored, and the RMS detector and two-stage release are
+/// the only ones (removed in the next major version).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompDetectParam {
     #[id = "peak"]
@@ -246,7 +252,8 @@ pub enum CompReleaseParam {
     Two,
 }
 
-/// The octaver's tracking (ADR 0030). The variant ids are saved in sessions.
+/// The octaver's old tracking choice (ADR 0030). The ids are saved in old sessions and ignored: the
+/// tracked octaver is the only one (removed in the next major version).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OctTrackParam {
     #[id = "classic"]
@@ -271,9 +278,9 @@ pub struct OctParams {
     pub sub: FloatParam,
     #[id = "sub2"]
     pub sub2: FloatParam,
-    /// Classic is the flip as before ADR 0030; Tracked locks out double crossings and gates.
+    /// The tracking choice from before ADR 0030. Hidden and unused: the octaver is always tracked.
     #[id = "track"]
-    pub track: EnumParam<OctTrackParam>,
+    pub legacy_track: EnumParam<OctTrackParam>,
 }
 
 #[derive(Params)]
@@ -324,9 +331,10 @@ pub struct FilterParams {
     pub fx: FloatParam,
     #[id = "decay"]
     pub decay: FloatParam,
-    /// Band-pass with the clean low (the default) or the low-pass (ADR 0031). A new id.
+    /// The envelope filter's old mode (ADR 0031). Hidden and unused: the band-pass with the clean
+    /// low is the only one now. Kept so old sessions load.
     #[id = "mode"]
-    pub mode: EnumParam<FilterModeParam>,
+    pub legacy_mode: EnumParam<FilterModeParam>,
     /// v0.1.0's Range and Mix, kept so old sessions load. Hidden and unused (ADR 0015).
     #[id = "range"]
     pub legacy_range: FloatParam,
@@ -406,8 +414,8 @@ pub struct TunerParams {
     pub mute: BoolParam,
 }
 
-/// The phaser's stage character (ADR 0033): the JFET stage is the default. Its ids are saved
-/// in sessions, so add new ones at the end.
+/// The phaser's old stage character (ADR 0033). Its ids are saved in old sessions and ignored: the
+/// JFET stage is the only one now (removed in the next major version).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhaserCharacter {
     #[id = "jfet"]
@@ -431,8 +439,9 @@ pub struct PhaserParams {
     pub feedback: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    /// The old stage character, hidden and unused (ADR 0033).
     #[id = "character"]
-    pub character: EnumParam<PhaserCharacter>,
+    pub legacy_character: EnumParam<PhaserCharacter>,
 }
 
 /// The synth's voices (ADR 0018). The variant ids are saved in sessions; add new ones at the
@@ -582,8 +591,9 @@ pub struct ReverbParams {
     pub low_cut: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    /// The old network (ADR 0032), hidden and unused: Dense is the only one now.
     #[id = "engine"]
-    pub engine: EnumParam<effects::ReverbEngine>,
+    pub legacy_engine: EnumParam<effects::ReverbEngine>,
     #[id = "duck"]
     pub duck: FloatParam,
 }
@@ -847,8 +857,8 @@ impl Default for BassPedalboardParams {
                 ratio: EnumParam::new("Ratio", RatioParam::Four),
                 output: db_param("Comp output", d.comp.output_db, -12.0, 24.0),
                 legacy_sustain: percent("Sustain (v0.1.0)", 0.5).hide(),
-                detect: EnumParam::new("Detector", if d.comp.rms { CompDetectParam::Rms } else { CompDetectParam::Peak }),
-                release_mode: EnumParam::new("Release mode", if d.comp.two_stage { CompReleaseParam::Two } else { CompReleaseParam::Single }),
+                legacy_detect: EnumParam::new("Detector (v1)", CompDetectParam::Rms).hide(),
+                legacy_release_mode: EnumParam::new("Release mode (v1)", CompReleaseParam::Two).hide(),
                 blend: percent("Comp blend", d.comp.blend),
             },
             oct: OctParams {
@@ -857,7 +867,7 @@ impl Default for BassPedalboardParams {
                 up: percent("+1 octave level", d.oct.up),
                 sub: percent("-1 octave level", d.oct.sub),
                 sub2: percent("-2 octave level", d.oct.sub2),
-                track: EnumParam::new("Tracking", if d.oct.tracked { OctTrackParam::Tracked } else { OctTrackParam::Classic }),
+                legacy_track: EnumParam::new("Tracking (v1)", OctTrackParam::Tracked).hide(),
             },
             drive: DriveParams {
                 on: BoolParam::new("Overdrive", d.drive.on),
@@ -881,7 +891,7 @@ impl Default for BassPedalboardParams {
                 dry: percent("Filter dry", d.filter.dry),
                 fx: percent("Filter FX", d.filter.fx),
                 decay: time_param("Decay", d.filter.decay_ms, 20.0, 1_000.0),
-                mode: EnumParam::new("Filter mode", if d.filter.band_pass { FilterModeParam::BandPass } else { FilterModeParam::LowPass }),
+                legacy_mode: EnumParam::new("Filter mode (v1)", FilterModeParam::BandPass).hide(),
                 legacy_range: percent("Range (v0.1.0)", 0.5).hide(),
                 legacy_mix: percent("Filter mix (v0.1.0)", 0.8).hide(),
             },
@@ -961,7 +971,7 @@ impl Default for BassPedalboardParams {
                 depth: percent("Phaser depth", d.phaser.depth),
                 feedback: percent("Phaser resonance", d.phaser.feedback),
                 mix: percent("Phaser mix", d.phaser.mix),
-                character: EnumParam::new("Phaser character", if d.phaser.jfet { PhaserCharacter::Jfet } else { PhaserCharacter::Ideal }),
+                legacy_character: EnumParam::new("Phaser character (v1)", PhaserCharacter::Jfet).hide(),
             },
             flanger: FlangerParams {
                 on: BoolParam::new("Flanger", d.flanger.on),
@@ -990,7 +1000,7 @@ impl Default for BassPedalboardParams {
                 low_cut: FloatParam::new("Reverb low cut", d.reverb.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v)))),
                 mix: percent("Reverb mix", d.reverb.mix),
-                engine: EnumParam::new("Reverb network", d.reverb.engine),
+                legacy_engine: EnumParam::new("Reverb network (v1)", effects::ReverbEngine::Dense).hide(),
                 duck: percent("Reverb duck", d.reverb.duck),
             },
             wah: WahParams {
@@ -1114,8 +1124,6 @@ impl BassPedalboardParams {
                 release_ms: self.comp.release.value(),
                 ratio: self.comp.ratio.value().ratio(),
                 output_db: self.comp.output.value(),
-                rms: self.comp.detect.value() == CompDetectParam::Rms,
-                two_stage: self.comp.release_mode.value() == CompReleaseParam::Two,
                 blend: self.comp.blend.value(),
             },
             oct: OctSettings {
@@ -1124,7 +1132,6 @@ impl BassPedalboardParams {
                 dry: self.oct.dry.value(),
                 up: self.oct.up.value(),
                 sub2: self.oct.sub2.value(),
-                tracked: self.oct.track.value() == OctTrackParam::Tracked,
             },
             drive: DriveSettings {
                 on: self.drive.on.value(),
@@ -1147,7 +1154,6 @@ impl BassPedalboardParams {
                 dry: self.filter.dry.value(),
                 fx: self.filter.fx.value(),
                 decay_ms: self.filter.decay.value(),
-                band_pass: self.filter.mode.value() == FilterModeParam::BandPass,
             },
             chorus: ChorusSettings {
                 on: self.chorus.on.value(),
@@ -1194,7 +1200,6 @@ impl BassPedalboardParams {
                 depth: self.phaser.depth.value(),
                 feedback: self.phaser.feedback.value(),
                 mix: self.phaser.mix.value(),
-                jfet: self.phaser.character.value() == PhaserCharacter::Jfet,
             },
             flanger: FlangerSettings {
                 on: self.flanger.on.value(),
@@ -1218,7 +1223,6 @@ impl BassPedalboardParams {
                 tone: self.reverb.tone.value(),
                 low_cut: self.reverb.low_cut.value(),
                 mix: self.reverb.mix.value(),
-                engine: self.reverb.engine.value(),
                 duck: self.reverb.duck.value(),
             },
             wah: WahSettings {
@@ -1484,7 +1488,7 @@ mod tests {
     fn the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden() {
         let params = BassPedalboardParams::default();
         let map = params.param_map();
-        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain", "drive_tone", "filter_range", "filter_mix"] {
+        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain", "drive_tone", "filter_range", "filter_mix", "comp_detect", "comp_release_mode", "oct_track", "filter_mode", "phaser_character", "reverb_engine"] {
             let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
             assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
         }
