@@ -31,10 +31,6 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
-// Wah research prototype (ADR 0037): test-only, not part of the plugin.
-#[cfg(test)]
-mod wah_research;
-
 #[cfg(test)]
 mod cab_sim_research;
 
@@ -498,6 +494,18 @@ pub struct ReverbParams {
     pub duck: FloatParam,
 }
 
+/// The wah's ranges (ADR 0037). The variant ids are saved in sessions; add new ones at the end,
+/// in the same order as `effects::WAH_RANGES`.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WahRange {
+    #[id = "bass"]
+    #[name = "Bass"]
+    Bass,
+    #[id = "guitar"]
+    #[name = "Guitar"]
+    Guitar,
+}
+
 #[derive(Params)]
 pub struct WahParams {
     #[id = "on"]
@@ -508,6 +516,12 @@ pub struct WahParams {
     pub q: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    #[id = "range"]
+    pub range: EnumParam<WahRange>,
+    #[id = "lows"]
+    pub lows: FloatParam,
+    #[id = "q_follow"]
+    pub q_follow: FloatParam,
 }
 
 #[derive(Params)]
@@ -833,6 +847,9 @@ impl Default for BassPedalboardParams {
                 position: percent("Wah position", d.wah.position).with_smoother(SmoothingStyle::None),
                 q: percent("Wah Q", d.wah.q),
                 mix: percent("Wah mix", d.wah.mix),
+                range: EnumParam::new("Wah range", if d.wah.range == 0 { WahRange::Bass } else { WahRange::Guitar }),
+                lows: percent("Wah lows", d.wah.lows),
+                q_follow: percent("Wah Q follow", d.wah.q_follow),
             },
             freeze: FreezeParams {
                 on: BoolParam::new("Freeze", d.freeze.on),
@@ -1040,7 +1057,15 @@ impl BassPedalboardParams {
                 engine: self.reverb.engine.value(),
                 duck: self.reverb.duck.value(),
             },
-            wah: WahSettings { on: self.wah.on.value(), position: self.wah.position.value(), q: self.wah.q.value(), mix: self.wah.mix.value() },
+            wah: WahSettings {
+                on: self.wah.on.value(),
+                position: self.wah.position.value(),
+                q: self.wah.q.value(),
+                mix: self.wah.mix.value(),
+                range: self.wah.range.value() as usize,
+                lows: self.wah.lows.value(),
+                q_follow: self.wah.q_follow.value(),
+            },
             freeze: FreezeSettings {
                 on: self.freeze.on.value(),
                 level: self.freeze.level.value(),
