@@ -18,6 +18,9 @@ pub mod convolver;
 pub mod engine;
 pub mod ir;
 pub mod loading;
+// Graphic EQ research prototype (ADR 0043): test-only, not part of the plugin.
+#[cfg(test)]
+mod eq_research;
 pub mod nam;
 pub mod resample;
 pub mod chain;
