@@ -89,8 +89,8 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Utility
 
-- **Graphic EQ:** seven bands at 50, 120, 400, 500, 800 Hz, 4.5 and 10 kHz, each ±15 dB, and a Level slider.
-  The response is drawn behind the sliders ([ADR 0010](docs/adr/0010-seven-band-graphic-eq.md)).
+- **Graphic EQ:** seven bands at 40, 100, 250, 630 Hz, 1.6k, 4k and 10 kHz, each ±15 dB, and a Level slider.
+  The bands are pre-warped so each slider reads its own level, and the summed response is drawn behind the sliders ([ADR 0010](docs/adr/0010-seven-band-graphic-eq.md), [ADR 0043](docs/adr/0043-graphic-eq-bass-research.md)).
 
 ### Amp and cab
 

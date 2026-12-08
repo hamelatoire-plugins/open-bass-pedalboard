@@ -946,33 +946,74 @@ impl Delay {
 
 // ------------------------------------------------------------------------- EQ
 
-/// A seven-band graphic EQ at the frequencies that matter on a bass (ADR 0010).
+/// A seven-band graphic EQ with its centres at the frequencies that matter on a bass (ADR 0010,
+/// moved to these centres by ADR 0043).
 pub const EQ_BANDS: usize = 7;
-pub const EQ_BANDS_HZ: [f32; EQ_BANDS] = [50.0, 120.0, 400.0, 500.0, 800.0, 4_500.0, 10_000.0];
+pub const EQ_BANDS_HZ: [f32; EQ_BANDS] = [40.0, 100.0, 250.0, 630.0, 1_600.0, 4_000.0, 10_000.0];
 pub const EQ_RANGE_DB: f32 = 15.0;
 /// Every band has the same width, a bit over an octave at the half-gain points.
 pub const EQ_Q: f32 = 1.4;
+/// The most a band's filter is driven to when the pre-warp solves for the sliders (ADR 0043).
+/// The sliders stay at ±15 dB; the filters need more to make the summed response land on them.
+pub const EQ_PREWARP_LIMIT_DB: f32 = 2.0 * EQ_RANGE_DB;
+const EQ_PREWARP_SWEEPS: usize = 24;
 
 /// The filter for band `i` at `gain_db`.
 pub fn eq_band(sample_rate: f32, i: usize, gain_db: f32) -> Coeffs {
     Coeffs::peaking(sample_rate, EQ_BANDS_HZ[i], EQ_Q, gain_db)
 }
 
+/// The gain each band's filter runs at, for the slider gains `sliders` (ADR 0043). The bands
+/// overlap, so a slider alone would read less or more than it says at its own centre; this
+/// solves (Gauss-Seidel) for the filter gains that make the summed response at each centre
+/// equal its slider. The editor draws the same response, from the same gains.
+pub fn eq_prewarp(sample_rate: f32, sliders: &[f32; EQ_BANDS]) -> [f32; EQ_BANDS] {
+    let mut gains = *sliders;
+    let mut coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sample_rate, i, gains[i]));
+    for _ in 0..EQ_PREWARP_SWEEPS {
+        let mut worst = 0.0f32;
+        for i in 0..EQ_BANDS {
+            let at: f32 = coeffs.iter().map(|c| c.magnitude_db(sample_rate, EQ_BANDS_HZ[i])).sum();
+            let err = sliders[i] - at;
+            worst = worst.max(err.abs());
+            gains[i] = (gains[i] + err).clamp(-EQ_PREWARP_LIMIT_DB, EQ_PREWARP_LIMIT_DB);
+            coeffs[i] = eq_band(sample_rate, i, gains[i]);
+        }
+        if worst < 0.01 {
+            break;
+        }
+    }
+    gains
+}
+
 struct Eq {
     fade: Fade,
     bands: [[Biquad; EQ_BANDS]; MAX_CHANNELS],
     level: f32,
+    /// The rate and slider gains the filters were last set for. The pre-warp is solved only when
+    /// one of them moves, not every block.
+    set_for: Option<(f32, [f32; EQ_BANDS])>,
 }
 
 impl Eq {
     fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), bands: [[Biquad::new(Coeffs::PASS); EQ_BANDS]; MAX_CHANNELS], level: 1.0 }
+        Self {
+            fade: Fade::new(false, sr),
+            bands: [[Biquad::new(Coeffs::PASS); EQ_BANDS]; MAX_CHANNELS],
+            level: 1.0,
+            set_for: None,
+        }
     }
 
     fn set(&mut self, sr: f32, s: &EqSettings) {
         self.fade.set(s.on);
         self.level = db_to_gain(s.level_db);
-        let coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sr, i, s.bands_db[i]));
+        if self.set_for == Some((sr, s.bands_db)) {
+            return;
+        }
+        self.set_for = Some((sr, s.bands_db));
+        let gains = eq_prewarp(sr, &s.bands_db);
+        let coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sr, i, gains[i]));
         for channel in &mut self.bands {
             for (b, c) in channel.iter_mut().zip(coeffs) {
                 b.set(c);
@@ -2527,14 +2568,60 @@ mod tests {
         s.eq.on = true;
         s.eq.bands_db[0] = -15.0;
         s.eq.level_db = 6.0;
-        assert!((eq_gain_at(&s, 50.0) - (-15.0 + 6.0)).abs() < 0.3);
+        assert!((eq_gain_at(&s, EQ_BANDS_HZ[0]) - (-15.0 + 6.0)).abs() < 0.3);
         assert!((eq_gain_at(&s, 2_000.0) - 6.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn the_summed_response_lands_on_each_slider_at_its_centre() {
+        // ADR 0043: for random slider sets, the summed response at each centre reads its slider.
+        let mut seed = 0x5EED_0043u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as f32 / (1u64 << 31) as f32
+        };
+        for _ in 0..40 {
+            let sliders: [f32; EQ_BANDS] = std::array::from_fn(|_| (next() * 2.0 - 1.0) * EQ_RANGE_DB);
+            let gains = eq_prewarp(SR, &sliders);
+            assert!(gains.iter().all(|g| g.abs() <= EQ_PREWARP_LIMIT_DB + 1e-3), "{gains:?}");
+            for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
+                let at: f32 = (0..EQ_BANDS).map(|j| eq_band(SR, j, gains[j]).magnitude_db(SR, hz)).sum();
+                assert!((at - sliders[i]).abs() < 0.1, "band {hz} Hz reads {at} for {}", sliders[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_boost_stays_bounded() {
+        // Every slider at +15 and at -15: the summed response over the audible range.
+        for sign in [1.0f32, -1.0] {
+            let gains = eq_prewarp(SR, &[sign * EQ_RANGE_DB; EQ_BANDS]);
+            let peak = (0..=400)
+                .map(|k| 20.0 * 1000f32.powf(k as f32 / 400.0))
+                .map(|f| (0..EQ_BANDS).map(|j| eq_band(SR, j, gains[j]).magnitude_db(SR, f)).sum::<f32>())
+                .fold(0.0f32, |m, v| m.max(v * sign));
+            assert!(peak < 30.0, "{sign}: {peak} dB");
+        }
+    }
+
+    #[test]
+    fn a_flat_eq_that_is_on_is_a_bit_exact_bypass() {
+        let mut s = Settings::default();
+        s.eq.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for i in 0..4_800 {
+            let x = 0.3 * (TAU * 97.0 * i as f32 / SR).sin();
+            let mut frame = [x];
+            board.process(&mut frame);
+            assert_eq!(frame[0].to_bits(), x.to_bits(), "sample {i}");
+        }
     }
 
     #[test]
     fn the_order_changes_the_sound() {
         use crate::chain::moved;
-        // Drive into the EQ's deep cut at 50 Hz isn't the same as the cut into the drive.
+        // Drive into the EQ's deep cut at 40 Hz isn't the same as the cut into the drive.
         let mut s = Settings::default();
         s.drive.on = true;
         s.drive.drive = 0.8;

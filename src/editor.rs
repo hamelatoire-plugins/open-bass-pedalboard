@@ -7,7 +7,7 @@ use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
 use crate::preset_menu::BoardPresets;
 use crate::pedals::{
-    comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
+    comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
 use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
@@ -1620,8 +1620,11 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
         painter.line_segment([Pos2::new(panel.left() + scale_w, y), Pos2::new(column_x(EQ_BANDS - 1) + column_w * 0.5, y)], Stroke::new(1.0, if db == 0.0 { GRID } else { Color32::from_gray(30) }));
     }
 
-    // The response, drawn so it passes over each band's slider at that band's frequency.
-    let bands: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(DISPLAY_RATE, i, p.eq.bands()[i].value()));
+    // The summed response the engine runs: the pre-warped band gains (ADR 0043), so the curve
+    // passes over each slider at that band's frequency.
+    let sliders = p.eq.bands().map(|b| b.value());
+    let gains = eq_prewarp(DISPLAY_RATE, &sliders);
+    let bands: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(DISPLAY_RATE, i, gains[i]));
     let level = p.eq.level.value();
     let logs: Vec<f32> = EQ_BANDS_HZ.iter().map(|f| f.ln()).collect();
     let x_of_freq = |f: f32| {
@@ -1640,7 +1643,7 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
         .collect();
     painter.add(Path::line(curve, Stroke::new(2.0, color.gamma_multiply(0.75))));
 
-    const NAMES: [&str; EQ_BANDS] = ["50", "120", "400", "500", "800", "4.5k", "10k"];
+    const NAMES: [&str; EQ_BANDS] = ["40", "100", "250", "630", "1.6k", "4k", "10k"];
     let mut sliders: Vec<(&FloatParam, &str, String)> =
         p.eq.bands().into_iter().zip(NAMES).map(|(b, n)| (b, n, format!("{n} Hz"))).collect();
     sliders.push((&p.eq.level, if narrow { "LVL" } else { "LEVEL" }, "The level after the EQ".to_owned()));
