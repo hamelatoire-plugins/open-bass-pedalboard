@@ -14,8 +14,6 @@ pub mod auto_gain;
 mod reverb_research;
 pub mod convolver;
 pub mod engine;
-#[cfg(test)]
-mod gate_lab;
 pub mod ir;
 pub mod loading;
 pub mod nam;
@@ -48,7 +46,7 @@ mod cab_sim_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
-    BitcrusherSettings, FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
+    BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB,
     MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ,
 };
@@ -132,6 +130,30 @@ fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_smoother(SmoothingStyle::Linear(30.0))
         .with_step_size(0.1)
         .with_unit(" dB")
+}
+
+/// The mains hum the noise gate's detector can ignore (ADR 0039). The ids are saved: keep them.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainsParam {
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    #[id = "50"]
+    #[name = "50 Hz"]
+    Fifty,
+    #[id = "60"]
+    #[name = "60 Hz"]
+    Sixty,
+}
+
+impl MainsParam {
+    fn gate_mains(self) -> GateMains {
+        match self {
+            MainsParam::Off => GateMains::Off,
+            MainsParam::Fifty => GateMains::Fifty,
+            MainsParam::Sixty => GateMains::Sixty,
+        }
+    }
 }
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +415,12 @@ pub struct GateParams {
     pub threshold: FloatParam,
     #[id = "release"]
     pub release: FloatParam,
+    #[id = "range"]
+    pub range: FloatParam,
+    #[id = "hold"]
+    pub hold: FloatParam,
+    #[id = "mains"]
+    pub mains: EnumParam<MainsParam>,
 }
 
 /// The parameters every sweeping modulation effect has.
@@ -721,6 +749,9 @@ impl Default for BassPedalboardParams {
                 on: BoolParam::new("Noise gate", d.gate.on),
                 threshold: db_param("Gate threshold", d.gate.threshold_db, -90.0, -20.0).with_step_size(1.0),
                 release: time_param("Gate release", d.gate.release_ms, 10.0, 500.0),
+                range: db_param("Gate range", d.gate.range_db, GATE_SILENCE_DB, 0.0).with_step_size(1.0),
+                hold: time_param("Gate hold", d.gate.hold_ms, 0.0, 200.0),
+                mains: EnumParam::new("Gate mains", MainsParam::Off),
             },
             phaser: ModParams {
                 on: BoolParam::new("Phaser", d.phaser.on),
@@ -930,7 +961,14 @@ impl BassPedalboardParams {
                 blend: self.fuzz.blend.value(),
                 level_db: self.fuzz.level.value(),
             },
-            gate: GateSettings { on: self.gate.on.value(), threshold_db: self.gate.threshold.value(), release_ms: self.gate.release.value() },
+            gate: GateSettings {
+                on: self.gate.on.value(),
+                threshold_db: self.gate.threshold.value(),
+                release_ms: self.gate.release.value(),
+                range_db: self.gate.range.value(),
+                hold_ms: self.gate.hold.value(),
+                mains: self.gate.mains.value().gate_mains(),
+            },
             phaser: PhaserSettings {
                 on: self.phaser.on.value(),
                 rate_hz: self.phaser.rate.value(),

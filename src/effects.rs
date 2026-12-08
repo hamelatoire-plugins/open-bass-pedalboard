@@ -428,28 +428,106 @@ impl Fuzz {
 
 // ------------------------------------------------------------------------ gate
 
+/// The mains hum the gate's detector can be told to ignore (ADR 0039). Off leaves it as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateMains {
+    Off,
+    Fifty,
+    Sixty,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GateSettings {
     pub on: bool,
     pub threshold_db: f32,
     pub release_ms: f32,
+    /// How far a closed gate drops, in dB (ADR 0039). At `GATE_SILENCE_DB` it is silent.
+    pub range_db: f32,
+    /// How long the gate stays open after the level falls under the close threshold, in ms (ADR 0039).
+    pub hold_ms: f32,
+    pub mains: GateMains,
 }
 
 /// How far under the threshold the level has to fall before the gate closes, so it doesn't
 /// chatter on a note that hovers at the threshold.
 pub const GATE_HYSTERESIS_DB: f32 = 6.0;
 
+/// The range at which a closed gate is exactly silent, as the gate always was (ADR 0039).
+pub const GATE_SILENCE_DB: f32 = -80.0;
+
+/// The detector's peak window: 25 one-millisecond blocks, longer than the 24 ms period of a
+/// 41 Hz low E, so the peak doesn't ripple between cycles and chatter (ADR 0039).
+const GATE_WINDOW_BLOCKS: usize = 25;
+
+/// The detector's filters for one channel: a 30 Hz high-pass and two notches at the mains
+/// frequency and its second harmonic. Only the detector hears them (ADR 0039).
+#[derive(Clone, Copy)]
+struct MainsFilter {
+    high: Biquad,
+    notch_a: Biquad,
+    notch_b: Biquad,
+}
+
+impl MainsFilter {
+    fn new() -> Self {
+        Self { high: Biquad::new(Coeffs::PASS), notch_a: Biquad::new(Coeffs::PASS), notch_b: Biquad::new(Coeffs::PASS) }
+    }
+
+    fn set(&mut self, sr: f32, mains: GateMains) {
+        let (a, b) = match mains {
+            GateMains::Off => (None, None),
+            GateMains::Fifty => (Some(50.0), Some(100.0)),
+            GateMains::Sixty => (Some(60.0), Some(120.0)),
+        };
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                self.high.set(Coeffs::highpass(sr, 30.0, 0.707));
+                self.notch_a.set(Coeffs::notch(sr, a, 8.0));
+                self.notch_b.set(Coeffs::notch(sr, b, 8.0));
+            }
+            _ => {
+                self.high.set(Coeffs::PASS);
+                self.notch_a.set(Coeffs::PASS);
+                self.notch_b.set(Coeffs::PASS);
+            }
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        self.notch_b.process(self.notch_a.process(self.high.process(x)))
+    }
+
+    fn reset(&mut self) {
+        self.high.reset();
+        self.notch_a.reset();
+        self.notch_b.reset();
+    }
+}
+
 pub struct Gate {
     pub(crate) fade: Fade,
     sr: f32,
+    /// The peak of each finished 1 ms block, as a ring of the last `GATE_WINDOW_BLOCKS`.
+    blocks: [f32; GATE_WINDOW_BLOCKS],
+    next_block: usize,
+    block_peak: f32,
+    block_len: usize,
+    block_filled: usize,
+    /// The detector's level: the largest peak in the window, as a gain.
     env: f32,
-    env_release: f32,
     open: bool,
+    hold_samples: usize,
+    hold_left: usize,
     gain: f32,
+    /// The gain of a closed gate: 0 for silence, or the range's gain.
+    floor: f32,
     gain_attack: f32,
     gain_release: f32,
     threshold: f32,
     close_below: f32,
+    mains: GateMains,
+    filters: [MainsFilter; MAX_CHANNELS],
 }
 
 impl Gate {
@@ -457,14 +535,23 @@ impl Gate {
         Self {
             fade: Fade::new(false, sr),
             sr,
+            blocks: [0.0; GATE_WINDOW_BLOCKS],
+            next_block: 0,
+            block_peak: 0.0,
+            block_len: ((sr * 0.001) as usize).max(1),
+            block_filled: 0,
             env: 0.0,
-            env_release: one_pole(sr, 0.01),
             open: false,
+            hold_samples: 0,
+            hold_left: 0,
             gain: 0.0,
+            floor: 0.0,
             gain_attack: one_pole(sr, 0.0008),
             gain_release: one_pole(sr, 0.08),
             threshold: db_to_gain(-60.0),
             close_below: db_to_gain(-66.0),
+            mains: GateMains::Off,
+            filters: [MainsFilter::new(); MAX_CHANNELS],
         }
     }
 
@@ -473,6 +560,14 @@ impl Gate {
         self.threshold = db_to_gain(s.threshold_db);
         self.close_below = db_to_gain(s.threshold_db - GATE_HYSTERESIS_DB);
         self.gain_release = one_pole(self.sr, s.release_ms * 0.001);
+        self.floor = if s.range_db <= GATE_SILENCE_DB { 0.0 } else { db_to_gain(s.range_db) };
+        self.hold_samples = (s.hold_ms.max(0.0) * 0.001 * self.sr) as usize;
+        if s.mains != self.mains {
+            self.mains = s.mains;
+            for f in self.filters.iter_mut() {
+                f.set(self.sr, s.mains);
+            }
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -489,14 +584,38 @@ impl Gate {
         if fade == 0.0 {
             return;
         }
-        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        self.env = if peak > self.env { peak } else { flush(self.env + self.env_release * (peak - self.env)) };
-        if !self.open && self.env > self.threshold {
-            self.open = true;
-        } else if self.open && self.env < self.close_below {
-            self.open = false;
+        // The loudest channel sets the level. The mains filters run on every channel, and are
+        // a pass-through when the mains setting is Off.
+        let mut key = 0.0f32;
+        for c in 0..n {
+            let x = if frame[c].is_finite() { frame[c] } else { 0.0 };
+            key = key.max(self.filters[c].process(x).abs());
         }
-        let target = if self.open { 1.0 } else { 0.0 };
+        self.block_peak = self.block_peak.max(key);
+        self.block_filled += 1;
+        if self.block_filled >= self.block_len {
+            self.blocks[self.next_block] = self.block_peak;
+            self.next_block = (self.next_block + 1) % GATE_WINDOW_BLOCKS;
+            self.block_peak = 0.0;
+            self.block_filled = 0;
+        }
+        let level = self.blocks.iter().fold(self.block_peak, |m, &b| m.max(b));
+        self.env = level;
+
+        if level >= self.threshold {
+            self.open = true;
+            self.hold_left = self.hold_samples;
+        } else if self.open {
+            if level >= self.close_below {
+                // Inside the hysteresis band the gate stays open and the hold restarts.
+                self.hold_left = self.hold_samples;
+            } else if self.hold_left > 0 {
+                self.hold_left -= 1;
+            } else {
+                self.open = false;
+            }
+        }
+        let target = if self.open { 1.0 } else { self.floor };
         let coeff = if target > self.gain { self.gain_attack } else { self.gain_release };
         self.gain = flush(self.gain + coeff * (target - self.gain));
         for x in &mut frame[..n] {
@@ -505,9 +624,17 @@ impl Gate {
     }
 
     pub fn reset(&mut self) {
+        self.blocks = [0.0; GATE_WINDOW_BLOCKS];
+        self.next_block = 0;
+        self.block_peak = 0.0;
+        self.block_filled = 0;
         self.env = 0.0;
         self.open = false;
+        self.hold_left = 0;
         self.gain = 0.0;
+        for f in self.filters.iter_mut() {
+            f.reset();
+        }
     }
 }
 
@@ -1236,16 +1363,126 @@ mod tests {
         assert!(hi < lo * 1.15, "{lo} {hi}");
     }
 
+    /// The gate's default settings with a threshold, for the tests below.
+    fn gate_at(threshold_db: f32) -> GateSettings {
+        GateSettings { on: true, threshold_db, release_ms: 50.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off }
+    }
+
+    /// A plucked low E (41.2 Hz) from 0.5 s, decaying with a 0.9 s time constant from about
+    /// -6 dBFS peak, with a few harmonics, as the gate's research scene (ADR 0039).
+    fn pluck(i: usize) -> f32 {
+        let t = i as f32 / SR - 0.5;
+        if t < 0.0 {
+            return 0.0;
+        }
+        let env = (1.0 - (-t / 0.002).exp()) * (-t / 0.9).exp();
+        let f = 41.2;
+        let s = (TAU * f * t).sin() + 0.35 * (TAU * 2.0 * f * t).sin() + 0.15 * (TAU * 3.0 * f * t).sin() + 0.05 * (TAU * 4.0 * f * t).sin();
+        0.5 * env * s / 1.55
+    }
+
+    /// Mains hum at `hz` with a second harmonic, at `db`.
+    fn hum(i: usize, hz: f32, db: f32) -> f32 {
+        let t = i as f32 / SR;
+        db_to_gain(db) * ((TAU * hz * t).sin() + 0.4 * (TAU * 2.0 * hz * t).sin())
+    }
+
+    /// Counts the closes of the gate over a run, from one frame to the next.
+    fn closes(open: &[bool]) -> usize {
+        open.windows(2).filter(|w| w[0] && !w[1]).count()
+    }
+
     #[test]
     fn gate_closes_on_quiet_noise_and_opens_on_a_note() {
         let mut g = Gate::new(SR);
-        g.set(&GateSettings { on: true, threshold_db: -40.0, release_ms: 50.0 });
+        g.set(&gate_at(-40.0));
         let hum = run(24_000, |i| sine(i, 60.0, 0.003), |f| g.process(f, 1));
         assert!(rms(&hum[12_000..]) < 1e-4, "{}", rms(&hum[12_000..]));
         assert!(!g.is_open());
         let note = run(24_000, |i| sine(i, 55.0, 0.3), |f| g.process(f, 1));
         assert!(g.is_open());
         assert!(rms(&note[4_800..]) > 0.2);
+    }
+
+    #[test]
+    fn the_peak_window_does_not_chatter_on_a_decaying_low_e() {
+        // The old 10 ms peak follower closed 18 times on this note (ADR 0039). The 25 ms window
+        // closes once, when the note has died away.
+        let mut g = Gate::new(SR);
+        g.set(&gate_at(-45.0));
+        let mut open = Vec::new();
+        for i in 0..(6.5 * SR) as usize {
+            let mut f: Frame = [pluck(i), 0.0];
+            g.process(&mut f, 1);
+            open.push(g.is_open());
+        }
+        assert!(closes(&open[(0.5 * SR) as usize..]) <= 1, "{}", closes(&open));
+        assert!(!open[open.len() - 1]);
+    }
+
+    #[test]
+    fn mains_hum_holds_the_gate_open_unless_the_detector_filters_it() {
+        // Hum at -42 dB is above the close threshold, so with no filter the gate never closes.
+        let scene = |mains: GateMains| {
+            let mut g = Gate::new(SR);
+            g.set(&GateSettings { mains, ..gate_at(-45.0) });
+            let mut last = false;
+            for i in 0..(4.0 * SR) as usize {
+                let mut f: Frame = [hum(i, if mains == GateMains::Sixty { 60.0 } else { 50.0 }, -42.0), 0.0];
+                g.process(&mut f, 1);
+                last = g.is_open();
+            }
+            last
+        };
+        assert!(scene(GateMains::Off));
+        assert!(!scene(GateMains::Fifty));
+        assert!(!scene(GateMains::Sixty));
+    }
+
+    #[test]
+    fn the_mains_filter_leaves_the_low_e_alone() {
+        // The notches are true notches, so the note the gate listens to is not dented at 41.2 Hz.
+        for mains in [GateMains::Fifty, GateMains::Sixty] {
+            let mut g = Gate::new(SR);
+            g.set(&GateSettings { mains, ..gate_at(-45.0) });
+            let note = run(24_000, |i| sine(i, 41.2, 0.3), |f| g.process(f, 1));
+            assert!(g.is_open(), "{mains:?}");
+            assert!(rms(&note[4_800..]) > 0.2, "{mains:?} {}", rms(&note[4_800..]));
+        }
+    }
+
+    #[test]
+    fn a_range_of_silence_is_exactly_silent_and_a_smaller_range_leaves_some_signal() {
+        let mut silent = Gate::new(SR);
+        silent.set(&gate_at(-40.0));
+        let quiet = run(24_000, |i| sine(i, 60.0, 0.003), |f| silent.process(f, 1));
+        // After the footswitch fade has finished (the fade-in takes a few thousand samples).
+        assert!(quiet[12_000..].iter().all(|&v| v == 0.0));
+
+        let mut ranged = Gate::new(SR);
+        ranged.set(&GateSettings { range_db: -40.0, ..gate_at(-40.0) });
+        let out = run(48_000, |i| sine(i, 60.0, 0.003), |f| ranged.process(f, 1));
+        let input: Vec<f32> = (0..48_000).map(|i| sine(i, 60.0, 0.003)).collect();
+        let ratio = rms(&out[24_000..]) / rms(&input[24_000..]);
+        // A closed gate at -40 dB passes 1 percent of the input.
+        assert!((0.008..0.012).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn hold_keeps_the_gate_open_after_the_note_falls_away() {
+        let mut g = Gate::new(SR);
+        g.set(&GateSettings { hold_ms: 100.0, ..gate_at(-40.0) });
+        let note_end = 9_600;
+        for i in 0..24_000 {
+            let x = if i < note_end { sine(i, 55.0, 0.3) } else { 0.0 };
+            let mut f: Frame = [x, 0.0];
+            g.process(&mut f, 1);
+            if i == note_end + 2_400 {
+                // 50 ms after the note: still inside the 100 ms hold.
+                assert!(g.is_open());
+            }
+        }
+        assert!(!g.is_open());
     }
 
     #[test]

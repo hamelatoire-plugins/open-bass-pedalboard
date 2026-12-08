@@ -143,7 +143,7 @@ impl Default for Settings {
             tuner: TunerSettings { on: false, mute: true },
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
             fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0 },
-            gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0 },
+            gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off },
             phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0 },
             flanger: FlangerSettings { on: false, rate_hz: 0.25, depth: 0.6, feedback: 0.5, mix: 0.6 },
             tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
