@@ -74,6 +74,8 @@ pub struct FilterSettings {
     pub fx: f32,
     /// How long the filter takes to close after a note, in ms.
     pub decay_ms: f32,
+    /// Band-pass with the clean low added back (ADR 0031), instead of the low-pass.
+    pub band_pass: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,7 +144,7 @@ impl Default for Settings {
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, rms: true, two_stage: true, blend: 1.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
-            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0 },
+            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0, band_pass: true },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
@@ -366,6 +368,24 @@ pub fn drive_antiderivative(x: f32) -> f32 {
 /// The highest cutoff the envelope filter reaches, in Hz (ADR 0015).
 pub const FILTER_MAX_HZ: f32 = 1_400.0;
 
+/// The envelope filter's Sens window, in dBFS (ADR 0031). At Sens 0 the envelope sweeps the
+/// filter from -25 to +5 dBFS (hard to open), at 0.5 (the default) from -40 to -10, at 1 from
+/// -55 to -25 (opens on a light touch).
+pub const FILTER_SENS_SPAN_DB: f32 = 30.0;
+
+/// How far the filter sweeps for a peak level in dBFS, from 0 (the bottom of the cutoff range)
+/// to 1 (the top). `sens` is Sensitivity from 0 to 1. Linear in dB, so the sweep covers the
+/// playing levels a bass actually reaches.
+pub fn filter_open(peak_db: f32, sens: f32) -> f32 {
+    let bottom = -25.0 - sens.clamp(0.0, 1.0) * FILTER_SENS_SPAN_DB;
+    ((peak_db - bottom) / FILTER_SENS_SPAN_DB).clamp(0.0, 1.0)
+}
+
+/// The clean low that the band-pass adds back: a 120 Hz low-pass of the input at this level
+/// (ADR 0031). Keeps the fundamental of a bass note, which a band-pass alone removes.
+pub const FILTER_CLEAN_LOW_HZ: f32 = 120.0;
+pub const FILTER_CLEAN_LOW_LEVEL: f32 = 0.5;
+
 /// The chorus's low cut for a Low Filter setting, in Hz: 500 Hz at Cut down to 20 Hz (flat).
 pub fn chorus_low_cut_hz(low_filter: f32) -> f32 {
     500.0 * (20.0f32 / 500.0).powf(low_filter.clamp(0.0, 1.0))
@@ -580,12 +600,15 @@ struct EnvelopeFilter {
     fade: Fade,
     sr: f32,
     filters: [Svf; MAX_CHANNELS],
+    /// The clean-low blend's low-pass, per channel (band-pass only).
+    lows: [Biquad; MAX_CHANNELS],
     env: f32,
     attack: f32,
     release: f32,
     sens: f32,
     q: f32,
     down: bool,
+    band: bool,
     dry: f32,
     fx: f32,
     /// The cutoff at the last sample, in Hz.
@@ -600,12 +623,14 @@ impl EnvelopeFilter {
             fade: Fade::new(false, sr),
             sr,
             filters: [Svf::default(); MAX_CHANNELS],
+            lows: [Biquad::new(Coeffs::lowpass(sr, FILTER_CLEAN_LOW_HZ, 0.707)); MAX_CHANNELS],
             env: 0.0,
             attack: one_pole(sr, 0.004),
             release: one_pole(sr, 0.12),
-            sens: 10.0,
+            sens: 0.5,
             q: 2.0,
             down: false,
+            band: true,
             dry: 0.0,
             fx: 1.0,
             cutoff: FILTER_MIN_HZ,
@@ -614,9 +639,10 @@ impl EnvelopeFilter {
 
     fn set(&mut self, s: &FilterSettings) {
         self.fade.set(s.on);
-        self.sens = 2.0 + s.sens * 40.0;
+        self.sens = s.sens;
         self.q = filter_q(s.res);
         self.down = s.down;
+        self.band = s.band_pass;
         self.dry = s.dry;
         self.fx = s.fx;
         self.release = one_pole(self.sr, s.decay_ms * 0.001);
@@ -630,15 +656,21 @@ impl EnvelopeFilter {
         let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let coeff = if peak > self.env { self.attack } else { self.release };
         self.env = flush(self.env + coeff * (peak - self.env));
-        let mut e = (self.env * self.sens).min(1.0);
+        let mut e = filter_open(20.0 * self.env.max(1e-6).log10(), self.sens);
         if self.down {
             e = 1.0 - e;
         }
         self.cutoff = FILTER_MIN_HZ * (FILTER_MAX_HZ / FILTER_MIN_HZ).powf(e);
-        // A resonant low-pass gets loud at its peak; hold it back as the resonance rises.
-        let comp = 1.0 / self.q.sqrt().max(1.0);
-        for (x, f) in frame[..n].iter_mut().zip(&mut self.filters) {
-            let wet = f.lowpass(*x, self.sr, self.cutoff, self.q) * comp;
+        // A resonant low-pass gets loud at its peak; hold it back as the resonance rises. The
+        // band-pass already peaks at unity, so it isn't held back.
+        let comp = if self.band { 1.0 } else { 1.0 / self.q.sqrt().max(1.0) };
+        for ((x, f), low) in frame[..n].iter_mut().zip(&mut self.filters).zip(&mut self.lows) {
+            let clean = low.process(*x);
+            let mut wet = if self.band { f.bandpass(*x, self.sr, self.cutoff, self.q) } else { f.lowpass(*x, self.sr, self.cutoff, self.q) } * comp;
+            if self.band {
+                // The clean low is part of the wet path, so FX off and Dry up is the bass unchanged.
+                wet += clean * FILTER_CLEAN_LOW_LEVEL;
+            }
             let out = *x * self.dry + wet * self.fx;
             *x += (out - *x) * fade;
         }
@@ -647,6 +679,9 @@ impl EnvelopeFilter {
     fn reset(&mut self) {
         for f in &mut self.filters {
             f.reset();
+        }
+        for l in &mut self.lows {
+            l.reset();
         }
         self.env = 0.0;
     }
@@ -1819,7 +1854,6 @@ mod tests {
         let open_after = |decay_ms: f32| {
             let mut s = Settings::default();
             s.filter.on = true;
-            s.filter.sens = 0.0;
             s.filter.decay_ms = decay_ms;
             let mut board = Board::new(SR);
             board.set_block(&s);
@@ -1832,6 +1866,70 @@ mod tests {
             board.readout().filter_cutoff_hz
         };
         assert!(open_after(800.0) > open_after(40.0) * 2.0, "{} {}", open_after(800.0), open_after(40.0));
+    }
+
+    /// The level change of `f0` over 0.1 to 0.6 s of a decaying note at `peak`, in dB, for a
+    /// filter setting. Measured as the DFT amplitude at `f0` in the output against the input.
+    fn fundamental_change_db(s: &Settings, f0: f32, peak: f32) -> f32 {
+        let mut board = Board::new(SR);
+        board.set_block(s);
+        let n = (0.6 * SR) as usize;
+        let input: Vec<f32> = (0..n).map(|i| peak * (TAU * f0 * i as f32 / SR).sin() * (-(i as f32) / SR / 0.9).exp()).collect();
+        let output: Vec<f32> = input
+            .iter()
+            .map(|&x| {
+                let mut y = [x];
+                board.process(&mut y);
+                y[0]
+            })
+            .collect();
+        let amp = |x: &[f32]| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for i in (0.1 * SR) as usize..n {
+                let w = TAU as f64 * f0 as f64 * i as f64 / SR as f64;
+                re += x[i] as f64 * w.cos();
+                im += x[i] as f64 * w.sin();
+            }
+            (re * re + im * im).sqrt() as f32
+        };
+        20.0 * (amp(&output) / amp(&input)).log10()
+    }
+
+    #[test]
+    fn filter_sweep_is_log_in_level_over_the_playing_range() {
+        // The default Sensitivity (0.5) covers -40 to -10 dBFS, so -20 dBFS is mid-sweep and
+        // -34 dBFS is still open, where the old mapping was already at the top at -27 dBFS.
+        assert!(filter_open(-40.0, 0.5).abs() < 1e-6 && (filter_open(-10.0, 0.5) - 1.0).abs() < 1e-6);
+        assert!((filter_open(-25.0, 0.5) - 0.5).abs() < 1e-6);
+        assert!((filter_open(-20.0, 0.5) - 2.0 / 3.0).abs() < 1e-6);
+        assert!(filter_open(-27.0, 0.5) < 0.5, "should not be at the top at a normal pick");
+        // Sensitivity moves the window: higher values open the filter at quieter levels.
+        assert!(filter_open(-34.0, 1.0) > filter_open(-34.0, 0.5));
+        assert!(filter_open(-34.0, 0.0) < filter_open(-34.0, 0.5));
+        assert!(filter_open(-27.0, 0.0) == 0.0);
+    }
+
+    #[test]
+    fn band_pass_keeps_the_fundamental_of_a_bass_note() {
+        // ADR 0031: a band-pass alone loses the low E's fundamental; the clean low keeps it,
+        // within 2 dB of the low-pass the pedal used before.
+        let mut low = Settings::default();
+        low.filter.on = true;
+        low.filter.band_pass = false;
+        let mut band = low;
+        band.filter.band_pass = true;
+        let (lp, bp) = (fundamental_change_db(&low, 41.2, 0.1), fundamental_change_db(&band, 41.2, 0.1));
+        assert!(bp > lp - 2.0, "band-pass {bp} dB, low-pass {lp} dB");
+    }
+
+    #[test]
+    fn band_pass_with_the_fx_off_and_dry_up_is_the_bass_unchanged() {
+        let mut s = Settings::default();
+        s.filter.on = true;
+        s.filter.band_pass = true;
+        s.filter.fx = 0.0;
+        s.filter.dry = 1.0;
+        assert!((steady_level(&s, 100.0, 0.1) / (0.1 / 2f32.sqrt()) - 1.0).abs() < 0.01);
     }
 
     #[test]

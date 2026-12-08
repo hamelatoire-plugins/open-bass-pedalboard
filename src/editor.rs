@@ -8,9 +8,9 @@ use crate::pages;
 use crate::preset_menu::BoardPresets;
 use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
-    FILTER_MIN_HZ,
+    FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
+use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
@@ -850,14 +850,14 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         // The detector and the release, on the left; the ratio on the right.
         let detect = p.comp.detect.value();
         let detect_text = p.comp.detect.to_string();
-        if footer_switch_at(ui, display, 6.0, &detect_text, on, "RMS follows the average level over 20 ms, so a held note stays steady. Peak follows every cycle, which ripples on low notes. Click to switch") {
+        if footer_switch_x(ui, display, 6.0, &detect_text, on, "RMS follows the average level over 20 ms, so a held note stays steady. Peak follows every cycle, which ripples on low notes. Click to switch") {
             let next = if detect == CompDetectParam::Rms { CompDetectParam::Peak } else { CompDetectParam::Rms };
             set(setter, &p.comp.detect, next);
         }
         let release_mode = p.comp.release_mode.value();
         let release_text = p.comp.release_mode.to_string();
         let release_x = 6.0 + footer_width(&detect_text) + 4.0;
-        if footer_switch_at(ui, display, release_x, &release_text, on, "2 stage: a short release for a quick note, a longer one after a sustained note. 1 stage: one release. Click to switch") {
+        if footer_switch_x(ui, display, release_x, &release_text, on, "2 stage: a short release for a quick note, a longer one after a sustained note. 1 stage: one release. Click to switch") {
             let next = if release_mode == CompReleaseParam::Two { CompReleaseParam::Single } else { CompReleaseParam::Two };
             set(setter, &p.comp.release_mode, next);
         }
@@ -894,7 +894,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.filter.fx, "FX", "The level of the filtered bass", 0.0),
             Knob::new(&p.filter.decay, "DECAY", "How long the filter takes to close after each note", 0.0).short("DEC"),
             Knob::new(&p.filter.res, "Q", "The peak at the cutoff: from smooth to quacky and vocal", 0.0),
-            Knob::new(&p.filter.sens, "SENS", "How much of your playing strength opens the filter", 0.0),
+            Knob::new(&p.filter.sens, "SENS", "How much of your playing strength opens the filter, from a light touch to a hard pick", 0.0),
         ]);
         filter_display(ui, setter, display, p, shared);
         }
@@ -1409,6 +1409,7 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
     let on = p.filter.on.value();
     let (painter, color) = screen(ui, rect, FILTER, on);
     let down = p.filter.down.value();
+    let band = p.filter.mode.value() == FilterModeParam::BandPass;
     let f_max = FILTER_MAX_HZ;
     let live = shared.filter_cutoff_hz.load(Ordering::Relaxed);
     let cutoff = if on && live > 0.0 { live } else if down { f_max } else { FILTER_MIN_HZ };
@@ -1427,13 +1428,22 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
         .map(|i| {
             let f = (lo + (hi - lo) * i as f32 / 120.0).exp();
             let r = f / cutoff;
-            // The analog prototype of the engine's state-variable low-pass, with its level
-            // compensation and the dry level beside it.
+            // The analog prototype of the engine's state-variable filter, with the dry level
+            // beside it. The band-pass adds the clean low (a 120 Hz low-pass, ADR 0031).
             let (re, im) = (1.0 - r * r, r / q);
             let den = re * re + im * im;
-            let comp = 1.0 / q.sqrt().max(1.0);
-            let (wet_re, wet_im) = (re / den * comp, -im / den * comp);
-            let (out_re, out_im) = (dry + fx * wet_re, fx * wet_im);
+            let (out_re, out_im) = if band {
+                // j·(r/q) / (1 - r² + j·r/q), with the peak at unity, and the clean low beside it.
+                let r2 = f / FILTER_CLEAN_LOW_HZ;
+                let (lre, lim) = (1.0 - r2 * r2, std::f32::consts::SQRT_2 * r2);
+                let d2 = lre * lre + lim * lim;
+                let (wet_re, wet_im) = (im * im / den + FILTER_CLEAN_LOW_LEVEL * lre / d2, im * re / den - FILTER_CLEAN_LOW_LEVEL * lim / d2);
+                (dry + fx * wet_re, fx * wet_im)
+            } else {
+                // The low-pass with its level compensation, and the dry level beside it.
+                let comp = 1.0 / q.sqrt().max(1.0);
+                (dry + fx * re / den * comp, -fx * im / den * comp)
+            };
             let db = 10.0 * (out_re * out_re + out_im * out_im).max(1e-9).log10();
             Pos2::new(plot.left() + i as f32 / 120.0 * plot.width(), y_of(db))
         })
@@ -1444,6 +1454,11 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
 
     if footer_switch(ui, rect, if down { "DOWN" } else { "UP" }, on, "UP: the filter opens as you play harder. DOWN: it closes. Click to switch") {
         set(setter, &p.filter.down, !down);
+    }
+    let band = p.filter.mode.value() == FilterModeParam::BandPass;
+    let mode_hover = "BAND: a band-pass sweep with the low end added back, for the classic quack. LOW: a low-pass sweep, a wah with a fixed bottom. Click to switch";
+    if footer_switch_left(ui, rect, if band { "BAND" } else { "LOW" }, on, mode_hover) {
+        set(setter, &p.filter.mode, if band { FilterModeParam::LowPass } else { FilterModeParam::BandPass });
     }
 }
 
@@ -1467,23 +1482,31 @@ fn footer_row(ui: &mut egui::Ui, display: Rect, items: &[(&str, bool, &str)], on
 }
 
 fn footer_switch(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
-    let width = footer_width(text);
-    footer_button(ui, Pos2::new(display.right() - width, display.bottom() + 21.0), width, text, on, hover)
+    footer_switch_at(ui, display, true, text, on, hover)
 }
 
-/// A footer switch at `x` from the display's left edge, for a pedal with two on one side.
-fn footer_switch_at(ui: &mut egui::Ui, display: Rect, x: f32, text: &str, on: bool, hover: &str) -> bool {
-    let width = footer_width(text);
-    footer_button(ui, Pos2::new(display.left() + x, display.bottom() + 21.0), width, text, on, hover)
+/// The same switch on the footer's left, for a pedal with a second one on the right.
+fn footer_switch_left(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
+    footer_switch_at(ui, display, false, text, on, hover)
 }
 
-/// 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
+fn footer_switch_at(ui: &mut egui::Ui, display: Rect, right: bool, text: &str, on: bool, hover: &str) -> bool {
+    // 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
+    let width = footer_width(text);
+    let x = if right { display.right() - width } else { display.left() };
+    let button = Rect::from_min_size(Pos2::new(x, display.bottom() + 21.0), Vec2::new(width, 18.0));
+    let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
+    ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
+}
+
+/// The width of a footer switch for its words: 42 pixels is enough for the usual ones.
 fn footer_width(text: &str) -> f32 {
     (text.chars().count() as f32 * 7.0 + 18.0).max(42.0)
 }
 
-fn footer_button(ui: &mut egui::Ui, at: Pos2, width: f32, text: &str, on: bool, hover: &str) -> bool {
-    let button = Rect::from_min_size(at, Vec2::new(width, 18.0));
+/// A footer switch `x` pixels in from the display's left edge, for a pedal with two on the left.
+fn footer_switch_x(ui: &mut egui::Ui, display: Rect, x: f32, text: &str, on: bool, hover: &str) -> bool {
+    let button = Rect::from_min_size(Pos2::new(display.left() + x, display.bottom() + 21.0), Vec2::new(footer_width(text), 18.0));
     let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
     ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
 }
