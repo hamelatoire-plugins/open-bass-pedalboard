@@ -1,10 +1,19 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Making the amp drive respond more like a bass preamp
 
-Research and measurements only. Nothing here changes the plugin's sound: the prototypes live in `src/amp_research.rs` under `#[cfg(test)]`, and nothing outside tests calls them. This ADR asks for approval of one change to build and one to hold back, before anything is built (ADR 0025 and ADR 0016 are the ones this builds on).
+Research and measurements. The change below is built and is the default: the Drive pedal's Tight control (option 1). The prototypes in `src/amp_research.rs` were removed once their useful tests moved into the pedal's tests. Options 2 to 4 are not built. ADR 0025 and ADR 0016 are the ones this builds on.
+
+## What was built
+
+- **Option 1, as `drive_tight` (the Tight knob, id `tight` in `DriveParams`).** A low shelf at 200 Hz, cut by up to 6 dB before the clipper and the matching shelf boosted after it (after the DC block and the 6 kHz cab low-pass, before the tone stack). Tight at 0 makes both shelves exact pass-throughs, so the drive is the old one at 0.
+- **Default on, at 1.0.** The user asked for the researched sound to be the default, so this departs from the ADR's proposed default of 0. Existing saved sessions that have no `drive_tight` load at the default and sound as the new drive; the older ids and preset keys are unchanged.
+- **Makeup gain: a fixed -5 dB at full Tight** (`DRIVE_TIGHT_MAKEUP_DB`), the simplest compensation for the 55 Hz lift measured at drive 0.7. It is a first guess and needs a real bass to tune.
+- **Tests moved from the prototype**: the linear cancel (leaves only the makeup), the low intermodulation drop (more than 1.5 dB), and the aliasing unchanged (within 1 dB), in `pedals.rs`.
+
+Not built: option 2 (bias and sag, held until a listen and an aliasing fix), option 3 (interstage, not recommended as built), option 4 (tone-stack split, not prototyped).
 
 ## The target: how bass preamps shape a note
 

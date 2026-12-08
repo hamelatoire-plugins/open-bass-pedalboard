@@ -25,9 +25,6 @@ pub mod effects;
 #[cfg(test)]
 mod phaser_research;
 pub mod pitch;
-// Amp-drive research prototypes (ADR 0035): test-only, not in the plugin.
-#[cfg(test)]
-mod amp_research;
 pub mod layout;
 pub mod pages;
 pub mod dsp;
@@ -204,6 +201,10 @@ pub struct DriveParams {
     pub drive: FloatParam,
     #[id = "blend"]
     pub blend: FloatParam,
+    /// Cuts the bass before the clipper and restores it after (ADR 0035). A new id, beside the
+    /// old ones.
+    #[id = "tight"]
+    pub tight: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
     #[id = "bass"]
@@ -641,6 +642,7 @@ impl Default for BassPedalboardParams {
                 on: BoolParam::new("Overdrive", d.drive.on),
                 drive: percent("Drive", d.drive.drive),
                 blend: percent("Clean blend", d.drive.blend),
+                tight: percent("Tight", d.drive.tight),
                 level: db_param("Drive level", d.drive.level_db, -18.0, 12.0),
                 bass: db_param("Drive bass", d.drive.bass_db, -12.0, 12.0),
                 mid: db_param("Drive mid", d.drive.mid_db, -12.0, 12.0),
@@ -886,6 +888,7 @@ impl BassPedalboardParams {
                 on: self.drive.on.value(),
                 drive: self.drive.drive.value(),
                 blend: self.drive.blend.value(),
+                tight: self.drive.tight.value(),
                 level_db: self.drive.level.value(),
                 bass_db: self.drive.bass.value(),
                 mid_db: self.drive.mid.value(),
