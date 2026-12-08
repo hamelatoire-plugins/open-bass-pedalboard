@@ -10,12 +10,12 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
+use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
 use crate::quantize::{quantize, QuantizeMode};
-use crate::effects::{fuzz_curve, fuzz_gain, tremolo_gain, wah_hz, wah_q, FREEZE_SECONDS, WAH_HIGH_HZ, WAH_LOW_HZ};
+use crate::effects::{fuzz_curve, fuzz_gain, tremolo_gain, wah_hz, wah_q_at, FREEZE_SECONDS, WAH_RANGES};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape as Path, Stroke, StrokeKind, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
 use nice_plug_egui::{
@@ -1020,10 +1020,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         let display = pedal(ui, setter, r, &Pedal { number, name: "WAH", color: WAH, on: &p.wah.on, hover: "A wah voiced for bass. Automate Position from the host to rock it" });
         knobs(ui, setter, r, WAH, &[
             Knob::new(&p.wah.position, "POSITION", "Heel down (dark) to toe down (bright). Automate it, or drag across the screen", 0.0).short("POS"),
-            Knob::new(&p.wah.q, "Q", "How sharp the peak is", 0.0),
+            Knob::new(&p.wah.q, "Q", "How sharp the peak is at the heel", 0.0),
+            Knob::new(&p.wah.q_follow, "FOLLOW", "How far the peak thins out as the pedal goes toe down (Q follow)", 0.0).short("FOL"),
+            Knob::new(&p.wah.lows, "LOWS", "How much of the low end is kept under the wah, so a low E still sounds", 0.0).short("LOW"),
             Knob::new(&p.wah.mix, "MIX", "Wah against the clean bass", 0.0),
         ]);
         wah_display(ui, setter, display, p);
+        let guitar = p.wah.range.value() == WahRange::Guitar;
+        if footer_switch(ui, display, if guitar { "GUITAR" } else { "BASS" }, p.wah.on.value(), "BASS sweeps 180 Hz to 1.6 kHz; GUITAR sweeps 350 Hz to 2.2 kHz. Click to switch") {
+            set(setter, &p.wah.range, if guitar { WahRange::Bass } else { WahRange::Guitar });
+        }
         }
         Kind::Freeze => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "FREEZE", color: FREEZE, on: &p.freeze.on, hover: "Holds the note you just played for as long as it's on" });
@@ -1927,14 +1933,17 @@ fn reverb_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
 /// The wah's peak at its Position. Dragging across the screen rocks it.
 fn wah_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, WAH, p.wah.on.value());
+    let range = p.wah.range.value() as usize;
+    let (range_lo, range_hi) = WAH_RANGES[range.min(WAH_RANGES.len() - 1)];
     let position = p.wah.position.value();
-    let hz = wah_hz(position);
+    let hz = wah_hz(range, position);
     caption(&painter, rect, "HEEL  ·  TOE");
     value_text(&painter, rect, format!("{hz:.0} Hz"), color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(6.0, 22.0), rect.max - Vec2::new(6.0, 6.0));
     let (lo, hi) = (60f32.ln(), 6_000f32.ln());
     let x_of = |f: f32| plot.left() + (f.ln() - lo) / (hi - lo) * plot.width();
-    let q = wah_q(p.wah.q.value());
+    // The peak's Q at this position, falling as the sweep rises when Q Follow is up.
+    let q = wah_q_at(range, p.wah.q.value(), p.wah.q_follow.value(), hz);
     let curve: Vec<Pos2> = (0..=120).map(|i| {
         let f = (lo + (hi - lo) * i as f32 / 120.0).exp();
         // A band-pass's gain around its centre.
@@ -1942,7 +1951,7 @@ fn wah_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPeda
         let gain = 1.0 / (1.0 + q * q * (r - 1.0 / r).powi(2)).sqrt();
         Pos2::new(plot.left() + i as f32 / 120.0 * plot.width(), plot.bottom() - gain * plot.height() * 0.9)
     }).collect();
-    painter.rect_filled(Rect::from_x_y_ranges(x_of(WAH_LOW_HZ)..=x_of(WAH_HIGH_HZ), plot.y_range()), 0.0, color.gamma_multiply(0.08));
+    painter.rect_filled(Rect::from_x_y_ranges(x_of(range_lo)..=x_of(range_hi), plot.y_range()), 0.0, color.gamma_multiply(0.08));
     painter.add(Path::line(curve, Stroke::new(2.0, color)));
     let response = ui.interact(plot, ui.scope_id().with("wah_rock"), Sense::click_and_drag()).on_hover_text("Drag across to rock the wah");
     if response.drag_started() {
@@ -1951,7 +1960,7 @@ fn wah_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPeda
     if response.dragged() || response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             let f = ((pos.x - plot.left()) / plot.width() * (hi - lo) + lo).exp();
-            let position = ((f / WAH_LOW_HZ).ln() / (WAH_HIGH_HZ / WAH_LOW_HZ).ln()).clamp(0.0, 1.0);
+            let position = ((f / range_lo).ln() / (range_hi / range_lo).ln()).clamp(0.0, 1.0);
             if response.clicked() {
                 set(setter, &p.wah.position, position);
             } else {

@@ -6,7 +6,7 @@
 use crate::analogue::{ln_cosh, Adaa};
 use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
-use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
+use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
 use crate::pedals::{Frame, MAX_CHANNELS};
 use nice_plug::prelude::Enum;
 use std::f32::consts::{PI, TAU};
@@ -1474,26 +1474,44 @@ pub struct WahSettings {
     pub on: bool,
     /// The pedal's position, heel (0) to toe (1). Automate it from the host to rock it.
     pub position: f32,
+    /// The base Q, at the heel end of the sweep.
     pub q: f32,
     pub mix: f32,
+    /// The range, as an index into `WAH_RANGES`: 0 is bass, 1 is guitar. Saved as the Range's variant.
+    pub range: usize,
+    /// The low-pass share of the wet signal, 0 to 1. Higher keeps the low E under the wah (ADR 0037).
+    pub lows: f32,
+    /// How far Q falls as the sweep rises, 0 (fixed Q) to 1 (ADR 0037).
+    pub q_follow: f32,
 }
 
-/// A bass wah's range: lower than a guitar wah's, so heel down still growls.
-pub const WAH_LOW_HZ: f32 = 180.0;
-pub const WAH_HIGH_HZ: f32 = 1_600.0;
+/// The wah's ranges in Hz, from the bottom of the sweep to the top. Bass keeps the heel growling;
+/// guitar is the range a guitar wah uses.
+pub const WAH_RANGES: [(f32, f32); 2] = [(180.0, 1_600.0), (350.0, 2_200.0)];
 
-pub fn wah_hz(position: f32) -> f32 {
-    WAH_LOW_HZ * (WAH_HIGH_HZ / WAH_LOW_HZ).powf(position.clamp(0.0, 1.0))
+/// How steeply Q falls as the sweep rises when `q_follow` is 1: Q ~ f^-0.3 (ADR 0037).
+const WAH_Q_FOLLOW_EXPONENT: f32 = 0.3;
+
+/// The centre frequency for a range and a pedal position (heel 0 to toe 1), on a log sweep.
+pub fn wah_hz(range: usize, position: f32) -> f32 {
+    let (lo, hi) = WAH_RANGES[range.min(WAH_RANGES.len() - 1)];
+    lo * (hi / lo).powf(position.clamp(0.0, 1.0))
 }
 
 pub fn wah_q(q: f32) -> f32 {
     2.0 + q * 8.0
 }
 
+/// The Q at a centre frequency: the base Q, falling as the sweep rises by `q_follow`.
+pub fn wah_q_at(range: usize, base_q: f32, q_follow: f32, hz: f32) -> f32 {
+    let (lo, _) = WAH_RANGES[range.min(WAH_RANGES.len() - 1)];
+    wah_q(base_q) * (hz / lo).powf(-WAH_Q_FOLLOW_EXPONENT * q_follow.clamp(0.0, 1.0))
+}
+
 pub struct Wah {
     pub(crate) fade: Fade,
     sr: f32,
-    filters: [Svf; MAX_CHANNELS],
+    filters: [Svf2; MAX_CHANNELS],
     position: f32,
     smooth: f32,
     s: WahSettings,
@@ -1504,10 +1522,10 @@ impl Wah {
         Self {
             fade: Fade::new(false, sr),
             sr,
-            filters: [Svf::default(); MAX_CHANNELS],
+            filters: [Svf2::default(); MAX_CHANNELS],
             position: 0.5,
             smooth: one_pole(sr, 0.01),
-            s: WahSettings { on: false, position: 0.5, q: 0.4, mix: 1.0 },
+            s: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
         }
     }
 
@@ -1523,10 +1541,15 @@ impl Wah {
         }
         // The position glides, so a jump in automation sweeps instead of clicking.
         self.position += (self.s.position - self.position) * self.smooth;
-        let (hz, q) = (wah_hz(self.position), wah_q(self.s.q));
+        let hz = wah_hz(self.s.range, self.position);
+        let q = wah_q_at(self.s.range, self.s.q, self.s.q_follow, hz);
+        let lows = self.s.lows.clamp(0.0, 1.0);
         for (x, f) in frame[..n].iter_mut().zip(&mut self.filters) {
-            // A band-pass alone loses the low end; a bit of dry keeps the bass under the wah.
-            let wet = f.bandpass(*x, self.sr, hz, q) * 1.6 + *x * 0.25;
+            // A band-pass alone loses the low end. The low-pass share keeps the fundamental, and
+            // the 0.25 of dry keeps the bass under the wah.
+            let (lp, bp) = f.tick(*x, self.sr, hz, q);
+            let lp = lp / q.sqrt();
+            let wet = ((1.0 - lows) * bp + lows * lp) * 1.6 + *x * 0.25;
             let out = *x + (wet - *x) * self.s.mix;
             *x += (out - *x) * fade;
         }
@@ -2352,16 +2375,73 @@ mod tests {
         assert!(rv.duck_gain(0.0) > 0.95);
     }
 
+    /// The steady level of a sine through a wah at a fixed position and settings.
+    fn wah_level(s: WahSettings, hz: f32) -> f32 {
+        let mut w = Wah::new(SR);
+        w.set(&s);
+        rms(&run(24_000, |i| sine(i, hz, 0.1), |f| w.process(f, 1))[12_000..])
+    }
+
+    fn wah_at(position: f32, range: usize, lows: f32, q_follow: f32) -> WahSettings {
+        WahSettings { on: true, position, q: 0.5, mix: 1.0, range, lows, q_follow }
+    }
+
     #[test]
     fn wah_peaks_where_its_position_says() {
-        let level_at = |position: f32, hz: f32| {
-            let mut w = Wah::new(SR);
-            w.set(&WahSettings { on: true, position, q: 0.5, mix: 1.0 });
-            rms(&run(24_000, |i| sine(i, hz, 0.1), |f| w.process(f, 1))[12_000..])
-        };
+        let (lo, hi) = WAH_RANGES[0];
+        let level_at = |position: f32, hz: f32| wah_level(wah_at(position, 0, 0.0, 0.0), hz);
         // Heel down favours the low-mids, toe down the highs.
-        assert!(level_at(0.0, WAH_LOW_HZ) > level_at(1.0, WAH_LOW_HZ) * 2.0);
-        assert!(level_at(1.0, WAH_HIGH_HZ) > level_at(0.0, WAH_HIGH_HZ) * 2.0);
+        assert!(level_at(0.0, lo) > level_at(1.0, lo) * 2.0);
+        assert!(level_at(1.0, hi) > level_at(0.0, hi) * 2.0);
+    }
+
+    #[test]
+    fn the_low_pass_share_keeps_the_low_e_under_the_wah() {
+        // A low E (41.2 Hz) sits far below the band-pass centre. The low-pass share keeps it.
+        let band_only = wah_level(wah_at(0.0, 0, 0.0, 0.0), 41.2);
+        let with_lows = wah_level(wah_at(0.0, 0, 0.5, 0.0), 41.2);
+        assert!(with_lows > band_only * 2.0, "{band_only} {with_lows}");
+    }
+
+    #[test]
+    fn q_follow_leaves_the_heel_alone_and_thins_the_toe() {
+        // At the heel the centre is the bottom of the range, so Q is the base Q either way.
+        let heel_fixed = wah_level(wah_at(0.0, 0, 0.5, 0.0), 180.0);
+        let heel_follow = wah_level(wah_at(0.0, 0, 0.5, 1.0), 180.0);
+        assert!((heel_fixed - heel_follow).abs() < 1e-4, "{heel_fixed} {heel_follow}");
+        // At the toe Q falls, so the peak widens and the level away from it rises.
+        let off_peak = 900.0;
+        let toe_fixed = wah_level(wah_at(1.0, 0, 0.5, 0.0), off_peak);
+        let toe_follow = wah_level(wah_at(1.0, 0, 0.5, 1.0), off_peak);
+        assert!(toe_follow > toe_fixed * 1.05, "{toe_fixed} {toe_follow}");
+    }
+
+    #[test]
+    fn the_guitar_range_sweeps_higher_than_the_bass_range() {
+        // At the toe, the guitar range is centred near 2.2 kHz, where a bass wah is past its peak.
+        let guitar = wah_level(wah_at(1.0, 1, 0.5, 1.0), 2_000.0);
+        let bass = wah_level(wah_at(1.0, 0, 0.5, 1.0), 2_000.0);
+        assert!(guitar > bass, "{guitar} {bass}");
+        assert!((wah_hz(1, 0.0) - 350.0).abs() < 0.01);
+        assert!((wah_hz(0, 1.0) - 1_600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_wah_stays_finite_at_its_extremes() {
+        for range in [0, 1] {
+            for position in [0.0, 1.0] {
+                for lows in [0.0, 1.0] {
+                    for q_follow in [0.0, 1.0] {
+                        for q in [0.0, 1.0] {
+                            let mut w = Wah::new(SR);
+                            w.set(&WahSettings { on: true, position, q, mix: 1.0, range, lows, q_follow });
+                            let out = run(4_800, |i| sine(i, 41.2, 1.0), |f| w.process(f, 1));
+                            assert!(out.iter().all(|v| v.is_finite()));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
