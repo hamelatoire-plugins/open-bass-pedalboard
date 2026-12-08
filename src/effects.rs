@@ -1,9 +1,11 @@
 //! The effects added beside the first seven pedals (ADR 0018): tuner, synth, fuzz, noise gate,
-//! phaser, flanger, tremolo, reverb, wah and freeze. Each follows the same shape as the pedals
+//! phaser, flanger, tremolo, reverb, wah and freeze, and the bitcrusher (ADR 0025). Each follows the same shape as the pedals
 //! in `pedals.rs`: a `set` once a block, a `process` on one frame, and a footswitch fade. All
 //! memory is allocated in `new`.
 
+use crate::analogue::{ln_cosh, Adaa};
 use crate::analyzer::Analyzer;
+use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use crate::pedals::{Frame, MAX_CHANNELS};
 use std::f32::consts::{PI, TAU};
@@ -336,6 +338,22 @@ pub fn fuzz_curve(x: f32) -> f32 {
     }
 }
 
+/// An antiderivative of `fuzz_curve` that is 0 at 0, for anti-aliasing (ADR 0025). The negative
+/// side is linear, so past its clip (where `fuzz_curve` is flat) the antiderivative is a line.
+pub fn fuzz_antiderivative(x: f32) -> f32 {
+    if x > 0.0 {
+        ln_cosh(1.4 * x) / 1.4
+    } else {
+        // The negative side: 1.1 x, clipped flat at -0.75.
+        let knee = -0.75 / 1.1;
+        if x >= knee {
+            0.55 * x * x
+        } else {
+            0.55 * knee * knee - 0.75 * (x - knee)
+        }
+    }
+}
+
 /// The clean blend is low-passed here: fuzz above, clean fundamental below.
 pub const FUZZ_CLEAN_LOWS_HZ: f32 = 250.0;
 
@@ -349,6 +367,8 @@ pub struct Fuzz {
     dc: [Biquad; MAX_CHANNELS],
     tone: [Biquad; MAX_CHANNELS],
     lows: [[Biquad; 2]; MAX_CHANNELS],
+    /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
+    adaa: [Adaa; MAX_CHANNELS],
     gain: f32,
     blend: f32,
     level: f32,
@@ -363,6 +383,7 @@ impl Fuzz {
             dc: [Biquad::new(Coeffs::highpass(sr, 8.0, 0.707)); MAX_CHANNELS],
             tone: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
             lows: [[Biquad::new(Coeffs::lowpass(sr, FUZZ_CLEAN_LOWS_HZ, 0.707)); 2]; MAX_CHANNELS],
+            adaa: [Adaa::default(); MAX_CHANNELS],
             gain: 10.0,
             blend: 0.0,
             level: 1.0,
@@ -386,7 +407,8 @@ impl Fuzz {
             return;
         }
         for (c, x) in frame[..n].iter_mut().enumerate() {
-            let fuzzed = self.tone[c].process(self.dc[c].process(fuzz_curve(*x * self.gain)));
+            let clipped = self.adaa[c].process(*x * self.gain, fuzz_curve, fuzz_antiderivative);
+            let fuzzed = self.tone[c].process(self.dc[c].process(clipped));
             let first = self.lows[c][0].process(*x);
             let clean_lows = self.lows[c][1].process(first);
             let out = fuzzed * self.level + clean_lows * self.blend * 1.5;
@@ -397,6 +419,9 @@ impl Fuzz {
     pub fn reset(&mut self) {
         for b in self.dc.iter_mut().chain(&mut self.tone).chain(self.lows.iter_mut().flatten()) {
             b.reset();
+        }
+        for a in &mut self.adaa {
+            a.reset();
         }
     }
 }
@@ -1006,6 +1031,111 @@ impl Freeze {
     }
 }
 
+// ------------------------------------------------------------------ bitcrusher
+
+/// The bitcrusher's controls (ADR 0025).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BitcrusherSettings {
+    pub on: bool,
+    /// The bit depth, from 1 to 16. Fractional, so the knob moves smoothly between whole depths.
+    pub bits: f32,
+    /// The rate the samples are held at, in hertz.
+    pub rate_hz: f32,
+    /// The crushed bass against the dry bass, 0 to 1.
+    pub mix: f32,
+    /// Clean low end under the crush, 0 to 1: at 1 the bass below `CRUSH_LOWS_HZ` is untouched,
+    /// at 0 the crush takes the whole bass.
+    pub lows: f32,
+    pub level_db: f32,
+}
+
+/// Below this the bass comes through clean when Lows is up, so the fundamental stays solid.
+pub const CRUSH_LOWS_HZ: f32 = 200.0;
+
+/// The crusher's settings for the pedal's controls. The pedal does its own mix and level, so
+/// the crusher runs fully wet at unit gain. The anti-alias filter is on, so the held samples don't
+/// fold back down into the bass. The smoothing filter is off, as in Open Bitcrusher's default, so
+/// the steps of a bass note stay audible; the DC blocker keeps a crushed signal's offset out.
+fn crusher_settings(s: &BitcrusherSettings, sample_rate: f32) -> CrusherSettings {
+    CrusherSettings {
+        bits: s.bits,
+        fractional: true,
+        period: period_for_hz(s.rate_hz as f64, sample_rate as f64),
+        pre_filter: true,
+        post_filter: false,
+        dc_blocker: false,
+        mix: 1.0,
+        output: 1.0,
+        ..CrusherSettings::default()
+    }
+}
+
+pub struct Bitcrusher {
+    pub(crate) fade: Fade,
+    sample_rate: f32,
+    crusher: Crusher,
+    crush: CrusherSettings,
+    /// The bass's low band, below `CRUSH_LOWS_HZ`, for the Lows setting.
+    low: [Biquad; MAX_CHANNELS],
+    mix: f32,
+    lows: f32,
+    level: f32,
+}
+
+impl Bitcrusher {
+    pub fn new(sample_rate: f32) -> Self {
+        let crush = CrusherSettings::default();
+        Self {
+            fade: Fade::new(false, sample_rate),
+            sample_rate,
+            crusher: Crusher::new(sample_rate, &crush),
+            crush,
+            low: [Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_LOWS_HZ, 0.707)); MAX_CHANNELS],
+            mix: 1.0,
+            lows: 0.0,
+            level: 1.0,
+        }
+    }
+
+    pub fn set(&mut self, s: &BitcrusherSettings) {
+        self.fade.set(s.on);
+        self.crush = crusher_settings(s, self.sample_rate);
+        self.mix = s.mix.clamp(0.0, 1.0);
+        self.lows = s.lows.clamp(0.0, 1.0);
+        self.level = db_to_gain(s.level_db);
+    }
+
+    pub fn process(&mut self, frame: &mut Frame, n: usize) {
+        let fade = self.fade.next();
+        if fade == 0.0 {
+            return;
+        }
+        let dry = *frame;
+        // The crusher gets the bass above the low band, and the low band only as far as Lows
+        // leaves it crushable. The low band itself is added back clean by Lows, so the
+        // fundamental stays solid however far the rest is crushed.
+        let mut feed = [0.0f32; MAX_CHANNELS];
+        let mut low = [0.0f32; MAX_CHANNELS];
+        for c in 0..n {
+            low[c] = self.low[c].process(dry[c]);
+            feed[c] = dry[c] - low[c] + (1.0 - self.lows) * low[c];
+        }
+        self.crusher.process(&self.crush, &mut feed[..n]);
+        for c in 0..n {
+            let crushed = feed[c] + self.lows * low[c];
+            let wet = dry[c] * (1.0 - self.mix) + crushed * self.mix;
+            frame[c] += (wet * self.level - frame[c]) * fade;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.crusher.reset(&self.crush);
+        for b in &mut self.low {
+            b.reset();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,5 +1314,116 @@ mod tests {
         // And it loops without clicks.
         let worst = out[2_000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
         assert!(worst < 0.1, "{worst}");
+    }
+
+    fn crush_settings(bits: f32, rate_hz: f32, lows: f32, mix: f32) -> BitcrusherSettings {
+        BitcrusherSettings { on: true, bits, rate_hz, mix, lows, level_db: 0.0 }
+    }
+
+    #[test]
+    fn crushing_takes_away_resolution() {
+        // The error against the same pipeline at 24 bits, so the filters' delay cancels out and
+        // what's left is the bit depth's alone. The rate is at full, so nothing is held.
+        let run_at = |bits: f32| {
+            let mut bc = Bitcrusher::new(SR);
+            bc.set(&crush_settings(bits, SR, 0.0, 1.0));
+            run(24_000, |i| sine(i, 110.0, 0.5), |f| bc.process(f, 1))
+        };
+        let reference = run_at(24.0);
+        let error = |bits: f32| {
+            let out = run_at(bits);
+            (out[12_000..].iter().zip(&reference[12_000..]).map(|(y, r)| (y - r).powi(2)).sum::<f32>() / 12_000.0).sqrt()
+        };
+        let coarse = error(3.0);
+        let fine = error(12.0);
+        assert!(coarse > 0.02, "3 bits: {coarse}");
+        assert!(coarse > 10.0 * fine, "3 bits {coarse}, 12 bits {fine}");
+    }
+
+    #[test]
+    fn rate_reduction_holds_each_sample() {
+        // The rate's hold, as the crusher's own settings give it: 8 kHz at 48 kHz holds for 6.
+        let settings = crusher_settings(&crush_settings(24.0, 8_000.0, 0.0, 1.0), SR);
+        assert_eq!(settings.period, 6.0);
+        // The filters off, so the holds show as they are.
+        let plain = CrusherSettings { pre_filter: false, post_filter: false, dc_blocker: false, ..settings };
+        let mut c = Crusher::new(SR, &plain);
+        let mut runs = Vec::new();
+        let mut last = f32::NAN;
+        let mut length = 0;
+        for i in 0..4_800 {
+            let mut frame = [i as f32 / 4_800.0, 0.0];
+            c.process(&plain, &mut frame[..1]);
+            if frame[0] == last {
+                length += 1;
+            } else {
+                if length > 0 {
+                    runs.push(length);
+                }
+                last = frame[0];
+                length = 1;
+            }
+        }
+        // The first run starts before the first hold is taken, so it may be short.
+        assert!(runs[1..].iter().all(|&r| r == 6), "{runs:?}");
+    }
+
+    #[test]
+    fn lows_keep_a_low_e_through_the_crush() {
+        // A low E (41.2 Hz) crushed to 2 bits at 1 kHz. Compared below 100 Hz with the note that
+        // went in: with Lows up the low end is the clean note, with Lows down the crush takes it
+        // and its square-ish shape comes back.
+        let e = 41.2;
+        let low_error = |lows: f32| {
+            let mut bc = Bitcrusher::new(SR);
+            bc.set(&crush_settings(2.0, 1_000.0, lows, 1.0));
+            let out = run(96_000, |i| sine(i, e, 0.5), |f| bc.process(f, 1));
+            // The reference is the clean note through the pedal's own crossover, and both sides
+            // then go through a low pass at 100 Hz, so only what the crush leaves in the low end counts.
+            let mut crossover = Biquad::new(Coeffs::lowpass(SR, CRUSH_LOWS_HZ, 0.707));
+            let lowpass = || [Biquad::new(Coeffs::lowpass(SR, 100.0, 0.707)); 2];
+            let (mut wet_lp, mut dry_lp) = (lowpass(), lowpass());
+            let mut sum = 0.0;
+            for (i, &y) in out.iter().enumerate().skip(24_000) {
+                let mut wet_now = wet_lp[0].process(y);
+                wet_now = wet_lp[1].process(wet_now);
+                let mut dry_now = dry_lp[0].process(crossover.process(sine(i, e, 0.5)));
+                dry_now = dry_lp[1].process(dry_now);
+                sum += (wet_now - dry_now).powi(2);
+            }
+            (sum / 72_000.0).sqrt()
+        };
+        let with_lows = low_error(1.0);
+        let without = low_error(0.0);
+        assert!(with_lows < 0.02, "lows up: {with_lows}");
+        assert!(without > 3.0 * with_lows, "lows up {with_lows}, down {without}");
+    }
+
+    #[test]
+    fn off_is_a_bit_exact_bypass() {
+        let mut bc = Bitcrusher::new(SR);
+        bc.set(&BitcrusherSettings { on: false, ..crush_settings(2.0, 1_000.0, 0.0, 1.0) });
+        let out = run(4_800, |i| sine(i, 110.0, 0.4), |f| bc.process(f, 1));
+        for (i, y) in out.iter().enumerate() {
+            assert_eq!(y.to_bits(), sine(i, 110.0, 0.4).to_bits());
+        }
+        assert!(bc.fade.off());
+    }
+
+    #[test]
+    fn stays_finite_at_the_extremes() {
+        for (bits, rate, lows, mix, level) in [
+            (1.0, 1_000.0, 0.0, 0.0, -24.0),
+            (1.0, 1_000.0, 1.0, 1.0, 12.0),
+            (16.0, 22_000.0, 1.0, 1.0, 12.0),
+            (16.0, 22_000.0, 0.5, 0.5, -24.0),
+            (6.0, 1_000.0, 1.0, 1.0, 0.0),
+        ] {
+            let mut bc = Bitcrusher::new(SR);
+            bc.set(&crush_settings(bits, rate, lows, mix));
+            bc.level = db_to_gain(level);
+            let out = run(20_000, |i| (if i % 97 < 48 { 1.0 } else { -1.0 }) * (i as f32 * 0.01).sin(), |f| bc.process(f, 1));
+            assert!(out.iter().all(|v| v.is_finite()), "{bits} {rate} {lows} {mix} {level}");
+        }
     }
 }

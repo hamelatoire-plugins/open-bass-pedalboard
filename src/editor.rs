@@ -14,6 +14,7 @@ use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, SynthV
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
+use crate::quantize::{quantize, QuantizeMode};
 use crate::effects::{fuzz_curve, fuzz_gain, tremolo_gain, wah_hz, wah_q, FREEZE_SECONDS, WAH_HIGH_HZ, WAH_LOW_HZ};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape as Path, Stroke, StrokeKind, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
@@ -65,6 +66,7 @@ const SPLIT: Color32 = Color32::from_rgb(120, 225, 200);
 const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
+const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
@@ -799,6 +801,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Merge => "MERGE",
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
+        Kind::Crush => "BITCRUSHER",
     }
 }
 
@@ -825,6 +828,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Merge => MERGE,
         Kind::Nam => NAM,
         Kind::Cab => CAB,
+        Kind::Crush => CRUSH,
     }
 }
 
@@ -1012,6 +1016,17 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         if footer_switch(ui, display, if normalize { "NORM" } else { "RAW" }, p.nam.on.value(), "NORM brings every capture to the same loudness, from its file. RAW plays it as captured. Click to switch") {
             set(setter, &p.nam.normalize, !normalize);
         }
+        }
+        Kind::Crush => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "BITCRUSHER", color: CRUSH, on: &p.bitcrusher.on, hover: "Crushes the bass to fewer bits and a lower rate: grit and aliasing, with clean lows kept under it" });
+        knobs(ui, setter, r, CRUSH, &[
+            Knob::new(&p.bitcrusher.bits, "BITS", "Bit depth: fewer bits give a coarser, grittier sound", 0.0),
+            Knob::new(&p.bitcrusher.rate, "RATE", "How often the sound is held: lower is harsher and more aliased", 0.0),
+            Knob::new(&p.bitcrusher.lows, "LOWS", "Clean bass under the crush, below about 200 Hz, so the fundamental stays solid", 0.0),
+            Knob::new(&p.bitcrusher.mix, "MIX", "The crushed bass against the dry bass", 0.0),
+            Knob::new(&p.bitcrusher.level, "LEVEL", "The level of the crushed bass", p.bitcrusher.level.preview_normalized(0.0)),
+        ]);
+        crush_display(ui, display, p);
         }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
@@ -1686,6 +1701,33 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
             set(setter, &p.synth.voice, SynthVoice::from_index(next));
         }
     }
+}
+
+/// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
+/// engine uses: one cycle of a sine, held and rounded to the bit depth.
+fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
+    let (painter, color) = screen(ui, rect, CRUSH, p.bitcrusher.on.value());
+    let bits = p.bitcrusher.bits.value();
+    let rate = p.bitcrusher.rate.value();
+    caption(&painter, rect, "STAIRS");
+    value_text(&painter, rect, format!("{bits:.1} bit, {:.1} kHz", rate / 1_000.0), color);
+    let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 8.0));
+    if plot.height() < 12.0 {
+        return;
+    }
+    let to_pos = |x: f32, y: f32| Pos2::new(plot.left() + x * plot.width(), plot.center().y - y.clamp(-1.0, 1.0) * plot.height() * 0.5);
+    // The held samples across one cycle: about one per 400 Hz of rate, at least three.
+    let holds = (rate / 400.0).round().clamp(3.0, 56.0) as usize;
+    let mut points = Vec::with_capacity(2 * holds);
+    for k in 0..holds {
+        let x0 = k as f32 / holds as f32;
+        let x1 = (k + 1) as f32 / holds as f32;
+        let level = quantize((0.9 * (TAU * x0).sin()) as f64, bits as f64, QuantizeMode::MidTread) as f32;
+        points.push(to_pos(x0, level));
+        points.push(to_pos(x1, level));
+    }
+    painter.line_segment([to_pos(0.0, 0.0), to_pos(1.0, 0.0)], Stroke::new(1.0, GRID));
+    painter.add(Path::line(points, Stroke::new(2.0, color)));
 }
 
 /// The fuzz's clipping curve for its Fuzz setting.

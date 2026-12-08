@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
 pub mod amp;
+pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
 pub mod convolver;
@@ -22,10 +23,14 @@ pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
 pub mod user_presets;
+// The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
+pub mod crusher;
+pub mod filter;
+pub mod quantize;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
-    FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
+    BitcrusherSettings, FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB,
     MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ,
 };
@@ -464,6 +469,22 @@ pub struct FreezeParams {
 }
 
 #[derive(Params)]
+pub struct BitcrusherParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "bits"]
+    pub bits: FloatParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "lows"]
+    pub lows: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
+#[derive(Params)]
 pub struct BassPedalboardParams {
     /// The order of the pedals, saved with the session but not a parameter (ADR 0013).
     #[persist = "order"]
@@ -525,6 +546,8 @@ pub struct BassPedalboardParams {
     pub wah: WahParams,
     #[nested(id_prefix = "freeze", group = "Freeze")]
     pub freeze: FreezeParams,
+    #[nested(id_prefix = "crush", group = "Bitcrusher")]
+    pub bitcrusher: BitcrusherParams,
     #[nested(id_prefix = "split", group = "Split")]
     pub split: SplitParams,
     #[nested(id_prefix = "merge", group = "Merge")]
@@ -727,6 +750,23 @@ impl Default for BassPedalboardParams {
                 dry: percent("Freeze dry", d.freeze.dry),
                 swell: time_param("Freeze swell", d.freeze.swell_ms, 10.0, 2_000.0),
             },
+            bitcrusher: BitcrusherParams {
+                on: BoolParam::new("Bitcrusher", d.bitcrusher.on),
+                bits: FloatParam::new("Bitcrusher bits", d.bitcrusher.bits, FloatRange::Linear { min: 1.0, max: 16.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0))
+                    .with_unit(" bit")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.1}"))),
+                rate: FloatParam::new(
+                    "Bitcrusher rate",
+                    d.bitcrusher.rate_hz,
+                    FloatRange::Skewed { min: 1_000.0, max: 22_000.0, factor: FloatRange::skew_factor(-1.0) },
+                )
+                .with_smoother(SmoothingStyle::Logarithmic(30.0))
+                .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", v / 1_000.0))),
+                mix: percent("Bitcrusher mix", d.bitcrusher.mix),
+                lows: percent("Bitcrusher lows", d.bitcrusher.lows),
+                level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
+            },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
                 crossover: BoolParam::new("Split crossover", d.split.crossover),
@@ -791,6 +831,7 @@ impl BassPedalboardParams {
             P::Reverb => &self.reverb.on,
             P::Wah => &self.wah.on,
             P::Freeze => &self.freeze.on,
+            P::Crush => &self.bitcrusher.on,
             P::Split => &self.split.on,
             P::Merge => &self.merge.on,
             P::Nam => &self.nam.on,
@@ -905,6 +946,14 @@ impl BassPedalboardParams {
                 level: self.freeze.level.value(),
                 dry: self.freeze.dry.value(),
                 swell_ms: self.freeze.swell.value(),
+            },
+            bitcrusher: BitcrusherSettings {
+                on: self.bitcrusher.on.value(),
+                bits: self.bitcrusher.bits.value(),
+                rate_hz: self.bitcrusher.rate.value(),
+                mix: self.bitcrusher.mix.value(),
+                lows: self.bitcrusher.lows.value(),
+                level_db: self.bitcrusher.level.value(),
             },
             split: SplitSettings {
                 on: self.split.on.value(),
@@ -1315,6 +1364,28 @@ mod tests {
             for i in 0..4_800 {
                 let mut x = [0.3 * (i as f32 * 0.007).sin(), 0.0];
                 board.process(&mut x);
+            }
+        });
+
+        // The bitcrusher on one path of a split board, switched on and then moved to the other path.
+        let mut crush = Settings::default();
+        crush.bitcrusher.on = true;
+        crush.split.on = true;
+        crush.merge.on = true;
+        let mut crush_board = Board::new(48_000.0);
+        let mut layout: chain::Layout = [P::Split, P::Crush, P::Drive, P::Merge, P::Eq, P::Delay, P::Comp].into();
+        layout.path_b[1] = true;
+        crush_board.set_order(&layout);
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            crush_board.set_block(&crush);
+            let mut frame = [0.0f32; 2];
+            for i in 0..9_600 {
+                frame = [0.3 * (i as f32 * 0.007).sin(), 0.2 * (i as f32 * 0.011).cos()];
+                crush_board.process(&mut frame);
+            }
+            crush_board.set_order(&chain::toggled(&layout, 1));
+            for _ in 0..4_800 {
+                crush_board.process(&mut frame);
             }
         });
     }

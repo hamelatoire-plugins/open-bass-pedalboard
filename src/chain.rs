@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-pub const KINDS: usize = 21;
+pub const KINDS: usize = 22;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -38,6 +38,8 @@ pub enum Pedal {
     Nam = 19,
     /// A cabinet impulse response (ADR 0021).
     Cab = 20,
+    /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
+    Crush = 21,
 }
 
 impl Pedal {
@@ -65,6 +67,7 @@ impl Pedal {
         Pedal::Merge,
         Pedal::Nam,
         Pedal::Cab,
+        Pedal::Crush,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
@@ -270,6 +273,9 @@ mod tests {
         assert_eq!(unpack(pack(&layout)), layout);
         let new_ones = [Tuner, Synth, Fuzz, Gate, Reverb, Wah, Freeze];
         assert_eq!(unpack(pack(&new_ones.into())).order, new_ones);
+        let crush: Order = [Crush, Cab, Nam, Freeze, Merge, Split, Wah];
+        assert_eq!(unpack(pack(&crush.into())).order, crush);
+        assert_eq!(Pedal::from_index(21), Some(Crush));
         let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
         assert_eq!(unpack(pack(&split.into())).order, split);
     }
