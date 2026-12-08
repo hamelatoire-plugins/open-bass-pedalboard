@@ -23,6 +23,8 @@ pub mod loading;
 mod eq_research;
 pub mod nam;
 pub mod resample;
+#[cfg(test)]
+mod tremolo_research;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
