@@ -8,6 +8,7 @@ use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use crate::pedals::{Frame, MAX_CHANNELS};
+use nice_plug::prelude::Enum;
 use std::f32::consts::{PI, TAU};
 
 fn mono(frame: &Frame, n: usize) -> f32 {
@@ -171,8 +172,176 @@ fn oscillator(wave: Wave, phase: f32, dt: f32) -> f32 {
     }
 }
 
-/// A monophonic bass synth: it follows the note's pitch from its zero crossings and plays an
-/// oscillator through an envelope-swept filter, at the note's own dynamics.
+/// The longest window the MPM pitch check reads, in decimated samples.
+const MPM_RING: usize = 1024;
+const MPM_MIN_WINDOW: usize = 512;
+/// The note is under 500 Hz, so the MPM check works on about 8 kHz (ADR 0034).
+const MPM_RATE: f32 = 8_000.0;
+/// How often the MPM check runs (ADR 0034 measured 5 ms at about 67 ms of CPU per second).
+const MPM_EVERY_S: f32 = 0.010;
+/// McLeod's clarity: a confident MPM peak is at least this high in the normalised difference.
+const MPM_CLARITY: f32 = 0.9;
+
+/// The MPM pitch check (McLeod's NSDF with the key-maximum rule and a sub-octave guard, ADR 0034).
+/// It keeps its own buffers, allocated in `new`, so `process` allocates nothing.
+struct Mpm {
+    /// The last `MPM_RING` decimated samples of the low-passed note, and where the next one goes.
+    ring: Vec<f32>,
+    head: usize,
+    win: Vec<f32>,
+    prefix: Vec<f32>,
+    nsdf: Vec<f32>,
+    peaks: Vec<(usize, f32)>,
+    /// The decimation factor, the decimated rate, and the decimated samples between checks.
+    dec: usize,
+    fs: f32,
+    every: usize,
+    dec_sum: f32,
+    dec_count: usize,
+    decimated: usize,
+    /// The last confident pitch, or none, until the next check.
+    held: Option<f32>,
+}
+
+impl Mpm {
+    fn new(sr: f32) -> Self {
+        let dec = (sr / MPM_RATE).round().max(1.0) as usize;
+        let fs = sr / dec as f32;
+        Self {
+            ring: vec![0.0; MPM_RING],
+            head: 0,
+            win: vec![0.0; MPM_RING],
+            prefix: vec![0.0; MPM_RING + 1],
+            nsdf: vec![0.0; MPM_RING / 2 + 1],
+            peaks: Vec::with_capacity(MPM_RING / 2 + 1),
+            dec,
+            fs,
+            every: ((MPM_EVERY_S * fs).round() as usize).max(1),
+            dec_sum: 0.0,
+            dec_count: 0,
+            decimated: 0,
+            held: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.head = 0;
+        self.dec_sum = 0.0;
+        self.dec_count = 0;
+        self.decimated = 0;
+        self.held = None;
+    }
+
+    /// Takes one low-passed sample. `zc_hz` is the zero-crossing pitch, which sets the window.
+    fn push(&mut self, low: f32, zc_hz: f32) {
+        self.dec_sum += low;
+        self.dec_count += 1;
+        if self.dec_count < self.dec {
+            return;
+        }
+        self.ring[self.head] = self.dec_sum / self.dec as f32;
+        self.head = (self.head + 1) % MPM_RING;
+        self.dec_sum = 0.0;
+        self.dec_count = 0;
+        self.decimated += 1;
+        if self.decimated % self.every == 0 {
+            // Six periods of the zero-crossing pitch, 512 to 1024 samples. It must hold the lag of a
+            // 25 Hz fundamental, so it can't shrink with a pitch that is an octave high.
+            let window = ((6.0 * self.fs / zc_hz).round() as usize).clamp(MPM_MIN_WINDOW, MPM_RING);
+            self.held = if self.decimated >= window { self.check(window) } else { None };
+        }
+    }
+
+    fn check(&mut self, w: usize) -> Option<f32> {
+        for k in 0..w {
+            self.win[k] = self.ring[(self.head + MPM_RING - w + k) % MPM_RING];
+        }
+        let (hz, clarity) = mpm_pick(&self.win[..w], self.fs, &mut self.prefix, &mut self.nsdf, &mut self.peaks)?;
+        (clarity >= MPM_CLARITY).then_some(hz)
+    }
+}
+
+/// McLeod's pick on one window: the first NSDF peak at least 93 % of the highest, refined to a
+/// fraction of a lag, then the sub-octave guard. Returns (Hz, clarity) or none.
+fn mpm_pick(buf: &[f32], fs: f32, prefix: &mut [f32], nsdf: &mut [f32], peaks: &mut Vec<(usize, f32)>) -> Option<(f32, f32)> {
+    let w = buf.len();
+    let n = w / 2;
+    // Prefix sums of the squares, so each lag's energy is two differences, not a second sum.
+    prefix[0] = 0.0;
+    for i in 0..w {
+        prefix[i + 1] = prefix[i] + buf[i] * buf[i];
+    }
+    let head_energy = prefix[n];
+    for (tau, slot) in nsdf.iter_mut().enumerate().take(n + 1) {
+        let mut r = 0.0;
+        for j in 0..n {
+            r += buf[j] * buf[j + tau];
+        }
+        let m = head_energy + prefix[n + tau] - prefix[tau];
+        *slot = if m > 0.0 { 2.0 * r / m } else { 0.0 };
+    }
+    // The best peak of each positive region after lag 0.
+    peaks.clear();
+    let mut t = 1;
+    while t < n && nsdf[t] > 0.0 {
+        t += 1;
+    }
+    while t < n {
+        while t < n && nsdf[t] <= 0.0 {
+            t += 1;
+        }
+        let mut best: Option<(usize, f32)> = None;
+        while t < n && nsdf[t] > 0.0 {
+            if best.map_or(true, |(_, v)| nsdf[t] > v) {
+                best = Some((t, nsdf[t]));
+            }
+            t += 1;
+        }
+        peaks.extend(best);
+    }
+    let max = peaks.iter().map(|p| p.1).fold(0.0, f32::max);
+    // The first peak that is at least 93 % of the highest, so an octave-down (double period) peak
+    // is taken over a higher-lag one.
+    let &(tau, val) = peaks.iter().find(|p| p.1 >= 0.93 * max)?;
+    let (y0, y1, y2) = (nsdf[tau - 1], nsdf[tau], nsdf[tau + 1]);
+    let denom = y0 - 2.0 * y1 + y2;
+    let shift = if denom.abs() > 1e-9 { 0.5 * (y0 - y2) / denom } else { 0.0 };
+    let hz = octave_guard(buf, fs / (tau as f32 + shift), fs);
+    ((SYNTH_MIN_HZ..=SYNTH_MAX_HZ).contains(&hz)).then_some((hz, val))
+}
+
+/// Goertzel power of `x` at `hz`.
+fn power_at(x: &[f32], hz: f32, fs: f32) -> f32 {
+    let w = TAU * hz / fs;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f32, 0.0f32);
+    for &v in x {
+        let s = v + c * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    s1 * s1 + s2 * s2 - c * s1 * s2
+}
+
+/// The sub-octave guard: a pitch whose octave below carries at least a tenth of its power in the
+/// window is that octave below. It fixes a weak fundamental under a strong second harmonic, where
+/// the zero crossings and the MPM peak both lock an octave high.
+fn octave_guard(win: &[f32], hz: f32, fs: f32) -> f32 {
+    let half = hz / 2.0;
+    if half < SYNTH_MIN_HZ || win.len() < 64 {
+        return hz;
+    }
+    if power_at(win, half, fs) >= 0.1 * power_at(win, hz, fs) {
+        half
+    } else {
+        hz
+    }
+}
+
+/// A monophonic bass synth: it follows the note's pitch, from its zero crossings for the first
+/// period and then from an MPM check that is steadier on a weak fundamental (ADR 0034), and plays
+/// an oscillator through an envelope-swept filter, at the note's own dynamics.
 pub struct Synth {
     pub(crate) fade: Fade,
     sr: f32,
@@ -180,7 +349,10 @@ pub struct Synth {
     positive: bool,
     floor: f32,
     since_crossing: f32,
-    /// The tracked pitch, and where the oscillator's pitch is gliding.
+    /// The zero-crossing pitch, and the MPM check that takes over when it is confident.
+    zc_hz: f32,
+    mpm: Mpm,
+    /// The pitch the tracker follows before the oscillator's glide, and where the oscillator is.
     target_hz: f32,
     freq_hz: f32,
     phase: [f32; 3],
@@ -205,6 +377,8 @@ impl Synth {
             positive: false,
             floor: 0.0,
             since_crossing: 0.0,
+            zc_hz: 55.0,
+            mpm: Mpm::new(sr),
             target_hz: 55.0,
             freq_hz: 55.0,
             phase: [0.0; 3],
@@ -227,6 +401,11 @@ impl Synth {
         self.freq_hz
     }
 
+    /// The pitch the tracker follows, in Hz, before the oscillator's glide.
+    pub fn tracked_hz(&self) -> f32 {
+        self.target_hz
+    }
+
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
         if fade == 0.0 {
@@ -246,12 +425,15 @@ impl Synth {
             self.positive = true;
             let hz = self.sr / self.since_crossing;
             if (SYNTH_MIN_HZ..=SYNTH_MAX_HZ).contains(&hz) {
-                self.target_hz = hz;
+                self.zc_hz = hz;
             }
             self.since_crossing = 0.0;
         } else if self.positive && low < -h {
             self.positive = false;
         }
+        // The MPM check takes over from the zero crossings once it is confident (ADR 0034).
+        self.mpm.push(low, self.zc_hz);
+        self.target_hz = self.mpm.held.unwrap_or(self.zc_hz);
         let glide_s = if voice.glide { 0.005 + s.ctrl * 0.4 } else { 0.004 };
         self.freq_hz += (self.target_hz - self.freq_hz) * one_pole(self.sr, glide_s);
 
@@ -304,6 +486,7 @@ impl Synth {
         for b in &mut self.track {
             b.reset();
         }
+        self.mpm.reset();
         self.filter.reset();
         self.env = 0.0;
         self.positive = false;
@@ -322,7 +505,20 @@ pub struct FuzzSettings {
     /// fundamental stays solid however hard the fuzz is pushed.
     pub blend: f32,
     pub level_db: f32,
+    /// How far the note's own level sags the clipper's operating point, 0 to 1 (ADR 0036). At 0
+    /// the clipper is the static curve it always was.
+    pub bias: f32,
 }
+
+/// The most the bias can move the clipper's operating point, in units of its recent output
+/// (ADR 0036). At this value the folded 4th harmonic costs about 6 dB, which `FUZZ_ANTIALIAS_HZ`
+/// brings back under the static fuzz's level (see `fuzz_bias_does_not_alias_more_than_the_clean_fuzz`).
+pub const FUZZ_BIAS_MAX: f32 = 0.15;
+/// Low-passes the clipper's output so the even harmonics the bias adds fold back quieter (ADR 0036).
+pub const FUZZ_ANTIALIAS_HZ: f32 = 9_000.0;
+/// The coupling capacitor's charge rises fast on a loud note and bleeds back slowly (ADR 0036).
+pub const FUZZ_BIAS_RISE_S: f32 = 0.005;
+pub const FUZZ_BIAS_FALL_S: f32 = 0.25;
 
 /// The fuzz's gain for a Fuzz setting.
 pub fn fuzz_gain(fuzz: f32) -> f32 {
@@ -372,6 +568,14 @@ pub struct Fuzz {
     gain: f32,
     blend: f32,
     level: f32,
+    /// The bias's operating-point shift per unit of charge, and its per-sample charge rates.
+    bias_k: f32,
+    bias_rise: f32,
+    bias_fall: f32,
+    /// The coupling capacitor's charge per channel, following the clipper's output level.
+    charge: [f32; MAX_CHANNELS],
+    /// Low-passes the clipper's output so the folded harmonics the bias adds sit lower (ADR 0036).
+    anti: [Biquad; MAX_CHANNELS],
 }
 
 impl Fuzz {
@@ -387,6 +591,11 @@ impl Fuzz {
             gain: 10.0,
             blend: 0.0,
             level: 1.0,
+            bias_k: 0.0,
+            bias_rise: 1.0 - (-1.0 / (FUZZ_BIAS_RISE_S * sr)).exp(),
+            bias_fall: 1.0 - (-1.0 / (FUZZ_BIAS_FALL_S * sr)).exp(),
+            charge: [0.0; MAX_CHANNELS],
+            anti: [Biquad::new(Coeffs::lowpass(sr, FUZZ_ANTIALIAS_HZ, 0.707)); MAX_CHANNELS],
         }
     }
 
@@ -395,6 +604,7 @@ impl Fuzz {
         self.gain = fuzz_gain(s.fuzz);
         self.blend = s.blend;
         self.level = db_to_gain(s.level_db) * 0.6;
+        self.bias_k = FUZZ_BIAS_MAX * s.bias;
         let tone = Coeffs::lowpass(self.sr, fuzz_tone_hz(s.tone), 0.707);
         for t in &mut self.tone {
             t.set(tone);
@@ -407,8 +617,15 @@ impl Fuzz {
             return;
         }
         for (c, x) in frame[..n].iter_mut().enumerate() {
-            let clipped = self.adaa[c].process(*x * self.gain, fuzz_curve, fuzz_antiderivative);
-            let fuzzed = self.tone[c].process(self.dc[c].process(clipped));
+            // The operating point moves with the charge, so a loud note shifts the clipper and a
+            // decaying one lets it relax, which is the fuzz's sputter (ADR 0036). Bias 0 leaves
+            // the input alone.
+            let u = *x * self.gain - self.bias_k * self.charge[c];
+            let clipped = self.adaa[c].process(u, fuzz_curve, fuzz_antiderivative);
+            let r = clipped.abs();
+            let k = if r > self.charge[c] { self.bias_rise } else { self.bias_fall };
+            self.charge[c] += (r - self.charge[c]) * k;
+            let fuzzed = self.anti[c].process(self.tone[c].process(self.dc[c].process(clipped)));
             let first = self.lows[c][0].process(*x);
             let clean_lows = self.lows[c][1].process(first);
             let out = fuzzed * self.level + clean_lows * self.blend * 1.5;
@@ -422,6 +639,10 @@ impl Fuzz {
         }
         for a in &mut self.adaa {
             a.reset();
+        }
+        self.charge = [0.0; MAX_CHANNELS];
+        for b in &mut self.anti {
+            b.reset();
         }
     }
 }
@@ -742,18 +963,39 @@ pub struct FlangerSettings {
     pub depth: f32,
     pub feedback: f32,
     pub mix: f32,
+    /// A log-time sweep (equal steps in octaves) instead of the linear one. Off keeps old sessions as they were.
+    pub log_sweep: bool,
+    /// The swept tap against a fixed tap at the middle of the sweep, so the wet signal passes through zero.
+    pub through_zero: bool,
+    /// Negative regen: the comb's peaks and notches swap, for a hollow sound.
+    pub regen_invert: bool,
 }
 
 pub const FLANGER_MIN_MS: f32 = 0.5;
 pub const FLANGER_MAX_DEPTH_MS: f32 = 7.0;
 /// The flanged copy is high-passed here, so the lows stay solid.
 pub const FLANGER_LOW_CUT_HZ: f32 = 150.0;
+/// The regen loop's low-pass: each lap through the loop darkens the repeats a little (ADR 0038).
+pub const FLANGER_LOOP_LP_HZ: f32 = 4_500.0;
+
+/// The delay in ms at LFO position `lfo` (0 to 1) for a sweep of `depth` (0 to 1).
+pub fn flanger_delay_ms(depth: f32, lfo: f32, log_sweep: bool) -> f32 {
+    let min = FLANGER_MIN_MS;
+    let max = FLANGER_MIN_MS + depth * FLANGER_MAX_DEPTH_MS;
+    if log_sweep {
+        min * (max / min).powf(lfo)
+    } else {
+        min + (max - min) * lfo
+    }
+}
 
 pub struct Flanger {
     pub(crate) fade: Fade,
     sr: f32,
     lines: [DelayLine; MAX_CHANNELS],
     low_cut: [Biquad; MAX_CHANNELS],
+    loop_lp: [f32; MAX_CHANNELS],
+    loop_coef: f32,
     last: [f32; MAX_CHANNELS],
     phase: f32,
     s: FlangerSettings,
@@ -767,9 +1009,20 @@ impl Flanger {
             sr,
             lines: std::array::from_fn(|_| DelayLine::new(len)),
             low_cut: [Biquad::new(Coeffs::highpass(sr, FLANGER_LOW_CUT_HZ, 0.707)); MAX_CHANNELS],
+            loop_lp: [0.0; MAX_CHANNELS],
+            loop_coef: 1.0 - (-TAU * FLANGER_LOOP_LP_HZ / sr).exp(),
             last: [0.0; MAX_CHANNELS],
             phase: 0.0,
-            s: FlangerSettings { on: false, rate_hz: 0.3, depth: 0.6, feedback: 0.5, mix: 0.5 },
+            s: FlangerSettings {
+                on: false,
+                rate_hz: 0.3,
+                depth: 0.6,
+                feedback: 0.5,
+                mix: 0.5,
+                log_sweep: false,
+                through_zero: false,
+                regen_invert: false,
+            },
         }
     }
 
@@ -788,16 +1041,28 @@ impl Flanger {
             return;
         }
         advance(&mut self.phase, self.s.rate_hz, self.sr);
+        let mid_ms = FLANGER_MIN_MS + self.s.depth * FLANGER_MAX_DEPTH_MS * 0.5;
+        let regen = self.s.feedback.clamp(0.0, 0.9) * if self.s.regen_invert { -1.0 } else { 1.0 };
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let lfo = 0.5 + 0.5 * ((self.phase + 0.25 * c as f32) * TAU).sin();
-            let ms = FLANGER_MIN_MS + self.s.depth * FLANGER_MAX_DEPTH_MS * lfo;
+            let ms = flanger_delay_ms(self.s.depth, lfo, self.s.log_sweep);
             let line = &mut self.lines[c];
-            let delayed = line.read(ms * 0.001 * self.sr);
-            line.push(*x + delayed * self.s.feedback.clamp(0.0, 0.9));
-            let wet = self.low_cut[c].process(delayed);
-            let out = *x + wet * self.s.mix;
+            // Both taps are read before the sample goes in, so the newest sample counts as one back.
+            let tap = line.read_hermite(ms * 0.001 * self.sr);
+            let reference = if self.s.through_zero { line.read_hermite(mid_ms * 0.001 * self.sr) } else { 0.0 };
+            // The loop is low-passed and softly clipped, so the repeats darken and round off.
+            self.loop_lp[c] += self.loop_coef * (tap - self.loop_lp[c]);
+            let fed = (1.5 * self.loop_lp[c]).tanh() / 1.5;
+            line.push(*x + regen * fed);
+            let out = if self.s.through_zero {
+                // The dry signal is not delayed, so this adds no latency: the wet is the difference of two taps.
+                let wet = self.low_cut[c].process(0.5 * (reference - tap));
+                (1.0 - self.s.mix) * *x + self.s.mix * wet
+            } else {
+                *x + self.low_cut[c].process(tap) * self.s.mix
+            };
             *x += (out - *x) * fade;
-            self.last[c] = delayed;
+            self.last[c] = tap;
         }
     }
 
@@ -808,6 +1073,7 @@ impl Flanger {
         for b in &mut self.low_cut {
             b.reset();
         }
+        self.loop_lp = [0.0; MAX_CHANNELS];
     }
 }
 
@@ -877,10 +1143,45 @@ pub struct ReverbSettings {
     /// How much low end goes into the reverb: 0 is flat (20 Hz), 1 cuts below 500 Hz.
     pub low_cut: f32,
     pub mix: f32,
+    /// The network that makes the tail (ADR 0032).
+    pub engine: ReverbEngine,
+    /// How far the wet level dips while the bass plays, 0 to 1. 0 is off (ADR 0032).
+    pub duck: f32,
+}
+
+/// The reverb's networks. The variant ids are saved in sessions and presets: add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverbEngine {
+    /// The Schroeder-Moorer network the board has always had: a metallic, unevenly dense tail.
+    #[id = "classic"]
+    #[name = "Classic"]
+    Classic,
+    /// Eight damped delay lines in a Hadamard feedback loop, behind four diffusers (ADR 0032):
+    /// a denser, smoother tail that stays clear on a bass.
+    #[id = "dense"]
+    #[name = "Dense"]
+    Dense,
 }
 
 pub fn reverb_low_cut_hz(low_cut: f32) -> f32 {
     20.0 * 25f32.powf(low_cut.clamp(0.0, 1.0))
+}
+
+/// The time for the Dense tail to fall 60 dB at 1 kHz: 0.5 s at decay 0, 2 s at 0.5, 8 s at 1.
+pub fn dense_t60(decay: f32) -> f32 {
+    0.5 * 16f32.powf(decay.clamp(0.0, 1.0))
+}
+
+/// How long the tail of `engine` at `decay` takes to fall 60 dB, for the editor's display.
+pub fn reverb_tail_seconds(engine: ReverbEngine, decay: f32) -> f32 {
+    match engine {
+        ReverbEngine::Dense => dense_t60(decay),
+        ReverbEngine::Classic => {
+            let feedback = 0.7 + decay.clamp(0.0, 1.0) * 0.28;
+            // Each pass round the longest comb (about 31 ms) loses this much: the time to -60 dB.
+            0.031 * (-60.0 / (20.0 * feedback.log10()))
+        }
+    }
 }
 
 /// The comb and allpass lengths of the classic Schroeder-Moorer reverb at 44.1 kHz.
@@ -920,15 +1221,157 @@ impl Allpass {
     }
 }
 
+/// The eight line lengths of the Dense network at 44.1 kHz (ADR 0032), 25 to 50 ms.
+const DENSE_LINES: [usize; 8] = [1087, 1249, 1427, 1543, 1721, 1871, 2039, 2203];
+/// The four input diffusers, as (length, gain) at 44.1 kHz.
+const DENSE_DIFFUSERS: [(usize, f32); 4] = [(142, 0.75), (107, 0.75), (379, 0.625), (277, 0.625)];
+/// The level into the lines, and out of the Dense network before the mix (set by ear against Classic).
+const DENSE_IN: f32 = 0.35;
+const DENSE_OUT: f32 = 1.0;
+/// 1/sqrt(8): the Hadamard matrix is orthonormal with it.
+const HADAMARD_SCALE: f32 = 0.353_553_4;
+/// The envelope at which the ducking is complete: -12 dBFS.
+const DUCK_FULL: f32 = 0.251_188_6;
+
+/// Entry (i, j) of the 8 x 8 Hadamard matrix before scaling: +1 or -1.
+fn hadamard(i: usize, j: usize) -> f32 {
+    if (i & j).count_ones() % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The damping pole for a line whose DC gain is `g` and whose gain at 5 kHz is `g_hi`:
+/// H(z) = g (1 - p) / (1 - p z^-1), so the line never adds gain.
+fn damping_pole(g: f32, g_hi: f32, fs: f32) -> f32 {
+    let r = (g_hi / g).clamp(0.0, 1.0);
+    if r >= 0.999_999 {
+        return 0.0;
+    }
+    let w = (TAU * 5_000.0 / fs).min(PI * 0.9);
+    let r2 = r * r;
+    let b = (1.0 - r2 * w.cos()) / (1.0 - r2);
+    (b - (b * b - 1.0).max(0.0).sqrt()).clamp(0.0, 0.999)
+}
+
+/// One delay line of the Dense network, with its damping one-pole.
+struct DenseLine {
+    buf: Vec<f32>,
+    pos: usize,
+    /// The line's DC gain for the decay time.
+    g: f32,
+    /// The damping pole: 0 is no damping.
+    p: f32,
+    lp: f32,
+}
+
+/// An allpass with its own gain, for the input diffusers.
+struct DiffAllpass {
+    buf: Vec<f32>,
+    pos: usize,
+    g: f32,
+}
+
+impl DiffAllpass {
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let delayed = self.buf[self.pos];
+        let w = flush(x + self.g * delayed);
+        self.buf[self.pos] = w;
+        self.pos = (self.pos + 1) % self.buf.len();
+        -self.g * w + delayed
+    }
+}
+
+/// The Dense network (ADR 0032): eight damped delay lines fed back through an orthonormal
+/// Hadamard matrix, behind four input diffusers. Its echoes are dense within about 0.1 s, so the
+/// tail sounds like a room rather than separate repeats. Stereo out from two matrix rows.
+pub struct Dense {
+    lines: [DenseLine; 8],
+    diff: [DiffAllpass; 4],
+    sr: f32,
+}
+
+impl Dense {
+    pub fn new(sr: f32) -> Self {
+        let scale = sr / 44_100.0;
+        let len = |n: usize| ((n as f32 * scale).round() as usize).max(2);
+        let lines = std::array::from_fn(|i| DenseLine { buf: vec![0.0; len(DENSE_LINES[i])], pos: 0, g: 0.0, p: 0.0, lp: 0.0 });
+        let diff = std::array::from_fn(|i| DiffAllpass { buf: vec![0.0; len(DENSE_DIFFUSERS[i].0)], pos: 0, g: DENSE_DIFFUSERS[i].1 });
+        let mut d = Self { lines, diff, sr };
+        d.set(dense_t60(0.5), 0.4);
+        d
+    }
+
+    /// `t60` is the time to fall 60 dB at 1 kHz; `damping` 0 to 1 shortens the highs.
+    pub fn set(&mut self, t60: f32, damping: f32) {
+        let t_hi = t60 * (1.0 - 0.9 * damping.clamp(0.0, 1.0));
+        for line in &mut self.lines {
+            let samples = line.buf.len() as f32;
+            line.g = 10f32.powf(-3.0 * samples / (t60 * self.sr));
+            let g_hi = 10f32.powf(-3.0 * samples / (t_hi * self.sr));
+            line.p = damping_pole(line.g, g_hi, self.sr);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for line in &mut self.lines {
+            line.buf.fill(0.0);
+            line.lp = 0.0;
+        }
+        for ap in &mut self.diff {
+            ap.buf.fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub fn frame(&mut self, x: f32) -> [f32; 2] {
+        let mut xin = x;
+        for ap in &mut self.diff {
+            xin = ap.process(xin);
+        }
+        let mut out = [0f32; 8];
+        let mut damped = [0f32; 8];
+        for (i, line) in self.lines.iter_mut().enumerate() {
+            out[i] = line.buf[line.pos];
+            line.lp = flush(line.g * (1.0 - line.p) * out[i] + line.p * line.lp);
+            damped[i] = line.lp;
+        }
+        for i in 0..8 {
+            let mut fb = 0.0;
+            for j in 0..8 {
+                fb += hadamard(i, j) * damped[j];
+            }
+            let line = &mut self.lines[i];
+            line.buf[line.pos] = flush(DENSE_IN * hadamard(i, 7) * xin + HADAMARD_SCALE * fb);
+            line.pos = (line.pos + 1) % line.buf.len();
+        }
+        let (mut l, mut r) = (0f32, 0f32);
+        for j in 0..8 {
+            l += hadamard(1, j) * out[j];
+            r += hadamard(2, j) * out[j];
+        }
+        [l * HADAMARD_SCALE, r * HADAMARD_SCALE]
+    }
+}
+
 pub struct Reverb {
     pub(crate) fade: Fade,
     sr: f32,
     combs: [Vec<Comb>; MAX_CHANNELS],
     allpasses: [Vec<Allpass>; MAX_CHANNELS],
+    dense: Dense,
+    engine: ReverbEngine,
     low_cut: Biquad,
     feedback: f32,
     damp: f32,
     mix: f32,
+    /// Ducking: how far the wet dips with the bass, its envelope and the ballistics.
+    duck: f32,
+    duck_env: f32,
+    attack: f32,
+    release: f32,
 }
 
 impl Reverb {
@@ -941,18 +1384,39 @@ impl Reverb {
             combs: std::array::from_fn(|c| COMBS.iter().map(|&l| Comb { buf: vec![0.0; len(l, c)], pos: 0, store: 0.0 }).collect()),
             allpasses: std::array::from_fn(|c| ALLPASSES.iter().map(|&l| Allpass { buf: vec![0.0; len(l, c)], pos: 0 }).collect()),
             low_cut: Biquad::new(Coeffs::PASS),
+            dense: Dense::new(sr),
+            engine: ReverbEngine::Dense,
             feedback: 0.84,
             damp: 0.3,
             mix: 0.3,
+            duck: 0.0,
+            duck_env: 0.0,
+            attack: (-1.0 / (0.010 * sr)).exp(),
+            release: (-1.0 / (0.250 * sr)).exp(),
         }
     }
 
     pub fn set(&mut self, s: &ReverbSettings) {
         self.fade.set(s.on);
+        self.engine = s.engine;
         self.feedback = 0.7 + s.decay.clamp(0.0, 1.0) * 0.28;
         self.damp = 0.05 + (1.0 - s.tone.clamp(0.0, 1.0)) * 0.6;
+        self.dense.set(dense_t60(s.decay), (1.0 - s.tone.clamp(0.0, 1.0)) * 0.8);
         self.mix = s.mix;
+        self.duck = s.duck.clamp(0.0, 1.0);
         self.low_cut.set(Coeffs::highpass(self.sr, reverb_low_cut_hz(s.low_cut), 0.707));
+    }
+
+    /// The wet level while the bass plays: 1 when ducking is off, down to 1 - duck at full level.
+    #[inline]
+    fn duck_gain(&mut self, dry: f32) -> f32 {
+        let level = dry.abs();
+        let coef = if level > self.duck_env { self.attack } else { self.release };
+        self.duck_env = flush(level + coef * (self.duck_env - level));
+        if self.duck == 0.0 {
+            return 1.0;
+        }
+        1.0 - self.duck * (self.duck_env / DUCK_FULL).min(1.0)
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -960,14 +1424,29 @@ impl Reverb {
         if fade == 0.0 {
             return;
         }
-        let input = self.low_cut.process(mono(frame, n)) * 0.03;
-        for c in 0..n {
-            let mut wet: f32 = self.combs[c].iter_mut().map(|comb| comb.process(input, self.feedback, self.damp)).sum();
-            for ap in &mut self.allpasses[c] {
-                wet = ap.process(wet);
+        let dry = mono(frame, n);
+        let duck = self.duck_gain(dry);
+        let input = self.low_cut.process(dry);
+        let mut wet = [0f32; MAX_CHANNELS];
+        let gain = match self.engine {
+            ReverbEngine::Classic => {
+                for c in 0..n {
+                    let mut w: f32 = self.combs[c].iter_mut().map(|comb| comb.process(input * 0.03, self.feedback, self.damp)).sum();
+                    for ap in &mut self.allpasses[c] {
+                        w = ap.process(w);
+                    }
+                    wet[c] = w;
+                }
+                3.0
             }
+            ReverbEngine::Dense => {
+                wet = self.dense.frame(input);
+                DENSE_OUT
+            }
+        };
+        for c in 0..n {
             let x = &mut frame[c];
-            let out = *x + wet * self.mix * 3.0;
+            let out = *x + wet[c] * self.mix * gain * duck;
             *x += (out - *x) * fade;
         }
     }
@@ -982,6 +1461,8 @@ impl Reverb {
                 ap.buf.fill(0.0);
             }
         }
+        self.dense.reset();
+        self.duck_env = 0.0;
         self.low_cut.reset();
     }
 }
@@ -1319,11 +1800,93 @@ mod tests {
         assert!(rms(&out[44_000..]) < rms(&out[10_000..20_000]) * 0.01);
     }
 
+    /// A plucked bass note as ADR 0034 measured it: harmonics at `1/k^tilt`, each decaying faster
+    /// than the one below, the fundamental at `fund` against the rest.
+    fn pluck(hz: f32, tilt: f32, fund: f32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let mut v = 0.0;
+                for k in 1..=8 {
+                    let kf = k as f32;
+                    let decay = 0.6 / (1.0 + 0.3 * (kf - 1.0));
+                    let level = if k == 1 { fund } else { 1.0 };
+                    v += level * kf.powf(-tilt) * (-t / decay).exp() * (TAU * kf * hz * t).sin();
+                }
+                0.4 * v / (1.0 + tilt)
+            })
+            .collect()
+    }
+
+    /// The tracker's pitch for each sample of `x`, before the oscillator's glide (ADR 0034 measured
+    /// the tracker, so the glide's ~13 ms slide over an octave is not counted here).
+    fn synth_pitch(x: &[f32]) -> Vec<f32> {
+        let mut s = Synth::new(SR);
+        s.set(&SynthSettings { on: true, dry: 0.0, synth: 1.0, sens: 0.6, ctrl: 0.5, voice: 0 });
+        x.iter()
+            .map(|&v| {
+                let mut frame: Frame = [v, 0.0];
+                s.process(&mut frame, 1);
+                s.tracked_hz()
+            })
+            .collect()
+    }
+
+    /// The share of `track` (in percent) more than 50 cents off `hz`, and more than an octave off.
+    fn glitch_and_octave_pct(track: &[f32], hz: f32) -> (f32, f32) {
+        let off = |h: f32| 1200.0 * (h / hz).log2().abs();
+        let n = track.len() as f32;
+        let glitch = track.iter().filter(|&&h| off(h) > 50.0).count() as f32;
+        let octave = track.iter().filter(|&&h| off(h) > 600.0).count() as f32;
+        (100.0 * glitch / n, 100.0 * octave / n)
+    }
+
+    #[test]
+    fn synth_does_not_play_a_weak_fundamental_an_octave_up() {
+        // The second harmonic is the strongest, so zero crossings count two per period. ADR 0034's
+        // MPM check with the sub-octave guard has no steady errors on these (it was 100 % before).
+        for hz in [41.2, 30.87] {
+            let mut x = vec![0.0; 9_600];
+            x.extend(pluck(hz, 0.8, 0.25, 24_000));
+            let track = synth_pitch(&x);
+            // 100 to 350 ms into the note.
+            let steady = &track[9_600 + 4_800..9_600 + 16_800];
+            let (glitch, octave) = glitch_and_octave_pct(steady, hz);
+            assert!(glitch < 1.0 && octave < 1.0, "{hz} Hz weak fundamental: glitch {glitch} %, octave {octave} %");
+        }
+    }
+
+    #[test]
+    fn synth_holds_plucks_and_a_melody_without_octave_errors() {
+        // Each plucked note's steady part, 100 to 700 ms, in a melody of E1, A1, B0, E1 (ADR 0034).
+        let seq = [(41.2, 1.0), (55.0, 1.0), (30.87, 1.0), (41.2, 1.0)];
+        let mut x = Vec::new();
+        for (hz, fund) in seq {
+            x.extend(pluck(hz, 1.0, fund, 38_400));
+        }
+        let track = synth_pitch(&x);
+        for (k, (hz, _)) in seq.iter().enumerate() {
+            let steady = &track[k * 38_400 + 4_800..k * 38_400 + 33_600];
+            let (glitch, octave) = glitch_and_octave_pct(steady, *hz);
+            assert!(glitch < 1.0 && octave < 1.0, "melody note {hz} Hz: glitch {glitch} %, octave {octave} %");
+        }
+    }
+
+    #[test]
+    fn synth_locks_on_the_first_period_of_a_pluck() {
+        // The first pitch comes from the zero crossings, about one period after onset (ADR 0034).
+        let mut x = vec![0.0; 9_600];
+        x.extend(pluck(55.0, 1.0, 1.0, 24_000));
+        let track = synth_pitch(&x);
+        let at = |ms: usize| track[9_600 + ms * 48];
+        assert!((at(120) - 55.0).abs() < 2.0, "{}", at(120));
+    }
+
     #[test]
     fn fuzz_adds_upper_harmonics_and_stays_bounded() {
         let upper_share = |fuzz: f32| {
             let mut fz = Fuzz::new(SR);
-            fz.set(&FuzzSettings { on: true, fuzz, tone: 1.0, blend: 0.0, level_db: 0.0 });
+            fz.set(&FuzzSettings { on: true, fuzz, tone: 1.0, blend: 0.0, level_db: 0.0, bias: 0.0 });
             let out = run(24_000, |i| sine(i, 55.0, 0.3), |f| fz.process(f, 1));
             assert!(out.iter().all(|v| v.abs() < 2.0));
             let mut hp = [Biquad::new(Coeffs::highpass(SR, 400.0, 0.707)), Biquad::new(Coeffs::highpass(SR, 400.0, 0.707))];
@@ -1343,13 +1906,101 @@ mod tests {
     fn fuzz_blend_brings_back_clean_lows_only() {
         let level = |blend: f32, hz: f32| {
             let mut fz = Fuzz::new(SR);
-            fz.set(&FuzzSettings { on: true, fuzz: 0.0, tone: 1.0, blend, level_db: -60.0 });
+            fz.set(&FuzzSettings { on: true, fuzz: 0.0, tone: 1.0, blend, level_db: -60.0, bias: 0.0 });
             rms(&run(24_000, |i| sine(i, hz, 0.1), |f| fz.process(f, 1))[12_000..])
         };
         // With the fuzz turned right down, Blend lets the fundamental of a low E through but
         // not the highs.
         assert!(level(1.0, 41.2) > 0.08, "{}", level(1.0, 41.2));
         assert!(level(1.0, 2_000.0) < 0.01, "{}", level(1.0, 2_000.0));
+    }
+
+    /// Amplitude of a sine at `hz` in `x`, from a Hann-windowed DFT (calibrated: a sine of
+    /// amplitude A reads A).
+    fn amp_at(x: &[f32], hz: f64) -> f64 {
+        let n = x.len();
+        let w = std::f64::consts::TAU * hz / SR as f64;
+        let (mut re, mut im, mut wsum) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let h = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (n as f64 - 1.0)).cos();
+            let (s, c) = (w * i as f64).sin_cos();
+            re += v as f64 * h * c;
+            im += v as f64 * h * s;
+            wsum += h;
+        }
+        2.0 * (re * re + im * im).sqrt() / wsum
+    }
+
+    fn fuzz_with_bias(bias: f32) -> Fuzz {
+        let mut fz = Fuzz::new(SR);
+        fz.set(&FuzzSettings { on: true, fuzz: 1.0, tone: 1.0, blend: 0.0, level_db: 0.0, bias });
+        fz
+    }
+
+    /// dBc of whatever lands at `at_hz` from a 7.3 kHz sine at fuzz 1, tone 1, blend 0 (the
+    /// ADR 0025 setting). 18.8 kHz is the folded 4th harmonic.
+    fn folded_dbc(bias: f32, at_hz: f64) -> f64 {
+        let mut fz = fuzz_with_bias(bias);
+        let out = run(24_000 + 14_400, |i| sine(i, 7_300.0, 0.3), |f| fz.process(f, 1));
+        let x = &out[14_400..];
+        20.0 * (amp_at(x, at_hz).max(1e-12) / amp_at(x, 7_300.0).max(1e-12)).log10()
+    }
+
+    /// The share of the 2nd to 8th harmonics' power that sits in the even ones, for a plucked
+    /// low E 1.5 s into its decay (decay constant 0.6 s).
+    fn even_share_late_in_a_pluck(bias: f32) -> f64 {
+        let mut fz = fuzz_with_bias(bias);
+        let pluck = |i: usize| {
+            let t = i as f64 / SR as f64;
+            (0.3 * (-t / 0.6).exp() * (std::f64::consts::TAU * 41.2 * t).sin()) as f32
+        };
+        let out = run(2 * 48_000, pluck, |f| fz.process(f, 1));
+        let x = &out[72_000..84_000];
+        let pows: Vec<f64> = (1..=8).map(|k| amp_at(x, 41.2 * k as f64).powi(2)).collect();
+        let total: f64 = pows[1..].iter().sum();
+        let even: f64 = [1usize, 3, 5, 7].iter().map(|&i| pows[i]).sum();
+        even / total
+    }
+
+    #[test]
+    fn fuzz_bias_stays_bounded_and_finite() {
+        let mut fz = fuzz_with_bias(1.0);
+        let out = run(48_000, |i| sine(i, 41.2, 1.0), |f| fz.process(f, 1));
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() < 2.0));
+    }
+
+    #[test]
+    fn fuzz_bias_does_not_alias_more_than_the_clean_fuzz() {
+        // ADR 0036: the drifting bias makes even harmonics that fold back to 18.8 kHz. The
+        // anti-alias low-pass after the clip keeps the full bias within 1 dB of the static fuzz's
+        // folded 4th as it stood before ADR 0036 (-87.2 dBc, measured here). Relative to the
+        // current static fuzz the bias still costs about 6 dB, so this bar is absolute.
+        const STATIC_FOLDED_4TH_DBC: f64 = -87.2;
+        let biased = folded_dbc(1.0, 18_800.0);
+        assert!(biased <= STATIC_FOLDED_4TH_DBC + 1.0, "biased {biased:.1} dBc");
+        assert!(folded_dbc(1.0, 11_500.0) <= folded_dbc(0.0, 11_500.0) + 1.0);
+    }
+
+    #[test]
+    fn fuzz_bias_makes_a_decaying_note_break_up() {
+        // The static fuzz's even share stays at zero as the note dies; the biased one's grows.
+        assert!(even_share_late_in_a_pluck(0.0) < 0.01, "{}", even_share_late_in_a_pluck(0.0));
+        assert!(even_share_late_in_a_pluck(1.0) > 0.02, "{}", even_share_late_in_a_pluck(1.0));
+    }
+
+    /// Prints the measurements ADR 0036 quotes. Run with `cargo test --lib print_fuzz_bias -- --nocapture --ignored`.
+    #[test]
+    #[ignore]
+    fn print_fuzz_bias_measurements() {
+        for bias in [0.0f32, 0.25, 0.5, 1.0] {
+            eprintln!(
+                "bias {bias}: folded 3rd {:.1}, 4th {:.1}, 5th {:.1} dBc; late pluck even share {:.3}",
+                folded_dbc(bias, 26_100.0),
+                folded_dbc(bias, 18_800.0),
+                folded_dbc(bias, 11_500.0),
+                even_share_late_in_a_pluck(bias)
+            );
+        }
     }
 
     #[test]
@@ -1370,7 +2021,7 @@ mod tests {
 
     /// A plucked low E (41.2 Hz) from 0.5 s, decaying with a 0.9 s time constant from about
     /// -6 dBFS peak, with a few harmonics, as the gate's research scene (ADR 0039).
-    fn pluck(i: usize) -> f32 {
+    fn gate_pluck(i: usize) -> f32 {
         let t = i as f32 / SR - 0.5;
         if t < 0.0 {
             return 0.0;
@@ -1382,13 +2033,13 @@ mod tests {
     }
 
     /// Mains hum at `hz` with a second harmonic, at `db`.
-    fn hum(i: usize, hz: f32, db: f32) -> f32 {
+    fn gate_hum(i: usize, hz: f32, db: f32) -> f32 {
         let t = i as f32 / SR;
         db_to_gain(db) * ((TAU * hz * t).sin() + 0.4 * (TAU * 2.0 * hz * t).sin())
     }
 
     /// Counts the closes of the gate over a run, from one frame to the next.
-    fn closes(open: &[bool]) -> usize {
+    fn gate_closes(open: &[bool]) -> usize {
         open.windows(2).filter(|w| w[0] && !w[1]).count()
     }
 
@@ -1412,11 +2063,11 @@ mod tests {
         g.set(&gate_at(-45.0));
         let mut open = Vec::new();
         for i in 0..(6.5 * SR) as usize {
-            let mut f: Frame = [pluck(i), 0.0];
+            let mut f: Frame = [gate_pluck(i), 0.0];
             g.process(&mut f, 1);
             open.push(g.is_open());
         }
-        assert!(closes(&open[(0.5 * SR) as usize..]) <= 1, "{}", closes(&open));
+        assert!(gate_closes(&open[(0.5 * SR) as usize..]) <= 1, "{}", gate_closes(&open));
         assert!(!open[open.len() - 1]);
     }
 
@@ -1428,7 +2079,7 @@ mod tests {
             g.set(&GateSettings { mains, ..gate_at(-45.0) });
             let mut last = false;
             for i in 0..(4.0 * SR) as usize {
-                let mut f: Frame = [hum(i, if mains == GateMains::Sixty { 60.0 } else { 50.0 }, -42.0), 0.0];
+                let mut f: Frame = [gate_hum(i, if mains == GateMains::Sixty { 60.0 } else { 50.0 }, -42.0), 0.0];
                 g.process(&mut f, 1);
                 last = g.is_open();
             }
@@ -1494,7 +2145,7 @@ mod tests {
         let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
         assert!(hi > lo * 1.5, "{lo} {hi}");
         let mut fl = Flanger::new(SR);
-        fl.set(&FlangerSettings { on: true, rate_hz: 0.5, depth: 1.0, feedback: 0.9, mix: 1.0 });
+        fl.set(&FlangerSettings { on: true, rate_hz: 0.5, depth: 1.0, feedback: 0.9, mix: 1.0, ..FL_OFF });
         let out = run(48_000, |i| sine(i, 1_000.0, 0.3), |f| fl.process(f, 1));
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 5.0));
     }
@@ -1502,10 +2153,83 @@ mod tests {
     #[test]
     fn flanger_keeps_the_lows_out_of_the_flanged_copy() {
         let mut fl = Flanger::new(SR);
-        fl.set(&FlangerSettings { on: true, rate_hz: 0.2, depth: 0.0, feedback: 0.0, mix: 1.0 });
+        fl.set(&FlangerSettings { on: true, rate_hz: 0.2, depth: 0.0, feedback: 0.0, mix: 1.0, ..FL_OFF });
         let out = run(48_000, |i| sine(i, 40.0, 0.3), |f| fl.process(f, 1));
         // At 40 Hz the 0.5 ms copy is in phase, but the low cut takes most of it away.
         assert!(rms(&out[24_000..]) < 0.3 / 2f32.sqrt() * 1.3);
+    }
+
+    /// The flanger's switches off, for tests that set only the knobs they need.
+    const FL_OFF: FlangerSettings = FlangerSettings {
+        on: true,
+        rate_hz: 0.25,
+        depth: 0.6,
+        feedback: 0.5,
+        mix: 0.6,
+        log_sweep: false,
+        through_zero: false,
+        regen_invert: false,
+    };
+
+    /// The fractional-delay error of a read, against the ideal sine at 8 kHz (sum of squares).
+    fn read_error(hermite: bool, delay: f32) -> f32 {
+        let mut line = DelayLine::new(512);
+        let w = TAU * 8_000.0 / SR;
+        let mut err = 0.0f32;
+        for n in 0..2_000usize {
+            line.push((w * n as f32).sin());
+            if n >= 200 {
+                let y = if hermite { line.read_hermite(delay) } else { line.read(delay) };
+                let want = (w * (n as f32 + 1.0 - delay)).sin();
+                err += (y - want) * (y - want);
+            }
+        }
+        err
+    }
+
+    #[test]
+    fn hermite_read_tracks_the_top_end_better_than_linear() {
+        for &d in &[24.25f32, 60.5, 120.37] {
+            assert!(read_error(true, d) < read_error(false, d) * 0.5, "{d}");
+        }
+    }
+
+    #[test]
+    fn through_zero_with_no_sweep_cancels_the_wet() {
+        let mut fl = Flanger::new(SR);
+        fl.set(&FlangerSettings { depth: 0.0, mix: 1.0, through_zero: true, ..FL_OFF });
+        let out = run(48_000, |i| sine(i, 1_000.0, 0.3), |f| fl.process(f, 1));
+        assert!(rms(&out[24_000..]) < 1e-4, "{}", rms(&out[24_000..]));
+    }
+
+    #[test]
+    fn through_zero_keeps_the_lows_out_of_the_wet() {
+        let mut fl = Flanger::new(SR);
+        fl.set(&FlangerSettings { rate_hz: 0.2, depth: 1.0, mix: 1.0, through_zero: true, ..FL_OFF });
+        let out = run(48_000, |i| sine(i, 40.0, 0.3), |f| fl.process(f, 1));
+        assert!(rms(&out[24_000..]) < 0.1, "{}", rms(&out[24_000..]));
+    }
+
+    #[test]
+    fn the_log_sweep_moves_in_equal_steps_of_octaves() {
+        let oct = |lfo: f32| (flanger_delay_ms(1.0, lfo + 1e-3, true) / flanger_delay_ms(1.0, lfo - 1e-3, true)).log2() / 2e-3;
+        assert!((oct(0.1) - oct(0.9)).abs() < 1e-2, "{} {}", oct(0.1), oct(0.9));
+        let lin = |lfo: f32| (flanger_delay_ms(1.0, lfo + 1e-3, false) / flanger_delay_ms(1.0, lfo - 1e-3, false)).log2() / 2e-3;
+        assert!(lin(0.1) > 2.0 * lin(0.9));
+    }
+
+    #[test]
+    fn inverted_regen_stays_bounded_and_changes_the_sound() {
+        let input = |i| sine(i, 55.0, 0.3);
+        let mut a = Flanger::new(SR);
+        a.set(&FlangerSettings { feedback: 0.9, ..FL_OFF });
+        let plain = run(48_000, input, |f| a.process(f, 1));
+        let mut b = Flanger::new(SR);
+        b.set(&FlangerSettings { feedback: 0.9, regen_invert: true, ..FL_OFF });
+        let inverted = run(48_000, input, |f| b.process(f, 1));
+        assert!(inverted.iter().all(|v| v.is_finite() && v.abs() < 5.0));
+        let diff: f32 = plain.iter().zip(&inverted).map(|(p, q)| (p - q).abs()).sum();
+        assert!(diff > 1.0, "{diff}");
     }
 
     #[test]
@@ -1518,13 +2242,114 @@ mod tests {
 
     #[test]
     fn reverb_has_a_tail_that_dies_away() {
+        for engine in [ReverbEngine::Classic, ReverbEngine::Dense] {
+            let mut rv = Reverb::new(SR);
+            rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, engine, duck: 0.0 });
+            let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
+            let tail = rms(&out[9_600..19_200]);
+            assert!(tail > 1e-3, "{engine:?} {tail}");
+            assert!(rms(&out[86_000..]) < tail * 0.1, "{engine:?}");
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn hadamard_rows_are_orthonormal() {
+        for i in 0..8 {
+            for j in 0..8 {
+                let d: f32 = (0..8).map(|k| hadamard(i, k) * hadamard(j, k)).sum::<f32>() * HADAMARD_SCALE * HADAMARD_SCALE;
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((d - want).abs() < 1e-5, "{i} {j} {d}");
+            }
+        }
+    }
+
+    /// The broadband T60 from the Schroeder integral, fitted between -5 and -25 dB.
+    fn t60_of(ir: &[f32]) -> f64 {
+        let n = ir.len();
+        let mut edc = vec![0f64; n];
+        let mut acc = 0f64;
+        for i in (0..n).rev() {
+            acc += (ir[i] * ir[i]) as f64;
+            edc[i] = acc;
+        }
+        let db0 = 10.0 * edc[0].log10();
+        let (mut ts, mut ds) = (Vec::new(), Vec::new());
+        for (i, e) in edc.iter().enumerate() {
+            let db = 10.0 * e.max(1e-30).log10() - db0;
+            if (-25.0..=-5.0).contains(&db) {
+                ts.push(i as f64 / SR as f64);
+                ds.push(db);
+            }
+        }
+        let n = ts.len() as f64;
+        let (mt, my) = (ts.iter().sum::<f64>() / n, ds.iter().sum::<f64>() / n);
+        let num: f64 = ts.iter().zip(&ds).map(|(a, b)| (a - mt) * (b - my)).sum();
+        let den: f64 = ts.iter().map(|a| (a - mt) * (a - mt)).sum();
+        -60.0 / (num / den)
+    }
+
+    #[test]
+    fn dense_decays_at_the_time_it_is_set_for() {
+        let mut d = Dense::new(SR);
+        d.set(1.5, 0.0);
+        let mut ir = vec![0f32; (5.0 * SR) as usize];
+        for (i, v) in ir.iter_mut().enumerate() {
+            *v = d.frame(if i == 0 { 1.0 } else { 0.0 })[0];
+        }
+        assert!(ir.iter().all(|v| v.is_finite()));
+        let t = t60_of(&ir);
+        assert!((t - 1.5).abs() < 0.15, "t60 {t}");
+    }
+
+    #[test]
+    fn dense_builds_its_echoes_into_a_dense_tail_quickly() {
+        let mut d = Dense::new(SR);
+        d.set(dense_t60(0.5), 0.4);
+        let ir: Vec<f32> = (0..(0.2 * SR) as usize).map(|i| d.frame(if i == 0 { 1.0 } else { 0.0 })[0]).collect();
+        // Normalized echo density over 20 ms at 0.1 s: 1 is what a fully mixed tail gives.
+        let start = (0.1 * SR) as usize;
+        let seg = &ir[start..start + (0.02 * SR) as usize];
+        let rms = (seg.iter().map(|x| x * x).sum::<f32>() / seg.len() as f32).sqrt();
+        let density = seg.iter().filter(|x| x.abs() > rms).count() as f32 / seg.len() as f32 / 0.3173;
+        assert!(density > 0.8, "density {density}");
+    }
+
+    #[test]
+    fn dense_stays_bounded_and_decays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0 });
-        let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
-        let tail = rms(&out[9_600..19_200]);
-        assert!(tail > 1e-3, "{tail}");
-        assert!(rms(&out[86_000..]) < tail * 0.1);
-        assert!(out.iter().all(|v| v.is_finite()));
+        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 0.0 });
+        let out = run(6 * 44_100, |i| if i < 4_800 { sine(i, 41.2, 0.9) } else { 0.0 }, |f| rv.process(f, 2));
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() < 10.0));
+        assert!(rms(&out[5 * 44_100..]) < 1e-2);
+    }
+
+    /// Wet energy of each network for the same burst, at a full mix.
+    fn wet_energy(engine: ReverbEngine) -> f32 {
+        let mut rv = Reverb::new(SR);
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine, duck: 0.0 });
+        let out = run(4 * SR as usize, |i| if i < 24_000 { sine(i, 110.0, 0.3) } else { 0.0 }, |f| rv.process(f, 1));
+        out.iter().map(|v| v * v).sum()
+    }
+
+    #[test]
+    fn dense_is_about_as_loud_as_classic() {
+        let ratio = (wet_energy(ReverbEngine::Dense) / wet_energy(ReverbEngine::Classic)).sqrt();
+        assert!((0.5..=2.0).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn ducking_pulls_the_wet_down_while_the_bass_plays() {
+        let mut rv = Reverb::new(SR);
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 1.0 });
+        for _ in 0..4_800 {
+            rv.duck_gain(0.5);
+        }
+        assert!(rv.duck_gain(0.5) < 0.05);
+        for _ in 0..SR as usize {
+            rv.duck_gain(0.0);
+        }
+        assert!(rv.duck_gain(0.0) > 0.95);
     }
 
     #[test]
