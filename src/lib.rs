@@ -17,6 +17,7 @@ pub mod chain;
 pub mod effects;
 pub mod pitch;
 pub mod layout;
+pub mod pages;
 pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
@@ -470,6 +471,9 @@ pub struct BassPedalboardParams {
     /// How wide each pedal is on the board, saved with the session (ADR 0014).
     #[persist = "widths"]
     pub widths: layout::PedalWidths,
+    /// The page of the board the editor shows, saved with the session (ADR 0024).
+    #[persist = "board-page"]
+    pub page: pages::BoardPage,
     /// The name of the user preset the editor last loaded or saved, or empty for none. Saved
     /// with the session, not a parameter (ADR 0020).
     #[persist = "user-preset"]
@@ -566,6 +570,7 @@ impl Default for BassPedalboardParams {
         Self {
             order: chain::ChainOrder::default(),
             widths: layout::PedalWidths::default(),
+            page: pages::BoardPage::default(),
             user_preset: Arc::new(RwLock::new(String::new())),
             nam_path: Arc::new(Mutex::new(String::new())),
             ir_path: Arc::new(Mutex::new(String::new())),
@@ -1169,6 +1174,17 @@ mod tests {
         let loaded = BassPedalboardParams::default();
         loaded.deserialize_fields(&saved);
         assert_eq!(loaded.widths.get()[chain::Pedal::Eq as usize], 2.0);
+    }
+
+    #[test]
+    fn the_board_page_is_saved_with_the_session() {
+        let params = BassPedalboardParams::default();
+        params.page.set(pages::Page::B);
+        let saved = params.serialize_fields();
+        assert!(saved.contains_key("board-page"), "{saved:?}");
+        let loaded = BassPedalboardParams::default();
+        loaded.deserialize_fields(&saved);
+        assert_eq!(loaded.page.get(), pages::Page::B);
     }
 
     #[test]
