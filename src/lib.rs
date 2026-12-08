@@ -29,6 +29,8 @@ pub mod preset_menu;
 pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
+#[cfg(test)]
+mod tuner_research;
 pub mod filter;
 pub mod quantize;
 // Wah research prototype (ADR 0037): test-only, not part of the plugin.
