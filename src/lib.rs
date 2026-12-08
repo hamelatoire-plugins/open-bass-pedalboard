@@ -28,6 +28,8 @@ mod tremolo_research;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
+#[cfg(test)]
+mod freeze_research;
 pub mod layout;
 pub mod pages;
 #[cfg(test)]
