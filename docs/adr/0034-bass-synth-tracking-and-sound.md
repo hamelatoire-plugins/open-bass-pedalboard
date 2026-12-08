@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Bass synth tracking and sound: research and a recommendation
@@ -7,8 +7,37 @@ status: proposed
 The synth (ADR 0018) follows a bass note from its zero crossings and plays an oscillator through a
 peak-swept filter. It works on steady, clean notes. This ADR asks how it could track bass notes
 better, and sound more like a bass synth pedal or a classic mono synth, and measures the options
-before anything is built. Nothing here changes the plugin: the prototypes are test-only in
-`src/synth_research.rs`, and `Synth` is unchanged.
+before anything is built. The prototypes were test-only in `src/synth_research.rs`; that file is
+gone now, and the built tracker is in `Synth` (`src/effects.rs`). See "What was built" below.
+
+## What was built
+
+- **Option 2, the hybrid tracker.** `Synth` takes its pitch from zero crossings for the first
+  period, then from an MPM check (window of six periods of the zero-crossing pitch, 512 to 1024
+  decimated samples, clarity 0.9) with the sub-octave guard on the MPM pick. It runs every 10 ms
+  rather than 5 ms (the ADR's first option for CPU). The MPM buffers are allocated in `Synth::new`,
+  and the lag energies use prefix sums, so `process` allocates nothing and adds no latency.
+- **Measured CPU** (release, this machine, scalar, no SIMD or FFT): about 22 ms of CPU per second
+  of audio for the MPM check, against 67 ms/s for the 5 ms version. The zero-crossing tracker
+  is unchanged. An FFT-based NSDF would cut this further; not done.
+- **The default sound changes**: the weak fundamental no longer plays an octave up. There is no
+  switch back to the old tracker; `Synth` has no new control, and no parameter id or `Pedal`
+  number changed.
+- **Tests** (`effects::tests`, moved from the prototype): a weak E1 and B0 fundamental have no
+  steady glitch or octave errors from 100 to 350 ms; plucks and a melody have none either; the
+  first pitch of a pluck arrives within about one period. They check the tracker's pitch before
+  the oscillator's glide (`Synth::tracked_hz`), as the measurements above did. The 4 ms glide
+  still takes about 13 ms to slide an octave, so the audible pitch lags a little on a fix.
+
+## Not built
+
+- **Option 4, the ladder filter mode.** The ADR says to add it only after it has been listened to
+  on a real bass, and nobody has done that yet. It is not in the plugin.
+- **Option 5, oscillator drift, hard sync and envelope retrigger.** The ADR says to prototype and
+  measure these first. That has not been done.
+- **The first note.** As the ADR says, no faster lock is promised: the first pitch still comes
+  about one period after onset.
+- **Listening.** The tests check pitch and octave errors, not how it sounds on a real bass.
 
 ## What was measured
 

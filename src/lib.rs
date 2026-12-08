@@ -27,9 +27,6 @@ mod phaser_research;
 pub mod pitch;
 pub mod layout;
 pub mod pages;
-// Test-only research prototypes for the synth's tracking (ADR 0034). Not in the plugin.
-#[cfg(test)]
-mod synth_research;
 pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
