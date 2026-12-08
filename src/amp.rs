@@ -3,6 +3,7 @@
 //! through the `Engines` mailboxes. A new engine crossfades with the old one, and the old one
 //! goes back to the loader to be freed, so the audio thread never allocates or frees.
 
+use crate::cabinet;
 use crate::dsp::{db_to_gain, flush, Biquad, Coeffs, DelayLine, Fade};
 use crate::engine::{CabEngine, Mailbox, ModelEngine};
 use crate::loading::Engines;
@@ -72,25 +73,40 @@ impl<T> Slot<T> {
 
 // ------------------------------------------------------------------------- NAM
 
+/// The crossover's range: below it the bass skips the capture (ADR 0047).
+pub const NAM_MIN_HZ: f32 = 80.0;
+pub const NAM_MAX_HZ: f32 = 200.0;
+/// Where the crossover starts unless the player moves it (ADR 0047).
+pub const NAM_DEFAULT_HZ: f32 = 150.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NamSettings {
     pub on: bool,
     pub input_db: f32,
     pub output_db: f32,
-    /// Clean bass beside the model, 0 to 1: a DI under the amp.
-    pub blend: f32,
+    /// The clean-low crossover (ADR 0047): the lows below it skip the capture, as a DI under the
+    /// amp, and the capture plays the rest. It replaces the full-band Clean blend.
+    pub crossover_hz: f32,
     /// Bring every capture to the same loudness, from the file's metadata.
     pub normalize: bool,
 }
 
 pub struct NamPedal {
     pub(crate) fade: Fade,
+    sr: f32,
     slot: Slot<ModelEngine>,
     crossfade: usize,
-    /// The clean signal, delayed by the model's latency so the blend lines up.
+    /// The clean bass below the crossover: a fourth-order low-pass, run on the mono input.
+    low: [Biquad; 2],
+    /// The clean lows, delayed by the model's latency so they line up with the capture.
+    low_line: DelayLine,
+    /// The clean signal per channel, delayed by the model's latency: the fade's dry side.
     dry: [DelayLine; MAX_CHANNELS],
     s: NamSettings,
+    /// The input above the crossover, which goes through the capture.
     xs: [f32; CHUNK],
+    /// The input below the crossover, which skips it.
+    lows: [f32; CHUNK],
     ys: [f32; CHUNK],
     olds: [f32; CHUNK],
 }
@@ -99,11 +115,15 @@ impl NamPedal {
     pub fn new(sr: f32) -> Self {
         Self {
             fade: Fade::new(false, sr),
+            sr,
             slot: Slot::default(),
             crossfade: ((CROSSFADE_SECONDS * sr) as usize).max(1),
+            low: [Biquad::new(Coeffs::PASS); 2],
+            low_line: DelayLine::new(MAX_LATENCY + 4),
             dry: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
-            s: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
+            s: NamSettings { on: false, input_db: 0.0, output_db: 0.0, crossover_hz: NAM_DEFAULT_HZ, normalize: true },
             xs: [0.0; CHUNK],
+            lows: [0.0; CHUNK],
             ys: [0.0; CHUNK],
             olds: [0.0; CHUNK],
         }
@@ -111,6 +131,9 @@ impl NamPedal {
 
     pub fn set(&mut self, s: &NamSettings) {
         self.fade.set(s.on);
+        let lo = Coeffs::lowpass(self.sr, s.crossover_hz.clamp(NAM_MIN_HZ, NAM_MAX_HZ), 0.707);
+        self.low[0].set(lo);
+        self.low[1].set(lo);
         self.s = *s;
     }
 
@@ -161,9 +184,13 @@ impl NamPedal {
         }
         let input = db_to_gain(self.s.input_db);
         let output = db_to_gain(self.s.output_db);
-        for (x, frame) in self.xs[..len].iter_mut().zip(frames.iter()) {
-            // The model is mono: it plays the channels' average.
-            *x = frame[..n].iter().sum::<f32>() / n.max(1) as f32 * input;
+        for (t, frame) in frames[..len].iter().enumerate() {
+            // The model is mono: it plays the channels' average. The clean lows skip it (ADR 0047).
+            let x = frame[..n].iter().sum::<f32>() / n.max(1) as f32 * input;
+            let first = self.low[0].process(x);
+            let low = self.low[1].process(first);
+            self.lows[t] = low;
+            self.xs[t] = x - low;
         }
         let Some(model) = self.slot.current.as_mut() else { return };
         model.process_block(&self.xs[..len], &mut self.ys[..len]);
@@ -177,16 +204,20 @@ impl NamPedal {
         }
         for t in 0..len {
             let mut y = self.ys[t] * new_level;
+            // The lows follow the capture's level, so they keep their balance with the model.
+            let mut lows_level = new_level;
             if fading {
                 let share = self.slot.fade(&engines.models, self.crossfade);
                 let o = self.olds[t] * old_level;
                 y = o + (y - o) * share;
+                lows_level = old_level + (new_level - old_level) * share;
             }
+            let low = Self::delayed(&mut self.low_line, self.lows[t] * lows_level, latency);
             let fade = self.fade.next();
             let frame = &mut frames[t];
             for (x, line) in frame[..n].iter_mut().zip(&mut self.dry) {
                 let dry = Self::delayed(line, *x, latency);
-                let wet = flush(y * output + dry * self.s.blend);
+                let wet = flush((y + low) * output);
                 *x = dry + (wet - dry) * fade;
             }
         }
@@ -196,6 +227,10 @@ impl NamPedal {
         if let Some(m) = self.slot.current.as_mut() {
             m.reset();
         }
+        for b in &mut self.low {
+            b.reset();
+        }
+        self.low_line.reset();
         for l in &mut self.dry {
             l.reset();
         }
@@ -214,6 +249,10 @@ pub struct CabSettings {
     pub low_cut: f32,
     /// 0 to 1: 2 to 16 kHz.
     pub high_cut: f32,
+    /// The built-in cabinet, played when no IR is loaded (ADR 0040): indices into `cabinet`.
+    pub cab_type: usize,
+    pub enclosure: usize,
+    pub mic: usize,
 }
 
 pub fn cab_low_cut_hz(low_cut: f32) -> f32 {
@@ -224,6 +263,8 @@ pub fn cab_high_cut_hz(high_cut: f32) -> f32 {
     2_000.0 * 8f32.powf(high_cut.clamp(0.0, 1.0))
 }
 
+/// The Cab IR pedal. With no IR loaded it plays the built-in cabinet (ADR 0040); with one, the
+/// IR, which takes over over the same crossfade as a new IR. The cut and level go after either.
 pub struct CabPedal {
     pub(crate) fade: Fade,
     sr: f32,
@@ -231,11 +272,23 @@ pub struct CabPedal {
     crossfade: usize,
     low: [Biquad; MAX_CHANNELS],
     high: [Biquad; MAX_CHANNELS],
+    /// The built-in cabinet's biquads per channel, and how many of them are in use.
+    built: [[Biquad; cabinet::MAX_STAGES]; MAX_CHANNELS],
+    built_stages: usize,
+    /// How much of the output is the IR rather than the built-in cabinet, 0 to 1.
+    ir_share: f32,
     s: CabSettings,
 }
 
 impl CabPedal {
     pub fn new(sr: f32) -> Self {
+        let (stages, count) = cabinet::stages(cabinet::DEFAULT_TYPE, cabinet::DEFAULT_ENCLOSURE, cabinet::DEFAULT_MIC, sr);
+        let mut built = [[Biquad::new(Coeffs::PASS); cabinet::MAX_STAGES]; MAX_CHANNELS];
+        for channel in built.iter_mut() {
+            for (b, c) in channel.iter_mut().zip(stages.iter()) {
+                b.set(*c);
+            }
+        }
         Self {
             fade: Fade::new(false, sr),
             sr,
@@ -243,7 +296,10 @@ impl CabPedal {
             crossfade: ((CROSSFADE_SECONDS * sr) as usize).max(1),
             low: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
             high: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
-            s: CabSettings { on: false, mix: 1.0, level_db: 0.0, low_cut: 0.0, high_cut: 1.0 },
+            built,
+            built_stages: count,
+            ir_share: 0.0,
+            s: CabSettings { on: false, mix: 1.0, level_db: 0.0, low_cut: 0.0, high_cut: 1.0, cab_type: cabinet::DEFAULT_TYPE, enclosure: cabinet::DEFAULT_ENCLOSURE, mic: cabinet::DEFAULT_MIC },
         }
     }
 
@@ -254,9 +310,17 @@ impl CabPedal {
             self.low[c].set(lo);
             self.high[c].set(hi);
         }
+        let (stages, count) = cabinet::stages(s.cab_type, s.enclosure, s.mic, self.sr);
+        self.built_stages = count;
+        for channel in self.built.iter_mut() {
+            for (b, c) in channel.iter_mut().zip(stages.iter()) {
+                b.set(*c);
+            }
+        }
         self.s = *s;
     }
 
+    /// Whether an IR is loaded. Without one the pedal plays the built-in cabinet.
     pub fn has_ir(&self) -> bool {
         self.slot.current.as_ref().is_some_and(|c| !c.is_empty())
     }
@@ -266,31 +330,57 @@ impl CabPedal {
     }
 
     pub fn process_chunk(&mut self, frames: &mut [Frame], n: usize, engines: &Engines) {
-        if self.fade.off() || self.slot.current.is_none() {
+        if self.fade.off() {
             return;
         }
         let level = db_to_gain(self.s.level_db);
+        let ramp = 1.0 / self.crossfade as f32;
         for frame in frames.iter_mut() {
             let share = self.slot.fade(&engines.cabs, self.crossfade);
             let fade = self.fade.next();
-            let Some(cab) = self.slot.current.as_mut() else { return };
-            let stereo = cab.is_stereo() || self.slot.fading.as_ref().is_some_and(|o| o.is_stereo());
-            // A mono IR plays the channels' average once; a stereo one plays each channel.
-            let mono = frame[..n].iter().sum::<f32>() / n.max(1) as f32;
-            let mut wet = [0.0f32; MAX_CHANNELS];
-            for c in 0..if stereo { n } else { 1 } {
-                let input = if stereo { frame[c] } else { mono };
-                let mut v = cab.process(c, input);
-                if let Some(old) = self.slot.fading.as_mut() {
-                    let o = old.process(c, input);
-                    v = o + (v - o) * share;
+            let has_ir = self.has_ir();
+            self.ir_share = if has_ir { (self.ir_share + ramp).min(1.0) } else { (self.ir_share - ramp).max(0.0) };
+            // The built-in cabinet, per channel.
+            let mut built = [0.0f32; MAX_CHANNELS];
+            for c in 0..n {
+                let mut v = frame[c];
+                for stage in self.built[c][..self.built_stages].iter_mut() {
+                    v = stage.process(v);
                 }
-                wet[c] = self.high[c].process(self.low[c].process(v)) * level;
+                built[c] = v;
+            }
+            // The IR, if one is loaded. Without one it's the built-in cabinet, so the blend is a no-op.
+            let mut ir = built;
+            if has_ir {
+                // A mono IR plays the channels' average once; a stereo one plays each channel.
+                let stereo = self.slot.current.as_ref().is_some_and(|c| c.is_stereo()) || self.slot.fading.as_ref().is_some_and(|o| o.is_stereo());
+                let mono = frame[..n].iter().sum::<f32>() / n.max(1) as f32;
+                if let Some(cab) = self.slot.current.as_mut() {
+                    for c in 0..if stereo { n } else { 1 } {
+                        let input = if stereo { frame[c] } else { mono };
+                        let mut v = cab.process(c, input);
+                        if let Some(old) = self.slot.fading.as_mut() {
+                            // An empty old IR is the built-in cabinet, not a pass-through.
+                            let o = if old.is_empty() { built[c] } else { old.process(c, input) };
+                            v = o + (v - o) * share;
+                        }
+                        ir[c] = v;
+                    }
+                    if !stereo {
+                        for c in 1..n {
+                            ir[c] = ir[0];
+                        }
+                    }
+                }
+            }
+            let mut wet = [0.0f32; MAX_CHANNELS];
+            for c in 0..n {
+                let w = built[c] + (ir[c] - built[c]) * self.ir_share;
+                wet[c] = self.high[c].process(self.low[c].process(w)) * level;
             }
             for c in 0..n {
-                let w = if stereo { wet[c] } else { wet[0] };
                 let x = &mut frame[c];
-                let mixed = *x + (w - *x) * self.s.mix;
+                let mixed = *x + (wet[c] - *x) * self.s.mix;
                 *x += (mixed - *x) * fade;
             }
         }
@@ -301,6 +391,9 @@ impl CabPedal {
             c.reset();
         }
         for b in self.low.iter_mut().chain(&mut self.high) {
+            b.reset();
+        }
+        for b in self.built.iter_mut().flatten() {
             b.reset();
         }
     }
@@ -371,28 +464,56 @@ mod tests {
     }
 
     #[test]
-    fn nam_plays_the_model_with_the_clean_blend_lined_up() {
+    fn nam_plays_the_model_above_the_crossover() {
         let mut s = Settings::default();
         s.nam.on = true;
-        s.nam.blend = 0.0;
         let mut board = Board::new(SR);
         board.set_block(&s);
         board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
         post_model(&board, gain_model(0.5, SR));
-        let out = run(&mut board, 4_800, CHUNK, |i| sine(i, 110.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i, 1_000.0));
         assert!(board.has_model());
         assert_eq!(board.latency(), 0, "the same rate needs no resampling");
-        // Past the footswitch's fade, the model halves the level.
+        // Past the footswitch's fade, the model halves a tone well above the crossover.
         for i in 2_000..4_800 {
-            assert!((out[i] - 0.5 * sine(i, 110.0)).abs() < 1e-5, "{i}: {}", out[i]);
+            assert!((out[i] - 0.5 * sine(i, 1_000.0)).abs() < 1e-3, "{i}: {}", out[i]);
         }
-        // Clean blend adds the dry bass back in step with the model.
-        s.nam.blend = 1.0;
+    }
+
+    #[test]
+    fn the_clean_lows_skip_the_capture_and_keep_the_fundamental() {
+        // A silent capture: what comes out below the crossover is the clean bass alone.
+        let mut s = Settings::default();
+        s.nam.on = true;
+        s.nam.crossover_hz = 150.0;
+        let mut board = Board::new(SR);
         board.set_block(&s);
-        let out = run(&mut board, 2_400, CHUNK, |i| sine(i + 4_800, 110.0));
-        for i in 0..2_400 {
-            assert!((out[i] - 1.5 * sine(i + 4_800, 110.0)).abs() < 1e-4, "{i}");
-        }
+        board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        post_model(&board, gain_model(0.0, SR));
+        run(&mut board, 2_400, CHUNK, |i| sine(i, 40.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i + 2_400, 40.0));
+        let peak = out[2_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((0.28..0.31).contains(&peak), "40 Hz came out at {peak}");
+    }
+
+    #[test]
+    fn a_thin_capture_keeps_the_fundamental_through_the_crossover() {
+        // A two-tap difference loses the lows the way a thin capture does (ADR 0047).
+        let mut s = Settings::default();
+        s.nam.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        let thin = NamFile::from_json(&json!({
+            "version": "0.5.4", "architecture": "Linear", "sample_rate": SR,
+            "config": {"receptive_field": 2, "bias": false}, "weights": [1.0, -1.0]
+        }))
+        .expect("a Linear model");
+        post_model(&board, thin);
+        run(&mut board, 2_400, CHUNK, |i| sine(i, 40.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i + 2_400, 40.0));
+        let peak = out[2_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.27, "the fundamental came out at {peak}");
     }
 
     #[test]
@@ -472,6 +593,48 @@ mod tests {
     }
 
     #[test]
+    fn with_no_ir_the_cab_plays_the_built_in_cabinet() {
+        let mut s = Settings::default();
+        s.cab.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Cab, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        run(&mut board, 4_800, CHUNK, |_| 0.0);
+        assert!(!board.has_ir());
+        assert_eq!(board.latency(), 0, "the built-in cabinet adds no latency");
+        let out = run(&mut board, 4_800, CHUNK, |i| if i == 100 { 1.0 } else { 0.0 });
+        // Not a pass-through: the impulse comes out reshaped, and it arrives at once.
+        assert!((out[100] - 1.0).abs() > 0.05, "{}", out[100]);
+        let peak = out.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((100..116).contains(&peak), "peak at {peak}");
+        // The bass comes through: a 60 Hz sine keeps most of its level.
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Cab, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        run(&mut board, 9_600, CHUNK, |i| sine(i, 60.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i + 9_600, 60.0));
+        let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.2, "60 Hz came out at {peak}");
+    }
+
+    #[test]
+    fn a_different_speaker_sounds_different_with_no_ir() {
+        let render = |cab_type: usize| {
+            let mut s = Settings::default();
+            s.cab.on = true;
+            s.cab.cab_type = cab_type;
+            let mut board = Board::new(SR);
+            board.set_block(&s);
+            board.set_order(&Layout::from([P::Cab, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+            run(&mut board, 4_800, CHUNK, |i| sine(i, 2_000.0))
+        };
+        let a = render(0);
+        let b = render(2);
+        let diff: f32 = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum();
+        assert!(diff > 1.0, "{diff}");
+    }
+
+    #[test]
     fn a_mono_ir_keeps_each_channel_s_own_dry() {
         let mut s = Settings::default();
         s.cab.on = true;
@@ -480,8 +643,8 @@ mod tests {
         board.set_block(&s);
         board.set_order(&Layout::from([P::Cab, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
         board.engines().cabs.post(Box::new(CabEngine::new(&[vec![0.0; 32]], 2, block_for(SR))));
-        // A silent IR: what's left is half of each channel's own input.
-        for _ in 0..200 {
+        // A silent IR: what's left is half of each channel's own input, once the IR has faded in.
+        for _ in 0..3_000 {
             let mut frames = [[0.4, -0.2]; CHUNK];
             board.process_chunk(&mut frames, 2);
         }
@@ -522,6 +685,12 @@ mod tests {
         assert!(status.error.is_some());
         assert!(engines.models.take().is_none(), "nothing new was posted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_heavy_model_is_warned_about_and_a_light_one_is_not() {
+        assert!(crate::loading::heavy_warning(4_880).is_none(), "8 channels, 10 layers");
+        assert!(crate::loading::heavy_warning(18_720).is_some(), "16 channels, 10 layers");
     }
 
     #[test]

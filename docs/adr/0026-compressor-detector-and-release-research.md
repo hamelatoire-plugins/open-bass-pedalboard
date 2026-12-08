@@ -8,6 +8,8 @@ This records a research pass on the compressor (ADR 0011), and the build that fo
 
 ## What was built
 
+**Removed in the next major version.** The Peak detector and the one-stage release are gone, with their footer switches and the legacy test `legacy_settings_sound_exactly_as_before`. The RMS detector and the two-stage release are the only ones. `detect` and `release_mode` stay as hidden, unused parameters (ids `detect` and `release_mode`), so old sessions still load.
+
 - **Detector** (`Detector`: RMS or Peak, saved as `comp_detect` with the variants `rms` and `peak`). RMS is the default: a 20 ms mean square, linked across channels as before, read +2.5 dB (`COMP_RMS_CAL_DB`) so Input keeps its meaning, to be checked by ear.
 - **Release** (`comp_release_mode`, `single` or `two`). Two stages is the default: a 50 ms fast stage and a slow stage at the Release knob, the deeper of the two applied (the design measured as I, without the sidechain high-pass).
 - **Blend** (`comp_blend`, 0 to 100 %, default 100 %). 0 is the input and output gains with no compression.

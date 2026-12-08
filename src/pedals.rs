@@ -3,7 +3,7 @@
 
 use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
-use crate::analogue::{ln_cosh, tape_saturate, Adaa, TapeWobble, BBD_TONE_HZ};
+use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble, BBD_TONE_HZ};
 use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
@@ -22,10 +22,6 @@ pub struct CompSettings {
     pub release_ms: f32,
     pub ratio: f32,
     pub output_db: f32,
-    /// Detect the mean square over a 20 ms window (`true`) or each sample's peak (ADR 0026).
-    pub rms: bool,
-    /// The release has a fast 50 ms stage and a slow stage at the Release time (ADR 0026).
-    pub two_stage: bool,
     /// 0 is the input with no compression, 1 is fully compressed (a parallel mix).
     pub blend: f32,
 }
@@ -49,6 +45,9 @@ pub struct DriveSettings {
     pub drive: f32,
     /// How much clean bass runs beside the drive, 0 to 1.
     pub blend: f32,
+    /// How much bass is cut before the clipper and put back after it, 0 to 1 (ADR 0035): less
+    /// low-end flub under drive. 0 is the amp drive without the tilt.
+    pub tight: f32,
     pub level_db: f32,
     pub bass_db: f32,
     pub mid_db: f32,
@@ -74,8 +73,6 @@ pub struct FilterSettings {
     pub fx: f32,
     /// How long the filter takes to close after a note, in ms.
     pub decay_ms: f32,
-    /// Band-pass with the clean low added back (ADR 0031), instead of the low-pass.
-    pub band_pass: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,17 +82,40 @@ pub struct ChorusSettings {
     pub depth: f32,
     /// The effect level.
     pub mix: f32,
-    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat.
+    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat. The cut is 4th order (ADR 0041).
     pub low_filter: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DelaySettings {
     pub on: bool,
+    /// The time in ms, when the delay isn't synced to the host's tempo.
     pub time_ms: f32,
     pub feedback: f32,
+    /// The wet level.
     pub mix: f32,
+    /// A high-pass in the loop, in Hz: a low cut on the repeats only (20 is flat). ADR 0042.
+    pub low_cut_hz: f32,
+    /// A bucket-brigade's band limit and sample-and-hold on the repeats, instead of a digital line.
+    pub bbd: bool,
+    /// Scales the tape wow and flutter: 1 is the shipped depth, 0 none.
+    pub wobble: f32,
+    /// Turns the repeats down while the dry bass plays.
+    pub duck: bool,
+    /// How far the repeats drop at full level: 0.6 is -8 dB.
+    pub duck_depth: f32,
+    /// How long the repeats take to come back after the bass stops, in seconds.
+    pub duck_release_s: f32,
+    /// Takes the time from the host's tempo, as `sync_beats` of a beat.
+    pub sync: bool,
+    pub sync_beats: f32,
+    /// A sine on the delay time: depth in ms and rate in Hz.
+    pub mod_ms: f32,
+    pub mod_hz: f32,
 }
+
+/// The delay's extra controls, where they're off or at the old sound's values (ADR 0042).
+pub const DELAY_LOW_CUT_DEFAULT_HZ: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqSettings {
@@ -141,30 +161,57 @@ impl Default for Settings {
             input_db: 0.0,
             output_db: 0.0,
             auto_gain: false,
-            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, rms: true, two_stage: true, blend: 1.0 },
+            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, blend: 1.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
-            drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
-            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0, band_pass: true },
+            drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, tight: 1.0, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
+            filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0 },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
-            delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
+            delay: DelaySettings {
+                on: false,
+                time_ms: 380.0,
+                feedback: 0.3,
+                mix: 0.25,
+                low_cut_hz: DELAY_LOW_CUT_DEFAULT_HZ,
+                bbd: false,
+                wobble: 1.0,
+                duck: false,
+                duck_depth: 0.6,
+                duck_release_s: 0.3,
+                sync: false,
+                sync_beats: 0.75,
+                mod_ms: 0.0,
+                mod_hz: 0.5,
+            },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
-            tuner: TunerSettings { on: false, mute: true },
+            tuner: TunerSettings { on: false, mute: true, reference_hz: 440.0 },
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
             fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0, bias: 1.0 },
-            gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0 },
+            gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off },
             phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0 },
             flanger: FlangerSettings { on: false, rate_hz: 0.25, depth: 0.6, feedback: 0.5, mix: 0.6, log_sweep: false, through_zero: false, regen_invert: false },
-            tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
+            tremolo: TremoloSettings {
+                on: false,
+                rate_hz: 4.0,
+                depth: 0.6,
+                shape: TremoloShape::Sine,
+                lows: TremoloLows::Steady,
+                stereo: TremoloStereo::Same,
+                sync: TremoloSync::Free,
+            },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end. The Dense network is the default (ADR 0032).
-            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, engine: ReverbEngine::Dense, duck: 0.0 },
+            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0 },
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
-            freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
-            bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0 },
+            freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
+            bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
-            nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
-            // A cabinet's low cut around 30 Hz and high cut around 5.7 kHz: a bass cab's range.
-            cab: CabSettings { on: false, mix: 1.0, level_db: 0.0, low_cut: 0.2, high_cut: 0.5 },
+            nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, crossover_hz: NAM_DEFAULT_HZ, normalize: true },
+            // A cabinet's low cut around 30 Hz and high cut around 5.7 kHz: a bass cab's range. With no IR
+            // loaded, the built-in 4x10 ported cabinet (ADR 0040).
+            cab: CabSettings {
+                on: false, mix: 1.0, level_db: 0.0, low_cut: 0.2, high_cut: 0.5,
+                cab_type: crate::cabinet::DEFAULT_TYPE, enclosure: crate::cabinet::DEFAULT_ENCLOSURE, mic: crate::cabinet::DEFAULT_MIC,
+            },
         }
     }
 }
@@ -193,9 +240,8 @@ pub fn comp_gain_db(level_db: f32, ratio: f32) -> f32 {
     }
 }
 
-/// The RMS detector reads this many dB above the mean square, so the Input knob keeps its
-/// meaning from the peak detector: a sine's RMS sits 3 dB under its peak (ADR 0026, to be
-/// checked by ear).
+/// The detector reads this many dB above the mean square, so the Input knob keeps its
+/// meaning from the peak detector it replaced: a sine's RMS sits 3 dB under its peak (ADR 0026).
 pub const COMP_RMS_CAL_DB: f32 = 2.5;
 /// The RMS detector's window (ADR 0026): one bass period or more, so a held note's ripple goes.
 const COMP_RMS_MS: f32 = 20.0;
@@ -206,18 +252,16 @@ const COMP_SLOW_BUILD_MS: f32 = 400.0;
 
 /// A feed-forward compressor that looks at the loudest channel, so the stereo image holds.
 ///
-/// Two paths. The legacy one (peak detector, one release) smooths the linear level before the
-/// curve, as the plugin always has. Otherwise (RMS detector or two-stage release) it detects
-/// per sample and smooths the gain reduction in dB after the curve, decoupled (Open Compressor
-/// ADR 0003), so the detector and the release's shape stay apart (ADR 0026).
+/// It detects the mean square per sample (RMS) and smooths the gain reduction in dB after the
+/// curve, decoupled (Open Compressor ADR 0003), so the detector and the release's shape stay
+/// apart. The release has a fast stage and a slow stage (ADR 0026). The old peak detector and
+/// one-stage release were removed in the next major version.
 struct Compressor {
     fade: Fade,
     sr: f32,
-    /// Legacy path: the loudest channel's level, smoothed.
-    env: f32,
-    /// Decoupled path: the mean square of the loudest channel, smoothed.
+    /// The mean square of the loudest channel, smoothed.
     ms: f32,
-    /// Decoupled path: the gain reduction's fast stage and slow stage, in dB (0 or below).
+    /// The gain reduction's fast stage and slow stage, in dB (0 or below).
     fast: f32,
     slow: f32,
     /// One-pole coefficients (the increment per sample), as `one_pole` gives them.
@@ -227,9 +271,6 @@ struct Compressor {
     fast_release: f32,
     slow_attack: f32,
     slow_release: f32,
-    decoupled: bool,
-    rms: bool,
-    two_stage: bool,
     blend: f32,
     input: f32,
     ratio: f32,
@@ -244,7 +285,6 @@ impl Compressor {
         Self {
             fade: Fade::new(false, sr),
             sr,
-            env: 0.0,
             ms: 0.0,
             fast: 0.0,
             slow: 0.0,
@@ -254,9 +294,6 @@ impl Compressor {
             fast_release: 1.0,
             slow_attack: 1.0,
             slow_release: 1.0,
-            decoupled: false,
-            rms: false,
-            two_stage: false,
             blend: 1.0,
             input: 1.0,
             ratio: 4.0,
@@ -272,12 +309,9 @@ impl Compressor {
         self.input = db_to_gain(s.input_db);
         self.ratio = s.ratio.max(1.0);
         self.output = db_to_gain(s.output_db);
-        self.rms = s.rms;
-        self.two_stage = s.two_stage;
-        self.decoupled = s.rms || s.two_stage;
         self.blend = s.blend.clamp(0.0, 1.0);
         self.ms_coeff = one_pole(self.sr, COMP_RMS_MS * 0.001);
-        self.fast_release = if s.two_stage { one_pole(self.sr, COMP_FAST_RELEASE_MS * 0.001) } else { self.release };
+        self.fast_release = one_pole(self.sr, COMP_FAST_RELEASE_MS * 0.001);
         self.slow_attack = one_pole(self.sr, COMP_SLOW_BUILD_MS * 0.001);
         self.slow_release = self.release;
     }
@@ -288,7 +322,7 @@ impl Compressor {
             self.reduction_db = 0.0;
             return;
         }
-        let gr = if self.decoupled { self.detect(frame, n) } else { self.legacy_reduction(frame, n) };
+        let gr = self.detect(frame, n);
         // Blend mixes the uncompressed level back in. At 1 this is exactly the reduction.
         let wet = db_to_gain(gr);
         let mix = (1.0 - self.blend) + self.blend * wet;
@@ -299,28 +333,15 @@ impl Compressor {
         }
     }
 
-    /// The legacy reduction: the loudest channel's peak, smoothed, then the curve.
-    fn legacy_reduction(&mut self, frame: &Frame, n: usize) -> f32 {
-        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
-        let coeff = if peak > self.env { self.attack } else { self.release };
-        self.env = flush(self.env + coeff * (peak - self.env));
-        comp_gain_db(20.0 * self.env.max(1e-6).log10(), self.ratio)
-    }
-
-    /// The decoupled reduction: the level per sample (peak, or the mean square over 20 ms), the
-    /// curve, then the release and attack smoothed in dB.
+    /// The reduction: the mean square over 20 ms per sample, the curve, then the release and
+    /// attack smoothed in dB.
     fn detect(&mut self, frame: &Frame, n: usize) -> f32 {
-        let level_db = if self.rms {
-            let sq = frame[..n].iter().fold(0.0f32, |m, x| {
-                let y = x * self.input;
-                m.max(y * y)
-            });
-            self.ms = flush(self.ms + self.ms_coeff * (sq - self.ms));
-            10.0 * self.ms.max(1e-12).log10() + COMP_RMS_CAL_DB
-        } else {
-            let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
-            20.0 * peak.max(1e-6).log10()
-        };
+        let sq = frame[..n].iter().fold(0.0f32, |m, x| {
+            let y = x * self.input;
+            m.max(y * y)
+        });
+        self.ms = flush(self.ms + self.ms_coeff * (sq - self.ms));
+        let level_db = 10.0 * self.ms.max(1e-12).log10() + COMP_RMS_CAL_DB;
         self.smooth(comp_gain_db(level_db, self.ratio))
     }
 
@@ -330,16 +351,12 @@ impl Compressor {
     fn smooth(&mut self, target: f32) -> f32 {
         let inc = if target < self.fast { self.attack } else { self.fast_release };
         self.fast = flush(self.fast + inc * (target - self.fast));
-        if !self.two_stage {
-            return self.fast;
-        }
         let inc = if self.fast < self.slow { self.slow_attack } else { self.slow_release };
         self.slow = flush(self.slow + inc * (self.fast - self.slow));
         self.fast.min(self.slow)
     }
 
     fn reset(&mut self) {
-        self.env = 0.0;
         self.ms = 0.0;
         self.fast = 0.0;
         self.slow = 0.0;
@@ -354,6 +371,13 @@ pub fn drive_gain(drive: f32) -> f32 {
 
 /// The bias in the overdrive's clipper: it makes the curve lopsided, so it adds even harmonics.
 pub const DRIVE_BIAS: f32 = 0.15;
+/// The Tight tilt (ADR 0035): a low shelf this many dB at full Tight, at this frequency, cut
+/// before the clipper and boosted back after it, so the clipper drives less bass.
+pub const DRIVE_TIGHT_DB: f32 = 6.0;
+pub const DRIVE_TIGHT_HZ: f32 = 200.0;
+/// Full Tight lifts the bass under drive by about 5 dB, because the clipper no longer squashes
+/// it (measured at drive 0.7, 55 Hz); this takes that back, at full Tight, from the level.
+pub const DRIVE_TIGHT_MAKEUP_DB: f32 = -5.0;
 
 /// The overdrive's clipper: a slightly biased `tanh`, so it adds even harmonics.
 pub fn drive_curve(x: f32) -> f32 {
@@ -419,10 +443,23 @@ pub fn filter_q(res: f32) -> f32 {
 
 // ------------------------------------------------------------------- octaver
 
+/// The tracked mode's dead time after a detected upward crossing, as a fraction of the tracked
+/// period (ADR 0030).
+const OCT_LOCK: f32 = 0.6;
+/// The tracked mode's gate opens while the level is above this fraction of its slow peak (-40 dB).
+const OCT_GATE_RATIO: f32 = 0.01;
+/// The gate's slow peak falls by this factor per sample (about 21 s to 1/e at 48 kHz).
+const OCT_PEAK_DECAY: f32 = 0.999_999_0;
+
 /// One octave down by flipping a square wave on every other upward zero crossing of the
 /// low-passed note, and two down by flipping a second square on every other flip of the
 /// first, each scaled by the note's level. One octave up by full-wave rectifying the note.
 /// Monophonic, as an analogue octave pedal is (ADR 0012).
+///
+/// The flip-flops are tracked (ADR 0030): a crossing that comes within 0.6 of the tracked period
+/// of the last accepted one is ignored, so a pick click or a second harmonic doesn't flip the
+/// square again, and the octaves down follow the lowest note of a chord. A gate closes them when
+/// the note has gone. The old untracked flip was removed in the next major version.
 #[derive(Clone, Copy)]
 struct OctaveChannel {
     pre: [Biquad; 2],
@@ -435,6 +472,44 @@ struct OctaveChannel {
     flip: bool,
     flip2: bool,
     floor: f32,
+    /// Samples so far, and the sample of the last crossing seen and of the last one accepted.
+    n: u64,
+    seen: u64,
+    last: u64,
+    /// The tracked period in samples, 0 until two crossings have been accepted.
+    t_est: f32,
+    gate_peak: f32,
+    gate_lp: Biquad,
+}
+
+impl OctaveChannel {
+    /// Whether an upward crossing at the current sample is accepted, and if so updates the
+    /// period estimate. A note that has stopped for more than two periods starts
+    /// the tracker again.
+    fn accept_crossing(&mut self) -> bool {
+        let since_seen = (self.n - self.seen) as f32;
+        self.seen = self.n;
+        if self.t_est > 0.0 && (self.n - self.last) as f32 > 2.0 * self.t_est {
+            self.t_est = 0.0;
+        }
+        let blocked = self.t_est > 0.0 && since_seen < OCT_LOCK * self.t_est;
+        if blocked {
+            return false;
+        }
+        if self.last > 0 {
+            let p = (self.n - self.last) as f32;
+            self.t_est = if self.t_est == 0.0 { p } else { 0.8 * self.t_est + 0.2 * p };
+        }
+        self.last = self.n;
+        true
+    }
+
+    /// 1 while the level is above the gate's threshold, smoothed, else 0.
+    fn gate(&mut self, level: f32) -> f32 {
+        self.gate_peak = level.max(self.gate_peak * OCT_PEAK_DECAY);
+        let target = if level > OCT_GATE_RATIO * self.gate_peak { 1.0 } else { 0.0 };
+        self.gate_lp.process(target)
+    }
 }
 
 struct Octaver {
@@ -460,6 +535,12 @@ impl Octaver {
             flip: false,
             flip2: false,
             floor: 0.0,
+            n: 0,
+            seen: 0,
+            last: 0,
+            t_est: 0.0,
+            gate_peak: 0.0,
+            gate_lp: Biquad::new(Coeffs::lowpass(sr, 20.0, 0.707)),
         };
         Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 }
     }
@@ -482,21 +563,29 @@ impl Octaver {
             let low = c.pre[1].process(first);
             c.floor = flush(c.floor * 0.9995).max(low.abs() * 0.05);
             let h = c.floor + 1e-5;
-            if !c.positive && low > h {
+            c.n += 1;
+            let rise = if !c.positive && low > h {
                 c.positive = true;
+                c.accept_crossing()
+            } else {
+                if c.positive && low < -h {
+                    c.positive = false;
+                }
+                false
+            };
+            if rise {
                 c.flip = !c.flip;
                 if c.flip {
                     c.flip2 = !c.flip2;
                 }
-            } else if c.positive && low < -h {
-                c.positive = false;
             }
             // The rectified level, smoothed, is about 0.64 of the peak of a sine.
             let level = c.level.process(low.abs()) * 2.2;
+            let gate = c.gate(level);
             let square = if c.flip { 1.0 } else { -1.0 };
-            let sub = c.post.process(square * level) * self.sub * 2.0;
+            let sub = c.post.process(square * level) * self.sub * 2.0 * gate;
             let square2 = if c.flip2 { 1.0 } else { -1.0 };
-            let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0;
+            let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0 * gate;
             // |x| doubles the frequency; the high-pass takes off the DC it leaves.
             let up = c.up_post.process(c.up_pre.process(*x).abs()) * self.up * 2.0;
             let wet = *x * self.dry + sub + sub2 + up;
@@ -514,10 +603,16 @@ impl Octaver {
             c.post2.reset();
             c.up_pre.reset();
             c.up_post.reset();
+            c.gate_lp.reset();
             c.positive = false;
             c.flip = false;
             c.flip2 = false;
             c.floor = 0.0;
+            c.n = 0;
+            c.seen = 0;
+            c.last = 0;
+            c.t_est = 0.0;
+            c.gate_peak = 0.0;
         }
     }
 }
@@ -529,6 +624,9 @@ impl Octaver {
 #[derive(Clone, Copy)]
 struct DriveChannel {
     pre: Biquad,
+    /// The Tight shelves: a cut before the clipper and its matching boost after.
+    tight_pre: Biquad,
+    tight_post: Biquad,
     cab: Biquad,
     tone: [Biquad; 4],
     /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
@@ -547,6 +645,8 @@ impl Overdrive {
     fn new(sr: f32) -> Self {
         let c = DriveChannel {
             pre: Biquad::new(Coeffs::highpass(sr, 30.0, 0.707)),
+            tight_pre: Biquad::new(Coeffs::PASS),
+            tight_post: Biquad::new(Coeffs::PASS),
             cab: Biquad::new(Coeffs::lowpass(sr, DRIVE_CAB_HZ, 0.707)),
             tone: [Biquad::new(Coeffs::PASS); 4],
             adaa: Adaa::default(),
@@ -558,9 +658,18 @@ impl Overdrive {
         self.fade.set(s.on);
         self.gain = drive_gain(s.drive);
         self.blend = s.blend;
-        self.level = db_to_gain(s.level_db) * 0.7;
+        self.level = db_to_gain(s.level_db + DRIVE_TIGHT_MAKEUP_DB * s.tight) * 0.7;
+        // At Tight 0 both shelves are exact pass-throughs, so the drive is what it was.
+        let (pre, post) = if s.tight > 0.0 {
+            let db = DRIVE_TIGHT_DB * s.tight;
+            (Coeffs::low_shelf(sr, DRIVE_TIGHT_HZ, -db), Coeffs::low_shelf(sr, DRIVE_TIGHT_HZ, db))
+        } else {
+            (Coeffs::PASS, Coeffs::PASS)
+        };
         let stack = drive_tone_stack(sr, s);
         for c in &mut self.channels {
+            c.tight_pre.set(pre);
+            c.tight_post.set(post);
             for (b, coeffs) in c.tone.iter_mut().zip(stack) {
                 b.set(coeffs);
             }
@@ -574,8 +683,9 @@ impl Overdrive {
         }
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             // The bias in the curve leaves DC; the high-pass removes it.
-            let clipped = c.adaa.process(*x * self.gain, drive_curve, drive_antiderivative);
-            let hot = c.cab.process(c.pre.process(clipped));
+            let driven = c.tight_pre.process(*x) * self.gain;
+            let clipped = c.adaa.process(driven, drive_curve, drive_antiderivative);
+            let hot = c.tight_post.process(c.cab.process(c.pre.process(clipped)));
             let toned = c.tone.iter_mut().fold(hot, |v, b| b.process(v));
             let wet = toned * self.level + *x * self.blend;
             *x += (wet - *x) * fade;
@@ -585,6 +695,8 @@ impl Overdrive {
     fn reset(&mut self) {
         for c in &mut self.channels {
             c.pre.reset();
+            c.tight_pre.reset();
+            c.tight_post.reset();
             c.cab.reset();
             c.adaa.reset();
             for b in &mut c.tone {
@@ -600,7 +712,7 @@ struct EnvelopeFilter {
     fade: Fade,
     sr: f32,
     filters: [Svf; MAX_CHANNELS],
-    /// The clean-low blend's low-pass, per channel (band-pass only).
+    /// The clean-low blend's low-pass, per channel.
     lows: [Biquad; MAX_CHANNELS],
     env: f32,
     attack: f32,
@@ -608,7 +720,6 @@ struct EnvelopeFilter {
     sens: f32,
     q: f32,
     down: bool,
-    band: bool,
     dry: f32,
     fx: f32,
     /// The cutoff at the last sample, in Hz.
@@ -630,7 +741,6 @@ impl EnvelopeFilter {
             sens: 0.5,
             q: 2.0,
             down: false,
-            band: true,
             dry: 0.0,
             fx: 1.0,
             cutoff: FILTER_MIN_HZ,
@@ -642,7 +752,6 @@ impl EnvelopeFilter {
         self.sens = s.sens;
         self.q = filter_q(s.res);
         self.down = s.down;
-        self.band = s.band_pass;
         self.dry = s.dry;
         self.fx = s.fx;
         self.release = one_pole(self.sr, s.decay_ms * 0.001);
@@ -661,16 +770,11 @@ impl EnvelopeFilter {
             e = 1.0 - e;
         }
         self.cutoff = FILTER_MIN_HZ * (FILTER_MAX_HZ / FILTER_MIN_HZ).powf(e);
-        // A resonant low-pass gets loud at its peak; hold it back as the resonance rises. The
-        // band-pass already peaks at unity, so it isn't held back.
-        let comp = if self.band { 1.0 } else { 1.0 / self.q.sqrt().max(1.0) };
         for ((x, f), low) in frame[..n].iter_mut().zip(&mut self.filters).zip(&mut self.lows) {
             let clean = low.process(*x);
-            let mut wet = if self.band { f.bandpass(*x, self.sr, self.cutoff, self.q) } else { f.lowpass(*x, self.sr, self.cutoff, self.q) } * comp;
-            if self.band {
-                // The clean low is part of the wet path, so FX off and Dry up is the bass unchanged.
-                wet += clean * FILTER_CLEAN_LOW_LEVEL;
-            }
+            // The band-pass peaks at unity. The clean low is part of the wet path, so FX off and
+            // Dry up is the bass unchanged.
+            let wet = f.bandpass(*x, self.sr, self.cutoff, self.q) + clean * FILTER_CLEAN_LOW_LEVEL;
             let out = *x * self.dry + wet * self.fx;
             *x += (out - *x) * fade;
         }
@@ -692,31 +796,29 @@ impl EnvelopeFilter {
 struct Chorus {
     fade: Fade,
     sr: f32,
-    lines: [DelayLine; MAX_CHANNELS],
-    /// Keeps the low end out of the chorus, so bass stays solid and mono.
-    highpass: [Biquad; MAX_CHANNELS],
-    /// The bucket brigade's tone: the wet signal's top end rolls off (ADR 0025).
-    bbd_tone: [Biquad; MAX_CHANNELS],
+    /// The bucket-brigade delay line of each channel (ADR 0041).
+    brigade: [BucketBrigade; MAX_CHANNELS],
+    /// The Low Filter: a 4th-order high-pass (two stages) on the wet, so the lows stay dry and mono.
+    highpass: [[Biquad; 2]; MAX_CHANNELS],
     phase: f32,
     rate_hz: f32,
     depth_ms: f32,
     mix: f32,
 }
 
-pub const CHORUS_CENTRE_MS: f32 = 14.0;
+/// Each channel's centre delay in ms: 12 ms left and 16 ms right, so the two channels' combs
+/// don't line up and the mono sum comb-filters less (ADR 0041).
+pub const CHORUS_CENTRE_MS: [f32; MAX_CHANNELS] = [12.0, 16.0];
 pub const CHORUS_MAX_DEPTH_MS: f32 = 6.0;
 
 impl Chorus {
     fn new(sr: f32) -> Self {
-        let len = (0.04 * sr) as usize + 4;
         let hp = Biquad::new(Coeffs::highpass(sr, 180.0, 0.707));
-        let tone = Biquad::new(Coeffs::lowpass(sr, BBD_TONE_HZ, 0.707));
         Self {
             fade: Fade::new(false, sr),
             sr,
-            lines: std::array::from_fn(|_| DelayLine::new(len)),
-            highpass: [hp; MAX_CHANNELS],
-            bbd_tone: [tone; MAX_CHANNELS],
+            brigade: std::array::from_fn(|_| BucketBrigade::new(sr)),
+            highpass: [[hp; 2]; MAX_CHANNELS],
             phase: 0.0,
             rate_hz: 0.8,
             depth_ms: 3.0,
@@ -727,8 +829,10 @@ impl Chorus {
     fn set(&mut self, s: &ChorusSettings) {
         self.fade.set(s.on);
         let low_cut = Coeffs::highpass(self.sr, chorus_low_cut_hz(s.low_filter), 0.707);
-        for h in &mut self.highpass {
-            h.set(low_cut);
+        for stages in &mut self.highpass {
+            for h in stages {
+                h.set(low_cut);
+            }
         }
         self.rate_hz = s.rate_hz;
         self.depth_ms = s.depth * CHORUS_MAX_DEPTH_MS;
@@ -743,20 +847,20 @@ impl Chorus {
         self.phase = (self.phase + self.rate_hz / self.sr).fract();
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let phase = self.phase + 0.25 * c as f32;
-            let delay_ms = CHORUS_CENTRE_MS + self.depth_ms * (phase * TAU).sin();
-            let line = &mut self.lines[c];
-            line.push(*x);
-            let wet = self.bbd_tone[c].process(self.highpass[c].process(line.read(delay_ms * 0.001 * self.sr)));
+            let delay_ms = CHORUS_CENTRE_MS[c] + self.depth_ms * (phase * TAU).sin();
+            let delayed = self.brigade[c].process(*x, delay_ms);
+            let [h1, h2] = &mut self.highpass[c];
+            let wet = h2.process(h1.process(delayed));
             let out = *x + wet * self.mix;
             *x += (out - *x) * fade;
         }
     }
 
     fn reset(&mut self) {
-        for l in &mut self.lines {
-            l.reset();
+        for b in &mut self.brigade {
+            b.reset();
         }
-        for h in self.highpass.iter_mut().chain(&mut self.bbd_tone) {
+        for h in self.highpass.iter_mut().flatten() {
             h.reset();
         }
     }
@@ -770,40 +874,144 @@ struct Delay {
     lines: [DelayLine; MAX_CHANNELS],
     /// Darkens each repeat.
     damping: [Biquad; MAX_CHANNELS],
+    /// The low cut in the loop (ADR 0042): a high-pass, only when `low_cut_on`.
+    low_cut: [Biquad; MAX_CHANNELS],
+    low_cut_on: bool,
+    low_cut_hz: f32,
+    /// The bucket-brigade's band limit on the input and output of the loop (ADR 0042).
+    bbd: bool,
+    bbd_in: [Biquad; MAX_CHANNELS],
+    bbd_out: [Biquad; MAX_CHANNELS],
+    bbd_hold: [f32; MAX_CHANNELS],
+    /// Samples the brigade takes per sample of audio, and its phase, which both channels share.
+    bbd_rate: f32,
+    bbd_phase: f32,
     /// The tape transport's wow and flutter on the delay time (ADR 0025).
     wobble: TapeWobble,
-    /// The delay in samples, gliding to its target so turning Time doesn't click.
-    current: f32,
-    target: f32,
-    glide: f32,
+    wobble_scale: f32,
+    /// The sine on the delay time: depth in samples and the phase step per sample.
+    mod_depth: f32,
+    mod_step: f32,
+    mod_phase: f32,
+    /// The ducker follows the dry level, and turns the repeats down (ADR 0042).
+    duck: bool,
+    duck_depth: f32,
+    duck_attack: f32,
+    duck_release: f32,
+    duck_env: f32,
+    /// The host's tempo, when it sends one (sync takes the time from it).
+    tempo: Option<f32>,
+    sync: bool,
+    sync_beats: f32,
+    /// The Time knob, in ms (used when sync is off, or the host sends no tempo).
+    time_ms: f32,
+    /// The delay in samples, gliding to its target so turning Time doesn't click. In f64: at two
+    /// seconds an f32 glide stalls about ten samples short, since its steps are below the ulp.
+    current: f64,
+    target: f64,
+    glide: f64,
     feedback: f32,
     mix: f32,
 }
 
-pub const MAX_DELAY_MS: f32 = 1000.0;
+pub const MAX_DELAY_MS: f32 = 2000.0;
+/// The ducker's threshold on the dry level: the repeats are fully ducked at this peak (ADR 0042).
+const DUCK_THRESHOLD: f32 = 0.1;
+/// The brigade's stages, as in the chorus (ADR 0042). The band limit follows its clock.
+const BBD_STAGES: f32 = 4096.0;
+
+/// The band limit of the brigade: a fifth of its clock's Nyquist, capped at the chorus's
+/// `BBD_TONE_HZ`, so a long delay (a slow clock) is darker.
+fn bbd_band_hz(time_ms: f32) -> f32 {
+    let clock = BBD_STAGES / (time_ms * 0.001);
+    (0.45 * clock).min(BBD_TONE_HZ)
+}
 
 impl Delay {
     fn new(sr: f32) -> Self {
         let damp = Biquad::new(Coeffs::lowpass(sr, 3500.0, 0.707));
+        let low = Biquad::new(Coeffs::highpass(sr, DELAY_LOW_CUT_DEFAULT_HZ, 0.707));
+        let band = Biquad::new(Coeffs::lowpass(sr, bbd_band_hz(380.0), 0.707));
         Self {
             fade: Fade::new(false, sr),
             sr,
-            lines: std::array::from_fn(|_| DelayLine::new((MAX_DELAY_MS * 0.001 * sr) as usize + 4)),
+            // Room for the longest time plus the wobble and the modulation, so a read never clamps.
+            lines: std::array::from_fn(|_| DelayLine::new(((MAX_DELAY_MS + 20.0) * 0.001 * sr) as usize + 4)),
             damping: [damp; MAX_CHANNELS],
+            low_cut: [low; MAX_CHANNELS],
+            low_cut_on: true,
+            low_cut_hz: DELAY_LOW_CUT_DEFAULT_HZ,
+            bbd: false,
+            bbd_in: [band; MAX_CHANNELS],
+            bbd_out: [band; MAX_CHANNELS],
+            bbd_hold: [0.0; MAX_CHANNELS],
+            bbd_rate: 1.0,
+            bbd_phase: 0.0,
             wobble: TapeWobble::default(),
-            current: 0.38 * sr,
-            target: 0.38 * sr,
-            glide: one_pole(sr, 0.05),
+            wobble_scale: 1.0,
+            mod_depth: 0.0,
+            mod_step: 0.0,
+            mod_phase: 0.0,
+            duck: false,
+            duck_depth: 0.6,
+            duck_attack: one_pole(sr, 0.005),
+            duck_release: one_pole(sr, 0.3),
+            duck_env: 0.0,
+            tempo: None,
+            sync: false,
+            sync_beats: 0.75,
+            time_ms: 380.0,
+            current: 0.38 * sr as f64,
+            target: 0.38 * sr as f64,
+            glide: one_pole(sr, 0.05) as f64,
             feedback: 0.3,
             mix: 0.25,
         }
     }
 
-    fn set(&mut self, s: &DelaySettings) {
+    /// The controls for the next block. Coefficients change in place, so a moving knob doesn't
+    /// click, and nothing here allocates.
+    fn set(&mut self, s: &DelaySettings, tempo: Option<f32>) {
         self.fade.set(s.on);
-        self.target = s.time_ms.clamp(1.0, MAX_DELAY_MS) * 0.001 * self.sr;
+        self.tempo = tempo;
+        self.time_ms = s.time_ms.clamp(1.0, MAX_DELAY_MS);
+        self.sync = s.sync;
+        self.sync_beats = s.sync_beats;
+        let ms = match tempo {
+            Some(bpm) if s.sync && bpm > 0.0 => (60_000.0 / bpm * s.sync_beats).clamp(1.0, MAX_DELAY_MS),
+            _ => self.time_ms,
+        };
+        self.target = (ms * 0.001 * self.sr) as f64;
         self.feedback = s.feedback.clamp(0.0, 0.95);
         self.mix = s.mix;
+        self.wobble_scale = s.wobble.clamp(0.0, 2.0);
+        self.mod_depth = s.mod_ms.clamp(0.0, 2.0) * 0.001 * self.sr;
+        self.mod_step = s.mod_hz.clamp(0.0, 10.0) / self.sr;
+
+        let hz = s.low_cut_hz.clamp(20.0, 150.0);
+        self.low_cut_on = hz > 20.0;
+        if self.low_cut_on && hz != self.low_cut_hz {
+            let c = Coeffs::highpass(self.sr, hz, 0.707);
+            for f in &mut self.low_cut {
+                f.set(c);
+            }
+        }
+        self.low_cut_hz = hz;
+
+        self.bbd = s.bbd;
+        if self.bbd {
+            let band = bbd_band_hz(ms);
+            let c = Coeffs::lowpass(self.sr, band, 0.707);
+            for f in self.bbd_in.iter_mut().chain(self.bbd_out.iter_mut()) {
+                f.set(c);
+            }
+            // Transfer rate over the sample rate: stages per delay sample, at most one per sample.
+            self.bbd_rate = (BBD_STAGES / (self.target.max(1.0) as f32)).min(1.0);
+        }
+
+        self.duck = s.duck;
+        self.duck_depth = s.duck_depth.clamp(0.0, 1.0);
+        self.duck_release = one_pole(self.sr, s.duck_release_s);
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -812,14 +1020,54 @@ impl Delay {
             return;
         }
         self.current += (self.target - self.current) * self.glide;
-        // The transport wobbles once per sample, for both channels.
-        let delay = self.current * (1.0 + self.wobble.next(self.sr));
+        // The transport wobbles once per sample, for both channels, and so does the modulation.
+        let wobble = self.wobble.next(self.sr) * self.wobble_scale;
+        self.mod_phase = (self.mod_phase + self.mod_step).fract();
+        let delay = self.current as f32 * (1.0 + wobble) + self.mod_depth * (TAU * self.mod_phase).sin();
+
+        // The ducker follows the loudest channel of the dry input.
+        let mut gain = 1.0;
+        if self.duck {
+            let level = frame[..n].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let k = if level > self.duck_env { self.duck_attack } else { self.duck_release };
+            self.duck_env += (level - self.duck_env) * k;
+            gain = 1.0 - self.duck_depth * (self.duck_env / DUCK_THRESHOLD).min(1.0);
+        }
+
+        // The brigade's clock: one step per sample of audio, shared by both channels.
+        let clock = if self.bbd {
+            self.bbd_phase += self.bbd_rate;
+            if self.bbd_phase >= 1.0 {
+                self.bbd_phase -= 1.0;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let line = &mut self.lines[c];
-            let echo = line.read(delay);
+            let mut echo = line.read(delay);
+            if self.bbd {
+                echo = self.bbd_out[c].process(echo);
+            }
+            let mut fb = self.damping[c].process(echo);
+            if self.low_cut_on {
+                fb = self.low_cut[c].process(fb);
+            }
             // The tape loop rounds off the loud repeats; quiet ones pass at unity.
-            line.push(*x + tape_saturate(self.damping[c].process(echo) * self.feedback));
-            let out = *x + echo * self.mix;
+            let mut write = *x + tape_saturate(fb * self.feedback);
+            if self.bbd {
+                let aa = self.bbd_in[c].process(write);
+                if clock {
+                    self.bbd_hold[c] = aa;
+                }
+                write = self.bbd_hold[c];
+            }
+            line.push(write);
+            let out = *x + echo * self.mix * gain;
             *x += (out - *x) * fade;
         }
     }
@@ -828,42 +1076,87 @@ impl Delay {
         for l in &mut self.lines {
             l.reset();
         }
-        for d in &mut self.damping {
+        for d in self.damping.iter_mut().chain(self.low_cut.iter_mut()).chain(self.bbd_in.iter_mut()).chain(self.bbd_out.iter_mut()) {
             d.reset();
         }
+        self.bbd_hold = [0.0; MAX_CHANNELS];
+        self.bbd_phase = 0.0;
+        self.duck_env = 0.0;
+        self.mod_phase = 0.0;
         self.wobble.reset();
     }
 }
 
 // ------------------------------------------------------------------------- EQ
 
-/// A seven-band graphic EQ at the frequencies that matter on a bass (ADR 0010).
+/// A seven-band graphic EQ with its centres at the frequencies that matter on a bass (ADR 0010,
+/// moved to these centres by ADR 0043).
 pub const EQ_BANDS: usize = 7;
-pub const EQ_BANDS_HZ: [f32; EQ_BANDS] = [50.0, 120.0, 400.0, 500.0, 800.0, 4_500.0, 10_000.0];
+pub const EQ_BANDS_HZ: [f32; EQ_BANDS] = [40.0, 100.0, 250.0, 630.0, 1_600.0, 4_000.0, 10_000.0];
 pub const EQ_RANGE_DB: f32 = 15.0;
 /// Every band has the same width, a bit over an octave at the half-gain points.
 pub const EQ_Q: f32 = 1.4;
+/// The most a band's filter is driven to when the pre-warp solves for the sliders (ADR 0043).
+/// The sliders stay at ±15 dB; the filters need more to make the summed response land on them.
+pub const EQ_PREWARP_LIMIT_DB: f32 = 2.0 * EQ_RANGE_DB;
+const EQ_PREWARP_SWEEPS: usize = 24;
 
 /// The filter for band `i` at `gain_db`.
 pub fn eq_band(sample_rate: f32, i: usize, gain_db: f32) -> Coeffs {
     Coeffs::peaking(sample_rate, EQ_BANDS_HZ[i], EQ_Q, gain_db)
 }
 
+/// The gain each band's filter runs at, for the slider gains `sliders` (ADR 0043). The bands
+/// overlap, so a slider alone would read less or more than it says at its own centre; this
+/// solves (Gauss-Seidel) for the filter gains that make the summed response at each centre
+/// equal its slider. The editor draws the same response, from the same gains.
+pub fn eq_prewarp(sample_rate: f32, sliders: &[f32; EQ_BANDS]) -> [f32; EQ_BANDS] {
+    let mut gains = *sliders;
+    let mut coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sample_rate, i, gains[i]));
+    for _ in 0..EQ_PREWARP_SWEEPS {
+        let mut worst = 0.0f32;
+        for i in 0..EQ_BANDS {
+            let at: f32 = coeffs.iter().map(|c| c.magnitude_db(sample_rate, EQ_BANDS_HZ[i])).sum();
+            let err = sliders[i] - at;
+            worst = worst.max(err.abs());
+            gains[i] = (gains[i] + err).clamp(-EQ_PREWARP_LIMIT_DB, EQ_PREWARP_LIMIT_DB);
+            coeffs[i] = eq_band(sample_rate, i, gains[i]);
+        }
+        if worst < 0.01 {
+            break;
+        }
+    }
+    gains
+}
+
 struct Eq {
     fade: Fade,
     bands: [[Biquad; EQ_BANDS]; MAX_CHANNELS],
     level: f32,
+    /// The rate and slider gains the filters were last set for. The pre-warp is solved only when
+    /// one of them moves, not every block.
+    set_for: Option<(f32, [f32; EQ_BANDS])>,
 }
 
 impl Eq {
     fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), bands: [[Biquad::new(Coeffs::PASS); EQ_BANDS]; MAX_CHANNELS], level: 1.0 }
+        Self {
+            fade: Fade::new(false, sr),
+            bands: [[Biquad::new(Coeffs::PASS); EQ_BANDS]; MAX_CHANNELS],
+            level: 1.0,
+            set_for: None,
+        }
     }
 
     fn set(&mut self, sr: f32, s: &EqSettings) {
         self.fade.set(s.on);
         self.level = db_to_gain(s.level_db);
-        let coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sr, i, s.bands_db[i]));
+        if self.set_for == Some((sr, s.bands_db)) {
+            return;
+        }
+        self.set_for = Some((sr, s.bands_db));
+        let gains = eq_prewarp(sr, &s.bands_db);
+        let coeffs: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(sr, i, gains[i]));
         for channel in &mut self.bands {
             for (b, c) in channel.iter_mut().zip(coeffs) {
                 b.set(c);
@@ -1026,6 +1319,10 @@ pub struct Readout {
     pub filter_cutoff_hz: f32,
     /// The tuner's note in Hz, or 0 with none.
     pub tuner_hz: f32,
+    /// The stretch fit's note in Hz (ADR 0049), or 0 until a note has held for 0.4 s.
+    pub tuner_fit_hz: f32,
+    /// The A4 the tuner measures against, in Hz.
+    pub tuner_reference_hz: f32,
     pub synth_hz: f32,
     pub gate_open: bool,
     pub gate_level_db: f32,
@@ -1049,6 +1346,8 @@ pub struct Board {
     sample_rate: f32,
     input: f32,
     output: f32,
+    /// The host's tempo in BPM, when it sends one (the delay's sync takes it).
+    tempo: Option<f32>,
     comp: Compressor,
     oct: Octaver,
     drive: Overdrive,
@@ -1100,6 +1399,7 @@ impl Board {
             sample_rate,
             input: 1.0,
             output: 1.0,
+            tempo: None,
             comp: Compressor::new(sample_rate),
             oct: Octaver::new(sample_rate),
             drive: Overdrive::new(sample_rate),
@@ -1184,6 +1484,14 @@ impl Board {
         self.cab.has_ir()
     }
 
+    /// The host's tempo for the next block, in BPM (`None` when it sends none): the tremolo's
+    /// synced rate (ADR 0044) and the delay's sync (ADR 0042). Call before `set_block`. Cheap,
+    /// and allocation free.
+    pub fn set_tempo(&mut self, bpm: Option<f64>) {
+        self.tremolo.set_tempo(bpm);
+        self.tempo = bpm.filter(|b| b.is_finite() && *b > 0.0).map(|b| b as f32);
+    }
+
     /// Applies the controls for the next block. Cheap, and allocation free.
     pub fn set_block(&mut self, s: &Settings) {
         let sr = self.sample_rate;
@@ -1194,7 +1502,7 @@ impl Board {
         self.drive.set(sr, &s.drive);
         self.filter.set(&s.filter);
         self.chorus.set(&s.chorus);
-        self.delay.set(&s.delay);
+        self.delay.set(&s.delay, self.tempo);
         self.eq.set(sr, &s.eq);
         self.tuner.set(&s.tuner);
         self.synth.set(&s.synth);
@@ -1449,6 +1757,8 @@ impl Board {
             comp_reduction_db: self.comp.reduction_db,
             filter_cutoff_hz: self.filter.cutoff,
             tuner_hz: self.tuner.freq(),
+            tuner_fit_hz: self.tuner.fit_hz(),
+            tuner_reference_hz: self.tuner.reference_hz(),
             synth_hz: self.synth.freq(),
             gate_open: self.gate.is_open(),
             gate_level_db: self.gate.level_db(),
@@ -1589,16 +1899,15 @@ mod tests {
     }
 
     #[test]
-    fn new_compressor_defaults_are_rms_two_stage_and_fully_compressed() {
+    fn new_compressor_defaults_are_fully_compressed() {
         let s = Settings::default();
-        assert!(s.comp.rms && s.comp.two_stage);
         assert_eq!(s.comp.blend, 1.0);
     }
 
-    /// The RMS detector cuts the peak detector's ripple on a held low note (ADR 0026): the
-    /// peak detector ripples about 0.36 dB here, the RMS one about 0.14 dB in this build.
+    /// The detector stays steady on a held low note (ADR 0026): the ripple is about 0.14 dB in
+    /// this build.
     #[test]
-    fn rms_detector_removes_the_ripple_on_a_held_low_note() {
+    fn detector_removes_the_ripple_on_a_held_low_note() {
         let mut s = Settings::default();
         s.comp.on = true;
         let x = bass_note(41.2, 4.0, 0.1);
@@ -1607,13 +1916,6 @@ mod tests {
         let lo = held.iter().fold(f32::MAX, |m, &g| m.min(g));
         let hi = held.iter().fold(f32::MIN, |m, &g| m.max(g));
         assert!(hi - lo < 0.2, "ripple {} dB", hi - lo);
-        let mut peak = s.clone();
-        peak.comp.rms = false;
-        let peak_trace = comp_trace(&peak, &x);
-        let held = &peak_trace[(2.0 * SR) as usize..(3.5 * SR) as usize];
-        let lo = held.iter().fold(f32::MAX, |m, &g| m.min(g));
-        let hi = held.iter().fold(f32::MIN, |m, &g| m.max(g));
-        assert!(hi - lo > 0.2, "peak ripple {} dB", hi - lo);
     }
 
     /// Time from the end of a burst until the reduction is back within 1 dB.
@@ -1627,16 +1929,13 @@ mod tests {
 
     /// The two-stage release is program dependent: a 1 s burst takes longer to let go than a
     /// 50 ms one, by about 2x in this build (249 ms and 499 ms; the prototype's I measured 4x,
-    /// ADR 0026). One stage does not depend on the length: about 1.05x (434 ms and 456 ms).
+    /// ADR 0026).
     #[test]
     fn two_stage_release_is_program_dependent() {
         let mut s = Settings::default();
         s.comp.on = true;
         let (short, long) = (recovery_samples(&s, 0.05), recovery_samples(&s, 1.0));
         assert!(long >= 1.5 * short, "{short} {long}");
-        s.comp.two_stage = false;
-        let (short, long) = (recovery_samples(&s, 0.05), recovery_samples(&s, 1.0));
-        assert!(long < 1.2 * short, "one stage: {short} {long}");
     }
 
     /// Blend at 0 is the input and output gains with no compression; at 1 it compresses.
@@ -1664,28 +1963,6 @@ mod tests {
         s.comp.blend = 1.0;
         let full = comp_trace(&s, &x);
         assert!(full[(SR as usize)..].iter().all(|&g| g < -1.0));
-    }
-
-    /// The legacy compressor (peak detector, one stage) is unchanged: its reduction matches the
-    /// original formula sample for sample.
-    #[test]
-    fn legacy_settings_sound_exactly_as_before() {
-        let mut s = Settings::default();
-        s.comp.on = true;
-        s.comp.rms = false;
-        s.comp.two_stage = false;
-        s.comp.blend = 1.0;
-        let x = bass_note(41.2, 1.0, 0.2);
-        let trace = comp_trace(&s, &x);
-        let (input, attack, release) = (db_to_gain(s.comp.input_db), one_pole(SR, 0.005), one_pole(SR, 0.2));
-        let mut env = 0.0f32;
-        for (i, &v) in x.iter().enumerate() {
-            let peak = v.abs() * input;
-            let coeff = if peak > env { attack } else { release };
-            env = flush(env + coeff * (peak - env));
-            let gr = comp_gain_db(20.0 * env.max(1e-6).log10(), s.comp.ratio);
-            assert!((trace[i] - gr).abs() < 1e-4, "{i}: {} vs {gr}", trace[i]);
-        }
     }
 
     #[test]
@@ -1730,15 +2007,14 @@ mod tests {
             s.comp.on = true;
             s.comp.input_db = 18.0;
             s.comp.release_ms = release_ms;
-            // The Release knob sets the one-stage release; the two-stage slow stage would hide it.
-            s.comp.two_stage = false;
             let mut board = Board::new(SR);
             board.set_block(&s);
             for i in 0..24_000 {
                 board.process(&mut [0.8 * (TAU * 80.0 * i as f32 / SR).sin()]);
             }
-            // 100 ms of silence, then how much reduction is left.
-            for _ in 0..4_800 {
+            // 1 s of silence, then how much reduction is left. The fast stage has let go by then,
+            // so what is left is the slow stage at the Release time.
+            for _ in 0..48_000 {
                 board.process(&mut [0.0]);
             }
             board.readout().comp_reduction_db
@@ -1777,6 +2053,60 @@ mod tests {
         // The rectified note has its strongest part at twice the pitch.
         let (hz, level) = octave_hz(|o| o.up = 1.0, 300.0);
         assert!((hz - 220.0).abs() < 8.0 && level > 0.02, "+1: {hz} Hz, {level}");
+    }
+
+    /// Rising-crossing frequencies of a signal, in Hz, for the cycles after `from` seconds.
+    fn cycle_hz(x: &[f32], from: f32) -> Vec<f32> {
+        let start = (from * SR) as usize;
+        let rises: Vec<usize> = (start.max(1)..x.len()).filter(|&i| x[i - 1] <= 0.0 && x[i] > 0.0).collect();
+        rises.windows(2).filter(|w| x[w[0]..w[1]].iter().any(|v| v.abs() > 1e-3)).map(|w| SR / (w[1] - w[0]) as f32).collect()
+    }
+
+    /// Plucked bass notes: decaying harmonics, summed.
+    fn plucks(hzs: &[f32], tau: f32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let env = (-t / tau).exp();
+                hzs.iter().map(|&hz| 0.2 * env * ((TAU * hz * t).sin() + 0.5 * (TAU * 2.0 * hz * t).sin() + 0.3 * (TAU * 3.0 * hz * t).sin())).sum()
+            })
+            .collect()
+    }
+
+    /// Runs one octave down (sub only) over a signal.
+    fn sub_only(input: &[f32]) -> Vec<f32> {
+        let mut s = Settings::default();
+        s.oct = OctSettings { on: true, sub: 1.0, dry: 0.0, up: 0.0, sub2: 0.0 };
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        input
+            .iter()
+            .map(|&x| {
+                let mut f = [x];
+                board.process(&mut f);
+                f[0]
+            })
+            .collect()
+    }
+
+    /// Tracked, a chord's octave follows its lowest note: the sub stays at E1 / 2 (20.6 Hz).
+    #[test]
+    fn tracked_octaver_follows_the_lowest_note_of_a_chord() {
+        let input = plucks(&[41.2, 61.7], 1.0, 96_000);
+        let sub = sub_only(&input);
+        let hz = cycle_hz(&sub, 0.3);
+        assert!(hz.len() > 20, "{}", hz.len());
+        let right = hz.iter().filter(|&&f| (1200.0 * (f / 20.6).log2()).abs() < 50.0).count();
+        assert!(right as f32 > 0.9 * hz.len() as f32, "{right} of {}", hz.len());
+    }
+
+    /// The sub closes once a decaying note has gone (about 1.5 s after a 0.3 s pluck).
+    #[test]
+    fn octaver_gates_the_sub_after_the_note_stops() {
+        let input = plucks(&[41.2], 0.3, 96_000);
+        let late = |x: &[f32]| rms(&x[72_000..76_800]);
+        let gated = late(&sub_only(&input));
+        assert!(gated < 1e-5, "gated {gated}");
     }
 
     #[test]
@@ -1831,8 +2161,8 @@ mod tests {
         s.chorus.mix = 1.0;
         s.chorus.depth = 0.0;
         s.chorus.low_filter = 0.0;
-        // At 1/14 ms the 14 ms-late copy is back in phase, so it adds to the note.
-        let freq = 1_000.0 / CHORUS_CENTRE_MS;
+        // At 1/12 ms the left channel's 12 ms-late copy is back in phase, so it adds to the note.
+        let freq = 1_000.0 / CHORUS_CENTRE_MS[0];
         let cut = steady_level(&s, freq, 0.1);
         s.chorus.low_filter = 1.0;
         let flat = steady_level(&s, freq, 0.1);
@@ -1868,65 +2198,10 @@ mod tests {
         assert!(open_after(800.0) > open_after(40.0) * 2.0, "{} {}", open_after(800.0), open_after(40.0));
     }
 
-    /// The level change of `f0` over 0.1 to 0.6 s of a decaying note at `peak`, in dB, for a
-    /// filter setting. Measured as the DFT amplitude at `f0` in the output against the input.
-    fn fundamental_change_db(s: &Settings, f0: f32, peak: f32) -> f32 {
-        let mut board = Board::new(SR);
-        board.set_block(s);
-        let n = (0.6 * SR) as usize;
-        let input: Vec<f32> = (0..n).map(|i| peak * (TAU * f0 * i as f32 / SR).sin() * (-(i as f32) / SR / 0.9).exp()).collect();
-        let output: Vec<f32> = input
-            .iter()
-            .map(|&x| {
-                let mut y = [x];
-                board.process(&mut y);
-                y[0]
-            })
-            .collect();
-        let amp = |x: &[f32]| {
-            let (mut re, mut im) = (0.0f64, 0.0f64);
-            for i in (0.1 * SR) as usize..n {
-                let w = TAU as f64 * f0 as f64 * i as f64 / SR as f64;
-                re += x[i] as f64 * w.cos();
-                im += x[i] as f64 * w.sin();
-            }
-            (re * re + im * im).sqrt() as f32
-        };
-        20.0 * (amp(&output) / amp(&input)).log10()
-    }
-
     #[test]
-    fn filter_sweep_is_log_in_level_over_the_playing_range() {
-        // The default Sensitivity (0.5) covers -40 to -10 dBFS, so -20 dBFS is mid-sweep and
-        // -34 dBFS is still open, where the old mapping was already at the top at -27 dBFS.
-        assert!(filter_open(-40.0, 0.5).abs() < 1e-6 && (filter_open(-10.0, 0.5) - 1.0).abs() < 1e-6);
-        assert!((filter_open(-25.0, 0.5) - 0.5).abs() < 1e-6);
-        assert!((filter_open(-20.0, 0.5) - 2.0 / 3.0).abs() < 1e-6);
-        assert!(filter_open(-27.0, 0.5) < 0.5, "should not be at the top at a normal pick");
-        // Sensitivity moves the window: higher values open the filter at quieter levels.
-        assert!(filter_open(-34.0, 1.0) > filter_open(-34.0, 0.5));
-        assert!(filter_open(-34.0, 0.0) < filter_open(-34.0, 0.5));
-        assert!(filter_open(-27.0, 0.0) == 0.0);
-    }
-
-    #[test]
-    fn band_pass_keeps_the_fundamental_of_a_bass_note() {
-        // ADR 0031: a band-pass alone loses the low E's fundamental; the clean low keeps it,
-        // within 2 dB of the low-pass the pedal used before.
-        let mut low = Settings::default();
-        low.filter.on = true;
-        low.filter.band_pass = false;
-        let mut band = low;
-        band.filter.band_pass = true;
-        let (lp, bp) = (fundamental_change_db(&low, 41.2, 0.1), fundamental_change_db(&band, 41.2, 0.1));
-        assert!(bp > lp - 2.0, "band-pass {bp} dB, low-pass {lp} dB");
-    }
-
-    #[test]
-    fn band_pass_with_the_fx_off_and_dry_up_is_the_bass_unchanged() {
+    fn filter_with_the_fx_off_and_dry_up_is_the_bass_unchanged() {
         let mut s = Settings::default();
         s.filter.on = true;
-        s.filter.band_pass = true;
         s.filter.fx = 0.0;
         s.filter.dry = 1.0;
         assert!((steady_level(&s, 100.0, 0.1) / (0.1 / 2f32.sqrt()) - 1.0).abs() < 0.01);
@@ -1953,6 +2228,83 @@ mod tests {
         let flat = steady_level(&s, 30.0, 0.05);
         s.drive.bass_db = 12.0;
         assert!(steady_level(&s, 30.0, 0.05) > flat * 2.5);
+    }
+
+    /// The amplitude of `hz` in `x`, by one DFT bin (exact for whole-Hz tones over a whole second).
+    fn tone_amp(x: &[f32], hz: f64) -> f64 {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let p = std::f64::consts::TAU * hz * i as f64 / SR as f64;
+            re += v as f64 * p.cos();
+            im -= v as f64 * p.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / x.len() as f64
+    }
+
+    fn to_db(a: f64) -> f64 {
+        20.0 * a.max(1e-12).log10()
+    }
+
+    /// The drive's output for `input`, one second, with the Tight setting given.
+    fn drive_out(tight: f32, drive: f32, input: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut s = Settings::default();
+        s.drive.on = true;
+        s.drive.drive = drive;
+        s.drive.blend = 0.0;
+        s.drive.tight = tight;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        (0..SR as usize)
+            .map(|i| {
+                let mut x = [input(i as f32 / SR)];
+                board.process(&mut x);
+                x[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tight_shelves_cancel_when_linear_leaving_only_its_makeup() {
+        // Small signal: the cut before the clipper and the boost after it cancel, so the only
+        // difference from Tight at 0 is the fixed makeup (ADR 0035).
+        for hz in [55.0f32, 110.0, 200.0, 440.0, 1_000.0, 5_000.0] {
+            let mut s = Settings::default();
+            s.drive.on = true;
+            s.drive.drive = 0.0;
+            s.drive.blend = 0.0;
+            let on = steady_level(&s, hz, 0.001);
+            s.drive.tight = 0.0;
+            let off = steady_level(&s, hz, 0.001);
+            let diff = 20.0 * (on / off).log10() - DRIVE_TIGHT_MAKEUP_DB;
+            assert!(diff.abs() < 0.5, "{hz} Hz: {diff:+.2} dB beyond the makeup");
+        }
+    }
+
+    #[test]
+    fn tight_cuts_the_low_intermodulation_under_drive() {
+        // Two notes a fifth apart: the products that land on the low strings (27, 28, 109, 137 Hz).
+        let low_im_db = |tight: f32| {
+            let out = drive_out(tight, 0.7, |t| {
+                0.15 * (std::f64::consts::TAU * 55.0 * t as f64).sin() as f32
+                    + 0.15 * (std::f64::consts::TAU * 82.0 * t as f64).sin() as f32
+            });
+            let fund = 0.5 * (tone_amp(&out, 55.0) + tone_amp(&out, 82.0));
+            let (a, b) = (tone_amp(&out, 27.0), tone_amp(&out, 28.0));
+            to_db((a * a + b * b).sqrt() / fund)
+        };
+        let (without, with) = (low_im_db(0.0), low_im_db(1.0));
+        assert!(without - with > 1.5, "Tight should cut the low products: {without:.1} -> {with:.1} dBc");
+    }
+
+    #[test]
+    fn tight_leaves_the_aliasing_alone() {
+        // A 7.3 kHz sine clipped hard folds back to 18.8 kHz (ADR 0025); a low shelf does not move it.
+        let fold_db = |tight: f32| {
+            let out = drive_out(tight, 1.0, |t| 0.5 * (std::f64::consts::TAU * 7_300.0 * t as f64).sin() as f32);
+            to_db(tone_amp(&out, 18_800.0) / tone_amp(&out, 7_300.0))
+        };
+        let (without, with) = (fold_db(0.0), fold_db(1.0));
+        assert!((with - without).abs() < 1.0, "fold-back {without:.1} -> {with:.1} dBc");
     }
 
     #[test]
@@ -2003,6 +2355,51 @@ mod tests {
         // The bucket brigade's tone takes the top off the wet copy; the lows stay.
         assert!(db < -6.0, "{db}");
         assert!(wet_level(&mut ch, 120.0) > 0.5 * low, "the low end must stay in the chorus");
+    }
+
+    #[test]
+    fn the_brigade_delays_each_channel_by_its_centre() {
+        // With no depth the wet copy is a plain delay: an impulse comes back after 12 ms on the
+        // left and 16 ms on the right (ADR 0041), each within half a millisecond.
+        let mut ch = Chorus::new(SR);
+        ch.set(&ChorusSettings { on: true, rate_hz: 0.8, depth: 0.0, mix: 1.0, low_filter: 1.0 });
+        for _ in 0..9_600 {
+            ch.process(&mut [0.0, 0.0], MAX_CHANNELS);
+        }
+        let mut peak = [(0usize, 0.0f32); MAX_CHANNELS];
+        for i in 0..1_200 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let mut f = [x, x];
+            ch.process(&mut f, MAX_CHANNELS);
+            for c in 0..MAX_CHANNELS {
+                let w = (f[c] - x).abs();
+                if w > peak[c].1 {
+                    peak[c] = (i, w);
+                }
+            }
+        }
+        let want = [CHORUS_CENTRE_MS[0], CHORUS_CENTRE_MS[1]].map(|ms| ms * 0.001 * SR);
+        eprintln!("chorus impulse peaks: left {} right {} (want {:.0}, {:.0})", peak[0].0, peak[1].0, want[0], want[1]);
+        for c in 0..MAX_CHANNELS {
+            assert!((peak[c].0 as f32 - want[c]).abs() < 24.0, "channel {c}: {} vs {}", peak[c].0, want[c]);
+        }
+    }
+
+    #[test]
+    fn the_brigade_delay_follows_the_clock() {
+        // The brigade is 512 buckets on its clock, so the delay is the clock's period times 512:
+        // a 14 ms delay runs the clock at about 36.6 kHz.
+        let mut b = BucketBrigade::new(SR);
+        let mut peak = (0usize, 0.0f32);
+        for i in 0..1_000 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = b.process(x, 14.0).abs();
+            if y > peak.1 {
+                peak = (i, y);
+            }
+        }
+        let want = 0.014 * SR;
+        assert!((peak.0 as f32 - want).abs() < 24.0, "{} vs {want}", peak.0);
     }
 
     /// A board with `order` in its slots and `s` set.
@@ -2067,6 +2464,51 @@ mod tests {
         let mut board = board_of([Pedal::Drive, Pedal::Fuzz, Pedal::Comp, Pedal::Oct, Pedal::Filter, Pedal::Chorus, Pedal::Delay], &s);
         let _ = run(&mut board, 0.2, 55.0);
         assert_eq!(board.latency(), 0);
+    }
+
+    /// Latency on one path without alignment (ADR 0046). Path A is the whole signal delayed by
+    /// 127 samples, what a linear-phase effect on A would add, merged with an undelayed path B.
+    /// The two comb-filter the bass: a null at 189 Hz (48000 / (2 * 127)) and its odd multiples,
+    /// such as 567 Hz. Delaying B by the same 127 samples, as `join` does for the NAM pedal,
+    /// keeps the sum at +6 dB at every frequency tested.
+    #[test]
+    fn a_latency_on_one_path_needs_the_other_delayed_to_match() {
+        const SR: f64 = 48_000.0;
+        const DELAY: usize = 127;
+        const RUN: usize = 96_000;
+        const WIN: usize = 48_000; // the last second, a whole number of cycles at each frequency
+        // Level of the steady sine at `f` in `y`, in dB relative to a unit sine.
+        let level_db = |y: &[f64], f: f64| {
+            let (mut s, mut c) = (0.0, 0.0);
+            for t in RUN - WIN..RUN {
+                let w = std::f64::consts::TAU * f * t as f64 / SR;
+                s += y[t] * w.sin();
+                c += y[t] * w.cos();
+            }
+            20.0 * (2.0 * (s * s + c * c).sqrt() / WIN as f64).log10()
+        };
+        let mut unaligned = Vec::new();
+        let mut aligned = Vec::new();
+        for &f in &[41.0, 120.0, 189.0, 250.0, 378.0, 567.0] {
+            let x: Vec<f64> = (0..RUN).map(|t| (std::f64::consts::TAU * f * t as f64 / SR).sin()).collect();
+            let delayed = |t: usize| if t >= DELAY { x[t - DELAY] } else { 0.0 };
+            let a: Vec<f64> = (0..RUN).map(delayed).collect();
+            let sum: Vec<f64> = (0..RUN).map(|t| a[t] + x[t]).collect();
+            let matched: Vec<f64> = (0..RUN).map(|t| a[t] + delayed(t)).collect();
+            unaligned.push((f, level_db(&sum, f)));
+            aligned.push((f, level_db(&matched, f)));
+        }
+        for ((f, u), (_, al)) in unaligned.iter().zip(&aligned) {
+            println!("{f:>5} Hz  unaligned {u:+7.2} dB   aligned {al:+7.2} dB");
+        }
+        // The combs null at 189 Hz and at its odd multiple 567 Hz; the lows and 120 Hz only dip.
+        assert!(unaligned[2].1 < -40.0, "unaligned 189 Hz should null: {} dB", unaligned[2].1);
+        assert!(unaligned[5].1 < -40.0, "unaligned 567 Hz should null: {} dB", unaligned[5].1);
+        assert!(unaligned[0].1 > 0.0 && unaligned[1].1 > -3.0, "41 and 120 Hz should not null: {:?}", &unaligned[..2]);
+        // Aligned, the two paths add to +6 dB everywhere in the bass.
+        for &(f, al) in &aligned {
+            assert!((al - 6.02).abs() < 0.1, "aligned {f} Hz should be +6 dB: {al} dB");
+        }
     }
 
     /// Writes a 32-bit float mono WAV, for listening. Run with
@@ -2186,14 +2628,60 @@ mod tests {
         s.eq.on = true;
         s.eq.bands_db[0] = -15.0;
         s.eq.level_db = 6.0;
-        assert!((eq_gain_at(&s, 50.0) - (-15.0 + 6.0)).abs() < 0.3);
+        assert!((eq_gain_at(&s, EQ_BANDS_HZ[0]) - (-15.0 + 6.0)).abs() < 0.3);
         assert!((eq_gain_at(&s, 2_000.0) - 6.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn the_summed_response_lands_on_each_slider_at_its_centre() {
+        // ADR 0043: for random slider sets, the summed response at each centre reads its slider.
+        let mut seed = 0x5EED_0043u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as f32 / (1u64 << 31) as f32
+        };
+        for _ in 0..40 {
+            let sliders: [f32; EQ_BANDS] = std::array::from_fn(|_| (next() * 2.0 - 1.0) * EQ_RANGE_DB);
+            let gains = eq_prewarp(SR, &sliders);
+            assert!(gains.iter().all(|g| g.abs() <= EQ_PREWARP_LIMIT_DB + 1e-3), "{gains:?}");
+            for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
+                let at: f32 = (0..EQ_BANDS).map(|j| eq_band(SR, j, gains[j]).magnitude_db(SR, hz)).sum();
+                assert!((at - sliders[i]).abs() < 0.1, "band {hz} Hz reads {at} for {}", sliders[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_boost_stays_bounded() {
+        // Every slider at +15 and at -15: the summed response over the audible range.
+        for sign in [1.0f32, -1.0] {
+            let gains = eq_prewarp(SR, &[sign * EQ_RANGE_DB; EQ_BANDS]);
+            let peak = (0..=400)
+                .map(|k| 20.0 * 1000f32.powf(k as f32 / 400.0))
+                .map(|f| (0..EQ_BANDS).map(|j| eq_band(SR, j, gains[j]).magnitude_db(SR, f)).sum::<f32>())
+                .fold(0.0f32, |m, v| m.max(v * sign));
+            assert!(peak < 30.0, "{sign}: {peak} dB");
+        }
+    }
+
+    #[test]
+    fn a_flat_eq_that_is_on_is_a_bit_exact_bypass() {
+        let mut s = Settings::default();
+        s.eq.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for i in 0..4_800 {
+            let x = 0.3 * (TAU * 97.0 * i as f32 / SR).sin();
+            let mut frame = [x];
+            board.process(&mut frame);
+            assert_eq!(frame[0].to_bits(), x.to_bits(), "sample {i}");
+        }
     }
 
     #[test]
     fn the_order_changes_the_sound() {
         use crate::chain::moved;
-        // Drive into the EQ's deep cut at 50 Hz isn't the same as the cut into the drive.
+        // Drive into the EQ's deep cut at 40 Hz isn't the same as the cut into the drive.
         let mut s = Settings::default();
         s.drive.on = true;
         s.drive.drive = 0.8;
@@ -2563,6 +3051,115 @@ mod builtin_tuner_tests {
         assert!(out.iter().enumerate().all(|(i, v)| *v == low_e(SR as usize + i)));
     }
 
+    /// A stiff string: harmonic k at k * hz * sqrt(1 + b k^2), harmonics at 1/k, the
+    /// fundamental at 0.4, and white noise at `noise` times the signal's RMS (fixed seed).
+    fn stiff_string(hz: f32, b: f32, noise: f32, start: usize, count: usize) -> Vec<f32> {
+        let clean: Vec<f32> = (start..start + count)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let mut v = 0.0;
+                for k in 1..=8 {
+                    let kf = k as f32;
+                    let level = if k == 1 { 0.4 } else { 1.0 };
+                    v += level / kf * (TAU * kf * hz * (1.0 + b * kf * kf).sqrt() * t).sin();
+                }
+                0.2 * v
+            })
+            .collect();
+        let rms = (clean.iter().map(|s| s * s).sum::<f32>() / clean.len() as f32).sqrt();
+        let mut state = 987_654_321u32;
+        clean
+            .iter()
+            .map(|&s| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = (state >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                s + noise * rms * u * 12f32.sqrt()
+            })
+            .collect()
+    }
+
+    /// Runs `x` through a tuner on a board a chunk at a time and returns the board's readout
+    /// at the end.
+    fn run_tuner(x: &[f32], reference_hz: f32) -> Readout {
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        s.tuner.reference_hz = reference_hz;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for chunk in x.chunks(CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (f, &v) in frames.iter_mut().zip(chunk) {
+                f[0] = v;
+            }
+            board.process_chunk(&mut frames, 1);
+        }
+        board.readout()
+    }
+
+    fn cents(a: f32, b: f32) -> f32 {
+        1200.0 * (a / b).log2()
+    }
+
+    #[test]
+    fn the_stretch_fit_reads_a_stiff_string_within_a_tenth_of_a_cent() {
+        // The fast needle reads a stiff string sharp (ADR 0049); the fit's number doesn't.
+        for hz in [30.87f32, 41.20, 82.41] {
+            let x = stiff_string(hz, 2e-4, 0.03, 0, SR as usize * 3);
+            let r = run_tuner(&x, 440.0);
+            assert!(cents(r.tuner_fit_hz, hz).abs() < 0.1, "{hz} Hz: fit {:+.3} cents", cents(r.tuner_fit_hz, hz));
+            assert!(cents(r.tuner_hz, hz) > 3.0, "{hz} Hz: the needle should still read the stiffness sharp");
+        }
+    }
+
+    #[test]
+    fn the_stretch_fit_holds_back_until_a_note_has_held_for_0_4_s() {
+        let x = stiff_string(41.20, 2e-4, 0.03, 0, (SR * 0.3) as usize);
+        let r = run_tuner(&x, 440.0);
+        assert!(r.tuner_hz > 0.0, "the needle has the note");
+        assert_eq!(r.tuner_fit_hz, 0.0, "no fit before a full window");
+    }
+
+    #[test]
+    fn the_reference_pitch_moves_the_cents_not_the_detector() {
+        let x = stiff_string(41.20, 0.0, 0.0, 0, SR as usize * 3);
+        let a = run_tuner(&x, 440.0);
+        let b = run_tuner(&x, 442.0);
+        // The same note reads the same frequency; the reference only changes its distance.
+        assert!((a.tuner_hz - b.tuner_hz).abs() < 1e-3, "{} vs {}", a.tuner_hz, b.tuner_hz);
+        assert_eq!(b.tuner_reference_hz, 442.0);
+    }
+
+    #[test]
+    fn a_quiet_note_with_noise_reads_within_half_a_cent_after_the_lock() {
+        // A tenth of the level of the test above, the same noise.
+        let x: Vec<f32> = stiff_string(41.20, 2e-4, 0.03, 0, SR as usize * 3).iter().map(|s| s * 0.1).collect();
+        let r = run_tuner(&x, 440.0);
+        assert!(r.tuner_fit_hz > 0.0, "a fit");
+        assert!(cents(r.tuner_fit_hz, 41.20).abs() < 0.5, "{:+.3} cents", cents(r.tuner_fit_hz, 41.20));
+    }
+
+    #[test]
+    fn the_fit_is_cleared_when_the_tuner_turns_off() {
+        let x = stiff_string(41.20, 2e-4, 0.03, 0, SR as usize * 2);
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for chunk in x.chunks(CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (f, &v) in frames.iter_mut().zip(chunk) {
+                f[0] = v;
+            }
+            board.process_chunk(&mut frames, 1);
+        }
+        assert!(board.readout().tuner_fit_hz > 0.0);
+        s.tuner.on = false;
+        board.set_block(&s);
+        assert_eq!(board.readout().tuner_fit_hz, 0.0);
+    }
+
     #[test]
     fn a_board_saved_with_the_tuner_in_a_slot_leaves_that_slot_empty() {
         // A board from before ADR 0026, with the Tuner pedal in slot 1 and the tuner off.
@@ -2580,3 +3177,235 @@ mod builtin_tuner_tests {
 }
 
 
+
+/// The delay's behaviour (ADR 0042): the old sound's levels, the low cut, the brigade, ducking,
+/// tempo sync and the modulation. Measured on the board with only the delay on.
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    const SR: f32 = 48_000.0;
+
+    /// A board with only the delay on, after a second of silence so the time has glided.
+    fn delay_board(s: &mut Settings, tempo: Option<f64>) -> Board {
+        s.delay.on = true;
+        let mut board = Board::new(SR);
+        board.set_tempo(tempo);
+        board.set_block(s);
+        // Three seconds, so the time has glided to its target and the wobble has moved on.
+        for _ in 0..(3.0 * SR) as usize {
+            board.process(&mut [0.0]);
+        }
+        board
+    }
+
+    /// The wet signal: the board's output minus its dry input, which it always adds (the delay
+    /// adds its echoes to the dry).
+    fn run(board: &mut Board, x: &[f32]) -> Vec<f32> {
+        x.iter()
+            .map(|&v| {
+                let mut f = [v];
+                board.process(&mut f);
+                f[0] - v
+            })
+            .collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    fn burst(f: f32, amp: f32, burst_s: f32, total_s: f32) -> Vec<f32> {
+        let b = (burst_s * SR) as usize;
+        (0..(total_s * SR) as usize).map(|i| if i < b { amp * (TAU * f * i as f32 / SR).sin() } else { 0.0 }).collect()
+    }
+
+    /// The level of the repeat `k` (1-based) in dB against the burst's rms.
+    fn repeat_db(wet: &[f32], time_ms: f32, k: usize, burst_s: f32, amp: f32) -> f32 {
+        let t = (time_ms * 0.001 * SR) as usize * k;
+        let e = (t + (burst_s * SR) as usize).min(wet.len());
+        20.0 * (rms(&wet[t..e]) / (amp / 2f32.sqrt())).max(1e-9).log10()
+    }
+
+    /// Rising zero crossings' deviation from `f_nom`, in cents: (peak, rms).
+    fn cents(wet: &[f32], from: usize, f_nom: f32) -> (f32, f32) {
+        let mut prev: Option<f64> = None;
+        let (mut peak, mut sq, mut n) = (0f32, 0f64, 0usize);
+        for i in from.max(1)..wet.len() {
+            if wet[i - 1] < 0.0 && wet[i] >= 0.0 {
+                let t = (i - 1) as f64 + (-wet[i - 1] / (wet[i] - wet[i - 1])) as f64;
+                if let Some(tp) = prev {
+                    let c = 1200.0 * ((SR as f64 / (t - tp)) / f_nom as f64).log2();
+                    peak = peak.max(c.abs() as f32);
+                    sq += c * c;
+                    n += 1;
+                }
+                prev = Some(t);
+            }
+        }
+        (peak, (sq / n.max(1) as f64).sqrt() as f32)
+    }
+
+    fn impulse_wet(s: &mut Settings, tempo: Option<f64>, seconds: f32) -> Vec<f32> {
+        let mut board = delay_board(s, tempo);
+        let mut x = vec![0.0f32; (seconds * SR) as usize];
+        x[0] = 1.0;
+        run(&mut board, &x)
+    }
+
+    #[test]
+    fn the_default_repeats_keep_the_old_sound_per_lap() {
+        let mut s = Settings::default();
+        s.delay.feedback = 0.6;
+        s.delay.mix = 1.0;
+        let amp = 0.5;
+        let mut board = delay_board(&mut s, None);
+        let wet = run(&mut board, &burst(1000.0, amp, 0.1, 4.0));
+        let levels: Vec<f32> = (1..=8).map(|k| repeat_db(&wet, 380.0, k, 0.1, amp)).collect();
+        // Feedback 0.6 alone is -4.4 dB per lap; the loop's tone at 1 kHz adds a little (the
+        // board measured -4.7 dB on average before the ducking, the low cut and the rest).
+        let step = (levels[7] - levels[0]) / 7.0;
+        assert!((-5.2..-4.2).contains(&step), "{step} {levels:?}");
+    }
+
+    #[test]
+    fn the_low_cut_thins_the_repeats_and_flat_keeps_them() {
+        let amp = 0.5;
+        let level_at = |cut: f32, hz: f32| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.low_cut_hz = cut;
+            let mut board = delay_board(&mut s, None);
+            let wet = run(&mut board, &burst(hz, amp, 0.2, 1.6));
+            repeat_db(&wet, 380.0, 3, 0.2, amp)
+        };
+        // A 41 Hz low E keeps most of its level with the 40 Hz cut, and a 100 Hz cut takes it down.
+        assert!(level_at(20.0, 41.0) - level_at(100.0, 41.0) > 15.0);
+        assert!((level_at(20.0, 110.0) - level_at(40.0, 110.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn ducking_turns_the_repeats_down_while_the_bass_plays() {
+        let note = burst(110.0, 0.3, 1.5, 3.0);
+        let during = |duck: bool| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.duck = duck;
+            let mut board = delay_board(&mut s, None);
+            let wet = run(&mut board, &note);
+            rms(&wet[(1.0 * SR) as usize..(1.2 * SR) as usize])
+        };
+        let drop = 20.0 * (during(true) / during(false)).log10();
+        // Depth 0.6 is -8 dB at full level.
+        assert!((-9.0..-7.0).contains(&drop), "{drop}");
+    }
+
+    #[test]
+    fn tempo_sync_lands_a_dotted_eighth_on_the_grid() {
+        let mut s = Settings::default();
+        s.delay.sync = true;
+        s.delay.sync_beats = 0.75;
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        let wet = impulse_wet(&mut s, Some(120.0), 1.0);
+        let peak = wet.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        // 120 BPM dotted eighth is 375 ms = 18000 samples.
+        assert!((peak as i32 - 18_000).abs() <= 2, "{peak}");
+    }
+
+    #[test]
+    fn tempo_sync_without_a_host_tempo_uses_the_time_knob() {
+        let mut s = Settings::default();
+        s.delay.sync = true;
+        s.delay.time_ms = 100.0;
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        let wet = impulse_wet(&mut s, None, 0.5);
+        let peak = wet.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((peak as i32 - 4_800).abs() <= 2, "{peak}");
+    }
+
+    #[test]
+    fn the_delay_reaches_two_seconds() {
+        let mut s = Settings::default();
+        s.delay.time_ms = MAX_DELAY_MS;
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        let mut board = delay_board(&mut s, None);
+        let mut x = vec![0.0f32; (2.5 * SR) as usize];
+        x[0] = 1.0;
+        let wet = run(&mut board, &x);
+        let peak = wet.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((peak as i32 - 96_000).abs() <= 2, "{peak}");
+    }
+
+    #[test]
+    fn the_wobble_scale_turns_the_pitch_drift_off() {
+        let tone: Vec<f32> = (0..(6.0 * SR) as usize).map(|i| 0.5 * (TAU * 110.0 * i as f32 / SR).sin()).collect();
+        let pitch = |wobble: f32| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.0;
+            s.delay.mix = 1.0;
+            s.delay.wobble = wobble;
+            let mut board = delay_board(&mut s, None);
+            cents(&run(&mut board, &tone), (0.6 * SR) as usize, 110.0).0
+        };
+        assert!(pitch(0.0) < 0.2, "{}", pitch(0.0));
+        assert!(pitch(1.0) > 5.0, "{}", pitch(1.0));
+    }
+
+    #[test]
+    fn modulation_peaks_match_the_formula_in_cents() {
+        let tone: Vec<f32> = (0..(8.0 * SR) as usize).map(|i| 0.5 * (TAU * 110.0 * i as f32 / SR).sin()).collect();
+        let mut s = Settings::default();
+        s.delay.feedback = 0.0;
+        s.delay.mix = 1.0;
+        s.delay.wobble = 0.0;
+        s.delay.mod_ms = 0.5;
+        s.delay.mod_hz = 2.0;
+        let mut board = delay_board(&mut s, None);
+        let peak = cents(&run(&mut board, &tone), (0.6 * SR) as usize, 110.0).0;
+        // 1200 / ln 2 × depth (in s) × 2 pi × rate.
+        let analytic = 1200.0 / std::f32::consts::LN_2 * 0.5 * 0.001 * TAU * 2.0;
+        assert!((peak - analytic).abs() / analytic < 0.05, "{peak} vs {analytic}");
+    }
+
+    #[test]
+    fn the_bbd_darkens_the_repeats_and_the_digital_line_does_not() {
+        let share_above_2k = |bbd: bool| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.bbd = bbd;
+            let wet = impulse_wet(&mut s, None, 3.0);
+            let w = &wet[(0.6 * SR) as usize..];
+            let mut hp = Biquad::new(Coeffs::highpass(SR, 2000.0, 0.707));
+            let high: f32 = w.iter().map(|&v| hp.process(v)).map(|v| v * v).sum();
+            let all: f32 = w.iter().map(|v| v * v).sum();
+            high / all.max(1e-12)
+        };
+        assert!(share_above_2k(true) < 0.6 * share_above_2k(false));
+    }
+
+    #[test]
+    fn the_bbd_keeps_its_level() {
+        // A bass pluck's worth of repeats: the level of the whole tail is what matters here.
+        let level = |bbd: bool| {
+            let mut s = Settings::default();
+            s.delay.feedback = 0.6;
+            s.delay.mix = 1.0;
+            s.delay.bbd = bbd;
+            let mut board = delay_board(&mut s, None);
+            let wet = run(&mut board, &burst(110.0, 0.5, 0.3, 4.0));
+            rms(&wet[(0.6 * SR) as usize..])
+        };
+        let db = 20.0 * (level(true) / level(false)).log10();
+        assert!(db.abs() < 1.5, "{db}");
+    }
+}

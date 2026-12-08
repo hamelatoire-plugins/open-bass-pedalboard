@@ -4,29 +4,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
-#[cfg(test)]
-mod auto_gain_research;
 pub mod amp;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
 pub mod convolver;
 pub mod engine;
-#[cfg(test)]
-mod gate_lab;
 pub mod ir;
 pub mod loading;
 pub mod nam;
 pub mod resample;
 pub mod chain;
 pub mod effects;
-#[cfg(test)]
-mod phaser_research;
 pub mod pitch;
+// The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
+pub mod stretch_fit;
 pub mod layout;
 pub mod pages;
-#[cfg(test)]
-mod split_research;
 pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
@@ -35,14 +29,13 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
-#[cfg(test)]
-mod cab_sim_research;
+pub mod cabinet;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
-    BitcrusherSettings, FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
-    SplitSettings, SynthSettings, TremoloSettings, TunerSettings, WahSettings, COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB,
-    MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ,
+    BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
+    SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
+    COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
 };
 
 /// The meters' floor, in dB.
@@ -68,6 +61,8 @@ pub struct Shared {
     pub channels: AtomicUsize,
     /// What the new effects show (ADR 0018), at the end of the last block.
     pub tuner_hz: AtomicF32,
+    pub tuner_fit_hz: AtomicF32,
+    pub tuner_reference_hz: AtomicF32,
     pub synth_hz: AtomicF32,
     pub gate_open: AtomicBool,
     pub gate_level_db: AtomicF32,
@@ -84,6 +79,8 @@ impl Default for Shared {
             filter_cutoff_hz: AtomicF32::new(0.0),
             channels: AtomicUsize::new(2),
             tuner_hz: AtomicF32::new(0.0),
+            tuner_fit_hz: AtomicF32::new(0.0),
+            tuner_reference_hz: AtomicF32::new(440.0),
             synth_hz: AtomicF32::new(0.0),
             gate_open: AtomicBool::new(false),
             gate_level_db: AtomicF32::new(FLOOR_DB),
@@ -126,7 +123,33 @@ fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_unit(" dB")
 }
 
-/// The envelope filter's mode (ADR 0031). The variant ids are saved in sessions; add new ones at the end.
+
+/// The mains hum the noise gate's detector can ignore (ADR 0039). The ids are saved: keep them.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainsParam {
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    #[id = "50"]
+    #[name = "50 Hz"]
+    Fifty,
+    #[id = "60"]
+    #[name = "60 Hz"]
+    Sixty,
+}
+
+impl MainsParam {
+    fn gate_mains(self) -> GateMains {
+        match self {
+            MainsParam::Off => GateMains::Off,
+            MainsParam::Fifty => GateMains::Fifty,
+            MainsParam::Sixty => GateMains::Sixty,
+        }
+    }
+}
+
+/// The envelope filter's old mode (ADR 0031). Its ids are saved in old sessions and ignored (removed in the
+/// next major version).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterModeParam {
     #[id = "band_pass"]
@@ -178,17 +201,22 @@ pub struct CompParams {
     /// took its place (ADR 0011).
     #[id = "sustain"]
     pub legacy_sustain: FloatParam,
-    /// The detector: Peak is the legacy one (ADR 0026). The default is RMS.
+    /// The detector choice from before ADR 0026. Hidden and unused: the RMS detector is the only
+    /// one now. Kept so old sessions load.
     #[id = "detect"]
-    pub detect: EnumParam<CompDetectParam>,
-    /// The release: 1 stage is the legacy one. The default is 2 stages (ADR 0026).
+    pub legacy_detect: EnumParam<CompDetectParam>,
+    /// The release choice from before ADR 0026. Hidden and unused: the two-stage release is the
+    /// only one now. Kept so old sessions load.
     #[id = "release_mode"]
-    pub release_mode: EnumParam<CompReleaseParam>,
+    pub legacy_release_mode: EnumParam<CompReleaseParam>,
     /// Blend: how much of the compressed signal is mixed with the input (ADR 0026).
     #[id = "blend"]
     pub blend: FloatParam,
 }
 
+/// The compressor's old detector and release choices (ADR 0026). Their ids are saved in old sessions,
+/// so they stay readable; the values are ignored, and the RMS detector and two-stage release are
+/// the only ones (removed in the next major version).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompDetectParam {
     #[id = "peak"]
@@ -209,6 +237,18 @@ pub enum CompReleaseParam {
     Two,
 }
 
+/// The octaver's old tracking choice (ADR 0030). The ids are saved in old sessions and ignored: the
+/// tracked octaver is the only one (removed in the next major version).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OctTrackParam {
+    #[id = "classic"]
+    #[name = "Classic"]
+    Classic,
+    #[id = "tracked"]
+    #[name = "Tracked"]
+    Tracked,
+}
+
 #[derive(Params)]
 pub struct OctParams {
     #[id = "on"]
@@ -223,6 +263,9 @@ pub struct OctParams {
     pub sub: FloatParam,
     #[id = "sub2"]
     pub sub2: FloatParam,
+    /// The tracking choice from before ADR 0030. Hidden and unused: the octaver is always tracked.
+    #[id = "track"]
+    pub legacy_track: EnumParam<OctTrackParam>,
 }
 
 #[derive(Params)]
@@ -233,6 +276,10 @@ pub struct DriveParams {
     pub drive: FloatParam,
     #[id = "blend"]
     pub blend: FloatParam,
+    /// Cuts the bass before the clipper and restores it after (ADR 0035). A new id, beside the
+    /// old ones.
+    #[id = "tight"]
+    pub tight: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
     #[id = "bass"]
@@ -269,9 +316,10 @@ pub struct FilterParams {
     pub fx: FloatParam,
     #[id = "decay"]
     pub decay: FloatParam,
-    /// Band-pass with the clean low (the default) or the low-pass (ADR 0031). A new id.
+    /// The envelope filter's old mode (ADR 0031). Hidden and unused: the band-pass with the clean
+    /// low is the only one now. Kept so old sessions load.
     #[id = "mode"]
-    pub mode: EnumParam<FilterModeParam>,
+    pub legacy_mode: EnumParam<FilterModeParam>,
     /// v0.1.0's Range and Mix, kept so old sessions load. Hidden and unused (ADR 0015).
     #[id = "range"]
     pub legacy_range: FloatParam,
@@ -294,6 +342,56 @@ pub struct ChorusParams {
     pub low_filter: FloatParam,
 }
 
+/// The delay's mode: a digital line, or a bucket-brigade's band limit and hold (ADR 0042).
+/// The variant ids are saved in sessions; add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayModeParam {
+    #[id = "digital"]
+    #[name = "Digital"]
+    Digital,
+    #[id = "bbd"]
+    #[name = "BBD"]
+    Bbd,
+}
+
+/// The tempo sync's note lengths, in beats (ADR 0042). The variant ids are saved in sessions.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayDivisionParam {
+    #[id = "1_16"]
+    #[name = "1/16"]
+    Sixteenth,
+    #[id = "1_8"]
+    #[name = "1/8"]
+    Eighth,
+    #[id = "1_8d"]
+    #[name = "1/8 dotted"]
+    EighthDotted,
+    #[id = "1_4"]
+    #[name = "1/4"]
+    Quarter,
+    #[id = "1_4d"]
+    #[name = "1/4 dotted"]
+    QuarterDotted,
+    #[id = "1_2"]
+    #[name = "1/2"]
+    Half,
+}
+
+impl DelayDivisionParam {
+    /// Every division, in menu order.
+    pub const ALL: [Self; 6] = [Self::Sixteenth, Self::Eighth, Self::EighthDotted, Self::Quarter, Self::QuarterDotted, Self::Half];
+
+    /// The note's length in beats.
+    pub fn beats(self) -> f32 {
+        [0.25, 0.5, 0.75, 1.0, 1.5, 2.0][self as usize]
+    }
+
+    /// The division nearest to a length in beats.
+    fn nearest(beats: f32) -> Self {
+        Self::ALL.into_iter().min_by(|a, b| (a.beats() - beats).abs().total_cmp(&(b.beats() - beats).abs())).unwrap_or(Self::Eighth)
+    }
+}
+
 #[derive(Params)]
 pub struct DelayParams {
     #[id = "on"]
@@ -304,28 +402,68 @@ pub struct DelayParams {
     pub feedback: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    /// The low cut on the repeats, in Hz (20 is flat). A new id (ADR 0042).
+    #[id = "low_cut"]
+    pub low_cut: FloatParam,
+    /// Digital or BBD. A new id (ADR 0042).
+    #[id = "mode"]
+    pub mode: EnumParam<DelayModeParam>,
+    /// The tape wow and flutter's scale, in percent. A new id (ADR 0042).
+    #[id = "wobble"]
+    pub wobble: FloatParam,
+    #[id = "duck"]
+    pub duck: BoolParam,
+    #[id = "duck_depth"]
+    pub duck_depth: FloatParam,
+    #[id = "duck_release"]
+    pub duck_release: FloatParam,
+    #[id = "sync"]
+    pub sync: BoolParam,
+    #[id = "division"]
+    pub division: EnumParam<DelayDivisionParam>,
+    #[id = "mod_depth"]
+    pub mod_depth: FloatParam,
+    #[id = "mod_rate"]
+    pub mod_rate: FloatParam,
 }
 
 #[derive(Params)]
 pub struct EqParams {
     #[id = "on"]
     pub on: BoolParam,
-    #[id = "b50"]
-    pub b50: FloatParam,
-    #[id = "b120"]
-    pub b120: FloatParam,
-    #[id = "b400"]
-    pub b400: FloatParam,
-    #[id = "b500"]
-    pub b500: FloatParam,
-    #[id = "b800"]
-    pub b800: FloatParam,
-    #[id = "b4k5"]
-    pub b4k5: FloatParam,
-    #[id = "b10k"]
-    pub b10k: FloatParam,
+    #[id = "b40"]
+    pub b40: FloatParam,
+    #[id = "b100"]
+    pub b100: FloatParam,
+    #[id = "b250"]
+    pub b250: FloatParam,
+    #[id = "b630"]
+    pub b630: FloatParam,
+    #[id = "b1k6"]
+    pub b1k6: FloatParam,
+    #[id = "b4k"]
+    pub b4k: FloatParam,
+    /// The 10 kHz band. Its id can't be `b10k`, which is the v0.2.x 10 kHz band below.
+    #[id = "b10k2"]
+    pub b10k2: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    /// The v0.2.x bands (ADR 0010), kept so sessions saved with them still load. Hidden from
+    /// hosts and unused: the bands above replaced them (ADR 0043).
+    #[id = "b50"]
+    pub legacy_b50: FloatParam,
+    #[id = "b120"]
+    pub legacy_b120: FloatParam,
+    #[id = "b400"]
+    pub legacy_b400: FloatParam,
+    #[id = "b500"]
+    pub legacy_b500: FloatParam,
+    #[id = "b800"]
+    pub legacy_b800: FloatParam,
+    #[id = "b4k5"]
+    pub legacy_b4k5: FloatParam,
+    #[id = "b10k"]
+    pub legacy_b10k: FloatParam,
     /// The three-band EQ's controls from v0.1.0, kept so sessions saved with it still load.
     /// Hidden from hosts and unused: the graphic EQ replaced them (ADR 0010).
     #[id = "low"]
@@ -339,7 +477,7 @@ pub struct EqParams {
 impl EqParams {
     /// The band sliders, in the order of `EQ_BANDS_HZ`.
     pub fn bands(&self) -> [&FloatParam; EQ_BANDS] {
-        [&self.b50, &self.b120, &self.b400, &self.b500, &self.b800, &self.b4k5, &self.b10k]
+        [&self.b40, &self.b100, &self.b250, &self.b630, &self.b1k6, &self.b4k, &self.b10k2]
     }
 }
 
@@ -349,6 +487,39 @@ pub struct TunerParams {
     pub on: BoolParam,
     #[id = "mute"]
     pub mute: BoolParam,
+    /// The A4 the tuner measures against (ADR 0049). A new id, added after `mute`.
+    #[id = "reference"]
+    pub reference: FloatParam,
+}
+
+/// The phaser's old stage character (ADR 0033). Its ids are saved in old sessions and ignored: the
+/// JFET stage is the only one now (removed in the next major version).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaserCharacter {
+    #[id = "jfet"]
+    #[name = "JFET"]
+    Jfet,
+    #[id = "ideal"]
+    #[name = "Ideal"]
+    Ideal,
+}
+
+/// The phaser's controls: the flanger's shape plus the character (ADR 0033).
+#[derive(Params)]
+pub struct PhaserParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    /// The old stage character, hidden and unused (ADR 0033).
+    #[id = "character"]
+    pub legacy_character: EnumParam<PhaserCharacter>,
 }
 
 /// The synth's voices (ADR 0018). The variant ids are saved in sessions; add new ones at the
@@ -430,6 +601,12 @@ pub struct GateParams {
     pub threshold: FloatParam,
     #[id = "release"]
     pub release: FloatParam,
+    #[id = "range"]
+    pub range: FloatParam,
+    #[id = "hold"]
+    pub hold: FloatParam,
+    #[id = "mains"]
+    pub mains: EnumParam<MainsParam>,
 }
 
 /// The parameters every sweeping modulation effect has.
@@ -468,6 +645,108 @@ pub struct ModParams {
     pub mix: FloatParam,
 }
 
+/// The tremolo's shape, lows, stereo and sync choices (ADR 0044). Their ids are saved in
+/// sessions, so add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloShapeParam {
+    #[id = "sine"]
+    #[name = "Sine"]
+    Sine,
+    #[id = "square"]
+    #[name = "Square"]
+    Square,
+    #[id = "optical"]
+    #[name = "Optical"]
+    Optical,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloLowsParam {
+    #[id = "pulse"]
+    #[name = "Pulse"]
+    Pulse,
+    #[id = "steady"]
+    #[name = "Steady"]
+    Steady,
+    #[id = "opposite"]
+    #[name = "Opposite"]
+    Opposite,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloStereoParam {
+    #[id = "same"]
+    #[name = "Same"]
+    Same,
+    #[id = "opposite"]
+    #[name = "Opposite"]
+    Opposite,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TremoloSyncParam {
+    #[id = "free"]
+    #[name = "Free"]
+    Free,
+    #[id = "bar"]
+    #[name = "1/1"]
+    Bar,
+    #[id = "half"]
+    #[name = "1/2"]
+    Half,
+    #[id = "quarter"]
+    #[name = "1/4"]
+    Quarter,
+    #[id = "dotted_quarter"]
+    #[name = "1/4 dotted"]
+    DottedQuarter,
+    #[id = "eighth"]
+    #[name = "1/8"]
+    Eighth,
+    #[id = "triplet_eighth"]
+    #[name = "1/8 triplet"]
+    TripletEighth,
+    #[id = "sixteenth"]
+    #[name = "1/16"]
+    Sixteenth,
+}
+
+fn tremolo_shape_param(s: TremoloShape) -> TremoloShapeParam {
+    match s {
+        TremoloShape::Sine => TremoloShapeParam::Sine,
+        TremoloShape::Square => TremoloShapeParam::Square,
+        TremoloShape::Optical => TremoloShapeParam::Optical,
+    }
+}
+
+fn tremolo_lows_param(l: TremoloLows) -> TremoloLowsParam {
+    match l {
+        TremoloLows::Pulse => TremoloLowsParam::Pulse,
+        TremoloLows::Steady => TremoloLowsParam::Steady,
+        TremoloLows::Opposite => TremoloLowsParam::Opposite,
+    }
+}
+
+fn tremolo_stereo_param(s: TremoloStereo) -> TremoloStereoParam {
+    match s {
+        TremoloStereo::Same => TremoloStereoParam::Same,
+        TremoloStereo::Opposite => TremoloStereoParam::Opposite,
+    }
+}
+
+fn tremolo_sync_param(s: TremoloSync) -> TremoloSyncParam {
+    match s {
+        TremoloSync::Free => TremoloSyncParam::Free,
+        TremoloSync::Bar => TremoloSyncParam::Bar,
+        TremoloSync::Half => TremoloSyncParam::Half,
+        TremoloSync::Quarter => TremoloSyncParam::Quarter,
+        TremoloSync::DottedQuarter => TremoloSyncParam::DottedQuarter,
+        TremoloSync::Eighth => TremoloSyncParam::Eighth,
+        TremoloSync::TripletEighth => TremoloSyncParam::TripletEighth,
+        TremoloSync::Sixteenth => TremoloSyncParam::Sixteenth,
+    }
+}
+
 #[derive(Params)]
 pub struct TremoloParams {
     #[id = "on"]
@@ -476,8 +755,18 @@ pub struct TremoloParams {
     pub rate: FloatParam,
     #[id = "depth"]
     pub depth: FloatParam,
+    /// The old square switch (before ADR 0044), replaced by `shape`. Hidden and unused, so old
+    /// sessions still load.
     #[id = "square"]
     pub square: BoolParam,
+    #[id = "shape"]
+    pub shape: EnumParam<TremoloShapeParam>,
+    #[id = "lows"]
+    pub lows: EnumParam<TremoloLowsParam>,
+    #[id = "stereo"]
+    pub stereo: EnumParam<TremoloStereoParam>,
+    #[id = "sync"]
+    pub sync: EnumParam<TremoloSyncParam>,
 }
 
 #[derive(Params)]
@@ -492,8 +781,9 @@ pub struct ReverbParams {
     pub low_cut: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    /// The old network (ADR 0032), hidden and unused: Dense is the only one now.
     #[id = "engine"]
-    pub engine: EnumParam<effects::ReverbEngine>,
+    pub legacy_engine: EnumParam<effects::ReverbEngine>,
     #[id = "duck"]
     pub duck: FloatParam,
 }
@@ -564,6 +854,10 @@ pub struct FreezeParams {
     pub dry: FloatParam,
     #[id = "swell"]
     pub swell: FloatParam,
+    #[id = "octave"]
+    pub octave: FloatParam,
+    #[id = "octave_up"]
+    pub octave_up: BoolParam,
 }
 
 #[derive(Params)]
@@ -580,6 +874,9 @@ pub struct BitcrusherParams {
     pub lows: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    /// The 8th-order anti-alias (ADR 0048). A new id, beside the others, so saved sessions load.
+    #[id = "alias"]
+    pub alias: BoolParam,
 }
 
 #[derive(Params)]
@@ -633,7 +930,7 @@ pub struct BassPedalboardParams {
     #[nested(id_prefix = "gate", group = "Noise gate")]
     pub gate: GateParams,
     #[nested(id_prefix = "phaser", group = "Phaser")]
-    pub phaser: ModParams,
+    pub phaser: PhaserParams,
     #[nested(id_prefix = "flanger", group = "Flanger")]
     pub flanger: FlangerParams,
     #[nested(id_prefix = "trem", group = "Tremolo")]
@@ -664,10 +961,60 @@ pub struct NamParams {
     pub input: FloatParam,
     #[id = "output"]
     pub output: FloatParam,
+    /// v0.1.0's Clean blend, replaced by the crossover (ADR 0047). Hidden and unused, so old
+    /// sessions still load.
     #[id = "blend"]
     pub blend: FloatParam,
     #[id = "normalize"]
     pub normalize: BoolParam,
+    /// The clean-low crossover (ADR 0047): the bass below it skips the capture.
+    #[id = "crossover"]
+    pub crossover: FloatParam,
+}
+
+/// The built-in cabinet's speaker (ADR 0040). The variant ids are saved in sessions; add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabTypeParam {
+    #[id = "8x10"]
+    #[name = "8x10"]
+    EightTen,
+    #[id = "4x10"]
+    #[name = "4x10"]
+    FourTen,
+    #[id = "1x15"]
+    #[name = "1x15"]
+    OneFifteen,
+    #[id = "2x12"]
+    #[name = "2x12"]
+    TwoTwelve,
+}
+
+/// The built-in cabinet's enclosure (ADR 0040).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabEnclosureParam {
+    #[id = "ported"]
+    #[name = "Ported"]
+    Ported,
+    #[id = "sealed"]
+    #[name = "Sealed"]
+    Sealed,
+}
+
+/// The built-in cabinet's mic (ADR 0040): on or off the cone's axis, near or far from the grille.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabMicParam {
+    #[id = "on_near"]
+    #[name = "On-axis, near"]
+    OnNear,
+    #[id = "on_far"]
+    #[name = "On-axis, far"]
+    OnFar,
+    #[id = "off_near"]
+    #[name = "Off-axis, near"]
+    OffNear,
+    #[id = "off_far"]
+    #[name = "Off-axis, far"]
+    OffFar,
 }
 
 #[derive(Params)]
@@ -682,6 +1029,12 @@ pub struct CabParams {
     pub low_cut: FloatParam,
     #[id = "high_cut"]
     pub high_cut: FloatParam,
+    #[id = "type"]
+    pub cab_type: EnumParam<CabTypeParam>,
+    #[id = "enclosure"]
+    pub enclosure: EnumParam<CabEnclosureParam>,
+    #[id = "mic"]
+    pub mic: EnumParam<CabMicParam>,
 }
 
 impl Default for BassPedalboardParams {
@@ -706,8 +1059,8 @@ impl Default for BassPedalboardParams {
                 ratio: EnumParam::new("Ratio", RatioParam::Four),
                 output: db_param("Comp output", d.comp.output_db, -12.0, 24.0),
                 legacy_sustain: percent("Sustain (v0.1.0)", 0.5).hide(),
-                detect: EnumParam::new("Detector", if d.comp.rms { CompDetectParam::Rms } else { CompDetectParam::Peak }),
-                release_mode: EnumParam::new("Release mode", if d.comp.two_stage { CompReleaseParam::Two } else { CompReleaseParam::Single }),
+                legacy_detect: EnumParam::new("Detector (v1)", CompDetectParam::Rms).hide(),
+                legacy_release_mode: EnumParam::new("Release mode (v1)", CompReleaseParam::Two).hide(),
                 blend: percent("Comp blend", d.comp.blend),
             },
             oct: OctParams {
@@ -716,11 +1069,13 @@ impl Default for BassPedalboardParams {
                 up: percent("+1 octave level", d.oct.up),
                 sub: percent("-1 octave level", d.oct.sub),
                 sub2: percent("-2 octave level", d.oct.sub2),
+                legacy_track: EnumParam::new("Tracking (v1)", OctTrackParam::Tracked).hide(),
             },
             drive: DriveParams {
                 on: BoolParam::new("Overdrive", d.drive.on),
                 drive: percent("Drive", d.drive.drive),
                 blend: percent("Clean blend", d.drive.blend),
+                tight: percent("Tight", d.drive.tight),
                 level: db_param("Drive level", d.drive.level_db, -18.0, 12.0),
                 bass: db_param("Drive bass", d.drive.bass_db, -12.0, 12.0),
                 mid: db_param("Drive mid", d.drive.mid_db, -12.0, 12.0),
@@ -738,7 +1093,7 @@ impl Default for BassPedalboardParams {
                 dry: percent("Filter dry", d.filter.dry),
                 fx: percent("Filter FX", d.filter.fx),
                 decay: time_param("Decay", d.filter.decay_ms, 20.0, 1_000.0),
-                mode: EnumParam::new("Filter mode", if d.filter.band_pass { FilterModeParam::BandPass } else { FilterModeParam::LowPass }),
+                legacy_mode: EnumParam::new("Filter mode (v1)", FilterModeParam::BandPass).hide(),
                 legacy_range: percent("Range (v0.1.0)", 0.5).hide(),
                 legacy_mix: percent("Filter mix (v0.1.0)", 0.8).hide(),
             },
@@ -770,22 +1125,58 @@ impl Default for BassPedalboardParams {
                 .with_unit(" ms"),
                 feedback: percent("Feedback", d.delay.feedback),
                 mix: percent("Delay mix", d.delay.mix),
+                low_cut: FloatParam::new("Delay low cut", d.delay.low_cut_hz, FloatRange::Linear { min: 20.0, max: 150.0 })
+                    .with_step_size(1.0)
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| if v <= 20.5 { "flat".to_owned() } else { format!("{v:.0} Hz") })),
+                mode: EnumParam::new("Delay mode", if d.delay.bbd { DelayModeParam::Bbd } else { DelayModeParam::Digital }),
+                wobble: FloatParam::new("Delay wobble", d.delay.wobble, FloatRange::Linear { min: 0.0, max: 2.0 })
+                    .with_unit(" %")
+                    .with_value_to_string(Arc::new(|v| format!("{:.0}", v * 100.0)))
+                    .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches('%').trim().parse::<f32>().ok().map(|v| v / 100.0))),
+                duck: BoolParam::new("Delay duck", d.delay.duck),
+                duck_depth: percent("Duck depth", d.delay.duck_depth),
+                duck_release: FloatParam::new("Duck release", d.delay.duck_release_s, FloatRange::Linear { min: 0.05, max: 2.0 })
+                    .with_unit(" s")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                sync: BoolParam::new("Delay sync", d.delay.sync),
+                division: EnumParam::new("Delay division", DelayDivisionParam::nearest(d.delay.sync_beats)),
+                mod_depth: FloatParam::new("Delay mod depth", d.delay.mod_ms, FloatRange::Linear { min: 0.0, max: 2.0 })
+                    .with_unit(" ms")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                mod_rate: FloatParam::new("Delay mod rate", d.delay.mod_hz, FloatRange::Linear { min: 0.1, max: 5.0 })
+                    .with_unit(" Hz")
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
             },
             eq: EqParams {
                 on: BoolParam::new("EQ", d.eq.on),
-                b50: eq_param("EQ 50 Hz", d.eq.bands_db[0]),
-                b120: eq_param("EQ 120 Hz", d.eq.bands_db[1]),
-                b400: eq_param("EQ 400 Hz", d.eq.bands_db[2]),
-                b500: eq_param("EQ 500 Hz", d.eq.bands_db[3]),
-                b800: eq_param("EQ 800 Hz", d.eq.bands_db[4]),
-                b4k5: eq_param("EQ 4.5 kHz", d.eq.bands_db[5]),
-                b10k: eq_param("EQ 10 kHz", d.eq.bands_db[6]),
+                b40: eq_param("EQ 40 Hz", d.eq.bands_db[0]),
+                b100: eq_param("EQ 100 Hz", d.eq.bands_db[1]),
+                b250: eq_param("EQ 250 Hz", d.eq.bands_db[2]),
+                b630: eq_param("EQ 630 Hz", d.eq.bands_db[3]),
+                b1k6: eq_param("EQ 1.6 kHz", d.eq.bands_db[4]),
+                b4k: eq_param("EQ 4 kHz", d.eq.bands_db[5]),
+                b10k2: eq_param("EQ 10 kHz", d.eq.bands_db[6]),
                 level: eq_param("EQ level", d.eq.level_db),
+                legacy_b50: eq_param("EQ 50 Hz (v0.2)", 0.0).hide(),
+                legacy_b120: eq_param("EQ 120 Hz (v0.2)", 0.0).hide(),
+                legacy_b400: eq_param("EQ 400 Hz (v0.2)", 0.0).hide(),
+                legacy_b500: eq_param("EQ 500 Hz (v0.2)", 0.0).hide(),
+                legacy_b800: eq_param("EQ 800 Hz (v0.2)", 0.0).hide(),
+                legacy_b4k5: eq_param("EQ 4.5 kHz (v0.2)", 0.0).hide(),
+                legacy_b10k: eq_param("EQ 10 kHz (v0.2)", 0.0).hide(),
                 legacy_low: db_param("Low (v0.1.0)", 0.0, -12.0, 12.0).hide(),
                 legacy_mid: db_param("Mid (v0.1.0)", 0.0, -12.0, 12.0).hide(),
                 legacy_high: db_param("High (v0.1.0)", 0.0, -12.0, 12.0).hide(),
             },
-            tuner: TunerParams { on: BoolParam::new("Tuner", d.tuner.on), mute: BoolParam::new("Tuner mute", d.tuner.mute) },
+            tuner: TunerParams {
+                on: BoolParam::new("Tuner", d.tuner.on),
+                mute: BoolParam::new("Tuner mute", d.tuner.mute),
+                reference: FloatParam::new("Tuner A4", d.tuner.reference_hz, FloatRange::Linear { min: 430.0, max: 450.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0))
+                    .with_step_size(0.1)
+                    .with_unit(" Hz"),
+            },
             synth: SynthParams {
                 on: BoolParam::new("Synth", d.synth.on),
                 dry: percent("Synth dry", d.synth.dry),
@@ -806,8 +1197,11 @@ impl Default for BassPedalboardParams {
                 on: BoolParam::new("Noise gate", d.gate.on),
                 threshold: db_param("Gate threshold", d.gate.threshold_db, -90.0, -20.0).with_step_size(1.0),
                 release: time_param("Gate release", d.gate.release_ms, 10.0, 500.0),
+                range: db_param("Gate range", d.gate.range_db, GATE_SILENCE_DB, 0.0).with_step_size(1.0),
+                hold: time_param("Gate hold", d.gate.hold_ms, 0.0, 200.0),
+                mains: EnumParam::new("Gate mains", MainsParam::Off),
             },
-            phaser: ModParams {
+            phaser: PhaserParams {
                 on: BoolParam::new("Phaser", d.phaser.on),
                 rate: FloatParam::new("Phaser rate", d.phaser.rate_hz, FloatRange::Skewed { min: 0.05, max: 8.0, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
@@ -815,6 +1209,7 @@ impl Default for BassPedalboardParams {
                 depth: percent("Phaser depth", d.phaser.depth),
                 feedback: percent("Phaser resonance", d.phaser.feedback),
                 mix: percent("Phaser mix", d.phaser.mix),
+                legacy_character: EnumParam::new("Phaser character (v1)", PhaserCharacter::Jfet).hide(),
             },
             flanger: FlangerParams {
                 on: BoolParam::new("Flanger", d.flanger.on),
@@ -830,11 +1225,15 @@ impl Default for BassPedalboardParams {
             },
             tremolo: TremoloParams {
                 on: BoolParam::new("Tremolo", d.tremolo.on),
-                rate: FloatParam::new("Tremolo rate", d.tremolo.rate_hz, FloatRange::Skewed { min: 0.5, max: 15.0, factor: FloatRange::skew_factor(-1.0) })
+                rate: FloatParam::new("Tremolo rate", d.tremolo.rate_hz, FloatRange::Skewed { min: TREMOLO_RATE_HZ.0, max: TREMOLO_RATE_HZ.1, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
                     .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
                 depth: percent("Tremolo depth", d.tremolo.depth),
-                square: BoolParam::new("Tremolo square", d.tremolo.square),
+                square: BoolParam::new("Tremolo square (replaced)", false).hide(),
+                shape: EnumParam::new("Tremolo shape", tremolo_shape_param(d.tremolo.shape)),
+                lows: EnumParam::new("Tremolo lows", tremolo_lows_param(d.tremolo.lows)),
+                stereo: EnumParam::new("Tremolo stereo", tremolo_stereo_param(d.tremolo.stereo)),
+                sync: EnumParam::new("Tremolo sync", tremolo_sync_param(d.tremolo.sync)),
             },
             reverb: ReverbParams {
                 on: BoolParam::new("Reverb", d.reverb.on),
@@ -843,7 +1242,7 @@ impl Default for BassPedalboardParams {
                 low_cut: FloatParam::new("Reverb low cut", d.reverb.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v)))),
                 mix: percent("Reverb mix", d.reverb.mix),
-                engine: EnumParam::new("Reverb network", d.reverb.engine),
+                legacy_engine: EnumParam::new("Reverb network (v1)", effects::ReverbEngine::Dense).hide(),
                 duck: percent("Reverb duck", d.reverb.duck),
             },
             wah: WahParams {
@@ -860,6 +1259,8 @@ impl Default for BassPedalboardParams {
                 level: percent("Freeze level", d.freeze.level),
                 dry: percent("Freeze dry", d.freeze.dry),
                 swell: time_param("Freeze swell", d.freeze.swell_ms, 10.0, 2_000.0),
+                octave: percent("Freeze octave", d.freeze.octave),
+                octave_up: BoolParam::new("Freeze octave up", d.freeze.octave_up),
             },
             bitcrusher: BitcrusherParams {
                 on: BoolParam::new("Bitcrusher", d.bitcrusher.on),
@@ -877,6 +1278,7 @@ impl Default for BassPedalboardParams {
                 mix: percent("Bitcrusher mix", d.bitcrusher.mix),
                 lows: percent("Bitcrusher lows", d.bitcrusher.lows),
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
+                alias: BoolParam::new("Bitcrusher alias filter", d.bitcrusher.alias),
             },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
@@ -904,8 +1306,16 @@ impl Default for BassPedalboardParams {
                 on: BoolParam::new("NAM", d.nam.on),
                 input: db_param("NAM input", d.nam.input_db, -24.0, 24.0),
                 output: db_param("NAM output", d.nam.output_db, -24.0, 24.0),
-                blend: percent("NAM clean blend", d.nam.blend),
+                blend: percent("NAM clean blend (v0.1.0)", 0.0).hide(),
                 normalize: BoolParam::new("NAM normalize", d.nam.normalize),
+                crossover: FloatParam::new(
+                    "NAM crossover",
+                    d.nam.crossover_hz,
+                    FloatRange::Skewed { min: NAM_MIN_HZ, max: NAM_MAX_HZ, factor: FloatRange::skew_factor(-1.0) },
+                )
+                .with_smoother(SmoothingStyle::Linear(30.0))
+                .with_unit(" Hz")
+                .with_value_to_string(Arc::new(|v| format!("{v:.0}"))),
             },
             cab: CabParams {
                 on: BoolParam::new("Cab", d.cab.on),
@@ -915,6 +1325,9 @@ impl Default for BassPedalboardParams {
                     .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", amp::cab_low_cut_hz(v)))),
                 high_cut: FloatParam::new("Cab high cut", d.cab.high_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", amp::cab_high_cut_hz(v) / 1000.0))),
+                cab_type: EnumParam::new("Cab speaker", CabTypeParam::from_index(d.cab.cab_type)),
+                enclosure: EnumParam::new("Cab enclosure", CabEnclosureParam::from_index(d.cab.enclosure)),
+                mic: EnumParam::new("Cab mic", CabMicParam::from_index(d.cab.mic)),
             },
         }
     }
@@ -964,8 +1377,6 @@ impl BassPedalboardParams {
                 release_ms: self.comp.release.value(),
                 ratio: self.comp.ratio.value().ratio(),
                 output_db: self.comp.output.value(),
-                rms: self.comp.detect.value() == CompDetectParam::Rms,
-                two_stage: self.comp.release_mode.value() == CompReleaseParam::Two,
                 blend: self.comp.blend.value(),
             },
             oct: OctSettings {
@@ -979,6 +1390,7 @@ impl BassPedalboardParams {
                 on: self.drive.on.value(),
                 drive: self.drive.drive.value(),
                 blend: self.drive.blend.value(),
+                tight: self.drive.tight.value(),
                 level_db: self.drive.level.value(),
                 bass_db: self.drive.bass.value(),
                 mid_db: self.drive.mid.value(),
@@ -995,7 +1407,6 @@ impl BassPedalboardParams {
                 dry: self.filter.dry.value(),
                 fx: self.filter.fx.value(),
                 decay_ms: self.filter.decay.value(),
-                band_pass: self.filter.mode.value() == FilterModeParam::BandPass,
             },
             chorus: ChorusSettings {
                 on: self.chorus.on.value(),
@@ -1009,9 +1420,19 @@ impl BassPedalboardParams {
                 time_ms: self.delay.time.value(),
                 feedback: self.delay.feedback.value(),
                 mix: self.delay.mix.value(),
+                low_cut_hz: self.delay.low_cut.value(),
+                bbd: self.delay.mode.value() == DelayModeParam::Bbd,
+                wobble: self.delay.wobble.value(),
+                duck: self.delay.duck.value(),
+                duck_depth: self.delay.duck_depth.value(),
+                duck_release_s: self.delay.duck_release.value(),
+                sync: self.delay.sync.value(),
+                sync_beats: self.delay.division.value().beats(),
+                mod_ms: self.delay.mod_depth.value(),
+                mod_hz: self.delay.mod_rate.value(),
             },
             eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
-            tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value() },
+            tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value(), reference_hz: self.tuner.reference.value() },
             synth: SynthSettings {
                 on: self.synth.on.value(),
                 dry: self.synth.dry.value(),
@@ -1028,7 +1449,14 @@ impl BassPedalboardParams {
                 level_db: self.fuzz.level.value(),
                 bias: self.fuzz.bias.value(),
             },
-            gate: GateSettings { on: self.gate.on.value(), threshold_db: self.gate.threshold.value(), release_ms: self.gate.release.value() },
+            gate: GateSettings {
+                on: self.gate.on.value(),
+                threshold_db: self.gate.threshold.value(),
+                release_ms: self.gate.release.value(),
+                range_db: self.gate.range.value(),
+                hold_ms: self.gate.hold.value(),
+                mains: self.gate.mains.value().gate_mains(),
+            },
             phaser: PhaserSettings {
                 on: self.phaser.on.value(),
                 rate_hz: self.phaser.rate.value(),
@@ -1050,7 +1478,30 @@ impl BassPedalboardParams {
                 on: self.tremolo.on.value(),
                 rate_hz: self.tremolo.rate.value(),
                 depth: self.tremolo.depth.value(),
-                square: self.tremolo.square.value(),
+                shape: match self.tremolo.shape.value() {
+                    TremoloShapeParam::Sine => TremoloShape::Sine,
+                    TremoloShapeParam::Square => TremoloShape::Square,
+                    TremoloShapeParam::Optical => TremoloShape::Optical,
+                },
+                lows: match self.tremolo.lows.value() {
+                    TremoloLowsParam::Pulse => TremoloLows::Pulse,
+                    TremoloLowsParam::Steady => TremoloLows::Steady,
+                    TremoloLowsParam::Opposite => TremoloLows::Opposite,
+                },
+                stereo: match self.tremolo.stereo.value() {
+                    TremoloStereoParam::Same => TremoloStereo::Same,
+                    TremoloStereoParam::Opposite => TremoloStereo::Opposite,
+                },
+                sync: match self.tremolo.sync.value() {
+                    TremoloSyncParam::Free => TremoloSync::Free,
+                    TremoloSyncParam::Bar => TremoloSync::Bar,
+                    TremoloSyncParam::Half => TremoloSync::Half,
+                    TremoloSyncParam::Quarter => TremoloSync::Quarter,
+                    TremoloSyncParam::DottedQuarter => TremoloSync::DottedQuarter,
+                    TremoloSyncParam::Eighth => TremoloSync::Eighth,
+                    TremoloSyncParam::TripletEighth => TremoloSync::TripletEighth,
+                    TremoloSyncParam::Sixteenth => TremoloSync::Sixteenth,
+                },
             },
             reverb: ReverbSettings {
                 on: self.reverb.on.value(),
@@ -1058,7 +1509,6 @@ impl BassPedalboardParams {
                 tone: self.reverb.tone.value(),
                 low_cut: self.reverb.low_cut.value(),
                 mix: self.reverb.mix.value(),
-                engine: self.reverb.engine.value(),
                 duck: self.reverb.duck.value(),
             },
             wah: WahSettings {
@@ -1075,6 +1525,8 @@ impl BassPedalboardParams {
                 level: self.freeze.level.value(),
                 dry: self.freeze.dry.value(),
                 swell_ms: self.freeze.swell.value(),
+                octave: self.freeze.octave.value(),
+                octave_up: self.freeze.octave_up.value(),
             },
             bitcrusher: BitcrusherSettings {
                 on: self.bitcrusher.on.value(),
@@ -1083,6 +1535,7 @@ impl BassPedalboardParams {
                 mix: self.bitcrusher.mix.value(),
                 lows: self.bitcrusher.lows.value(),
                 level_db: self.bitcrusher.level.value(),
+                alias: self.bitcrusher.alias.value(),
             },
             split: SplitSettings {
                 on: self.split.on.value(),
@@ -1101,7 +1554,7 @@ impl BassPedalboardParams {
                 on: self.nam.on.value(),
                 input_db: self.nam.input.value(),
                 output_db: self.nam.output.value(),
-                blend: self.nam.blend.value(),
+                crossover_hz: self.nam.crossover.value(),
                 normalize: self.nam.normalize.value(),
             },
             cab: CabSettings {
@@ -1110,6 +1563,9 @@ impl BassPedalboardParams {
                 level_db: self.cab.level.value(),
                 low_cut: self.cab.low_cut.value(),
                 high_cut: self.cab.high_cut.value(),
+                cab_type: self.cab.cab_type.value() as usize,
+                enclosure: self.cab.enclosure.value() as usize,
+                mic: self.cab.mic.value() as usize,
             },
         }
     }
@@ -1226,6 +1682,7 @@ impl Plugin for OpenBassPedalboard {
             return ProcessStatus::Normal;
         };
         let shared = &*self.shared;
+        board.set_tempo(context.transport().tempo);
         board.set_block(&self.params.settings());
         board.set_order(&self.params.order.layout());
 
@@ -1268,6 +1725,8 @@ impl Plugin for OpenBassPedalboard {
         shared.comp_reduction_db.store(readout.comp_reduction_db, Ordering::Relaxed);
         shared.filter_cutoff_hz.store(readout.filter_cutoff_hz, Ordering::Relaxed);
         shared.tuner_hz.store(readout.tuner_hz, Ordering::Relaxed);
+        shared.tuner_fit_hz.store(readout.tuner_fit_hz, Ordering::Relaxed);
+        shared.tuner_reference_hz.store(readout.tuner_reference_hz, Ordering::Relaxed);
         shared.synth_hz.store(readout.synth_hz, Ordering::Relaxed);
         shared.gate_open.store(readout.gate_open, Ordering::Relaxed);
         shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
@@ -1321,13 +1780,32 @@ mod tests {
     fn the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden() {
         let params = BassPedalboardParams::default();
         let map = params.param_map();
-        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain", "drive_tone", "filter_range", "filter_mix"] {
+        for id in ["eq_low", "eq_mid", "eq_high", "comp_sustain", "drive_tone", "filter_range", "filter_mix", "comp_detect", "comp_release_mode", "oct_track", "filter_mode", "phaser_character", "reverb_engine"] {
             let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
             assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
         }
-        for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k", "eq_level"] {
+        for id in ["eq_b40", "eq_b100", "eq_b250", "eq_b630", "eq_b1k6", "eq_b4k", "eq_b10k2", "eq_level"] {
             assert!(map.iter().any(|(i, _, _)| i == id), "{id}");
         }
+        // The v0.2.x bands (ADR 0010) still load, hidden and unused (ADR 0043).
+        for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k"] {
+            let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
+            assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_tremolo_square_is_hidden_and_its_replacements_are_saved() {
+        let params = BassPedalboardParams::default();
+        let map = params.param_map();
+        let (_, ptr, _) = map.iter().find(|(i, _, _)| i == "trem_square").expect("trem_square is gone");
+        assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN));
+        for id in ["trem_shape", "trem_lows", "trem_stereo", "trem_sync"] {
+            assert!(map.iter().any(|(i, _, _)| i == id), "{id}");
+        }
+        // The new defaults: a steady bass band, mono, free-running and a sine.
+        let t = params.settings().tremolo;
+        assert_eq!((t.shape, t.lows, t.stereo, t.sync), (TremoloShape::Sine, TremoloLows::Steady, TremoloStereo::Same, TremoloSync::Free));
     }
 
     #[test]

@@ -7,11 +7,12 @@ use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
 use crate::preset_menu::BoardPresets;
 use crate::pedals::{
-    comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
+    comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
+use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, DelayDivisionParam, DelayModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
+use crate::cabinet;
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
 use crate::quantize::{quantize, QuantizeMode};
@@ -847,20 +848,6 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         ]);
         comp_display(ui, display, p, shared);
         let on = p.comp.on.value();
-        // The detector and the release, on the left; the ratio on the right.
-        let detect = p.comp.detect.value();
-        let detect_text = p.comp.detect.to_string();
-        if footer_switch_x(ui, display, 6.0, &detect_text, on, "RMS follows the average level over 20 ms, so a held note stays steady. Peak follows every cycle, which ripples on low notes. Click to switch") {
-            let next = if detect == CompDetectParam::Rms { CompDetectParam::Peak } else { CompDetectParam::Rms };
-            set(setter, &p.comp.detect, next);
-        }
-        let release_mode = p.comp.release_mode.value();
-        let release_text = p.comp.release_mode.to_string();
-        let release_x = 6.0 + footer_width(&detect_text) + 4.0;
-        if footer_switch_x(ui, display, release_x, &release_text, on, "2 stage: a short release for a quick note, a longer one after a sustained note. 1 stage: one release. Click to switch") {
-            let next = if release_mode == CompReleaseParam::Two { CompReleaseParam::Single } else { CompReleaseParam::Two };
-            set(setter, &p.comp.release_mode, next);
-        }
         let ratio = p.comp.ratio.value();
         if footer_switch(ui, display, &p.comp.ratio.to_string(), on, "Ratio: 4:1 is gentle, 20:1 is close to a limiter. Click for the next one") {
             let next = RatioParam::from_index((ratio as usize + 1) % RatioParam::variants().len());
@@ -882,6 +869,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         knobs(ui, setter, r, DRIVE, &[
             Knob::new(&p.drive.level, "LEVEL", "The level of the driven signal", p.drive.level.preview_normalized(0.0)),
             Knob::new(&p.drive.blend, "BLEND", "Clean bass mixed in beside the drive, so the low end stays solid", 0.0).short("BLND"),
+            Knob::new(&p.drive.tight, "TIGHT", "Cuts the bass before the drive and restores it after, so low notes flub less", 0.0).short("TGHT"),
             Knob::new(&p.drive.presence, "PRESENCE", "Upper-mid bite around 5 kHz, for growl and attack", p.drive.presence.preview_normalized(0.0)).short("PRES"),
             Knob::new(&p.drive.drive, "DRIVE", "How hard the amp is pushed, from warm to gritty", 0.0).short("DRV"),
         ]);
@@ -909,13 +897,60 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         chorus_display(ui, display, p, shared);
         }
         Kind::Delay => {
-        let display = pedal(ui, setter, r, &Pedal { number, name: "DELAY", color: DELAY, on: &p.delay.on, hover: "Echoes. Each repeat is a little darker" });
-        knobs(ui, setter, r, DELAY, &[
-            Knob::new(&p.delay.time, "TIME", "The time between echoes", 0.0),
-            Knob::new(&p.delay.feedback, "REPEATS", "How many times the echo repeats", 0.0),
-            Knob::new(&p.delay.mix, "MIX", "The level of the echoes", 0.0),
-        ]);
+        let display = pedal(ui, setter, r, &Pedal { number, name: "DELAY", color: DELAY, on: &p.delay.on, hover: "Echoes. Each repeat is a little darker. Click the echoes for the wobble, modulation, ducking and sync" });
+        // The echoes' screen flips the knob row between the time and the rest (ADR 0042).
+        let more = delay_more_toggle(ui, display);
+        if more {
+            knobs(ui, setter, r, DELAY, &[
+                Knob::new(&p.delay.wobble, "WOBBLE", "The tape wow and flutter on the repeats. 100 is the shipped depth, 0 none", 0.0).short("WOB"),
+                Knob::new(&p.delay.mod_depth, "MOD", "How far a slow sine wobbles the time of the repeats, from none to a warble", 0.0),
+                Knob::new(&p.delay.mod_rate, "MOD RATE", "The speed of the modulation", 0.0).short("RATE"),
+                Knob::new(&p.delay.duck_depth, "DUCK", "How far the repeats drop while you play, with Duck on", 0.0),
+            ]);
+        } else {
+            knobs(ui, setter, r, DELAY, &[
+                Knob::new(&p.delay.time, "TIME", "The time between echoes. With Sync on it follows the host's tempo", 0.0),
+                Knob::new(&p.delay.feedback, "REPEATS", "How many times the echo repeats", 0.0),
+                Knob::new(&p.delay.mix, "MIX", "The level of the echoes", 0.0),
+                Knob::new(&p.delay.low_cut, "LOW CUT", "Cuts the low end out of the repeats only, so they don't mud the bass. FLAT keeps them all. The dry bass is never cut", 0.0).short("LOW"),
+            ]);
+        }
         delay_display(ui, display, p);
+        if more {
+            let division = p.delay.division.value();
+            let next_division = DelayDivisionParam::ALL[(division as usize + 1) % DelayDivisionParam::ALL.len()];
+            let release = p.delay.duck_release.value();
+            let releases = [0.1f32, 0.3, 0.6, 1.0, 2.0];
+            let next_release = releases.iter().copied().find(|&v| v > release + 0.001).unwrap_or(releases[0]);
+            let labels = [
+                (format!("SYNC {}", DelayDivisionParam::variants()[division as usize]), p.delay.sync.value(), "Click for the next note length. It applies when Sync is on"),
+                (format!("REL {:.1} s", release), true, "How long the repeats take to come back after the bass stops. Click for the next setting"),
+            ];
+            let items: Vec<(&str, bool, &str)> = labels.iter().map(|(t, v, h)| (t.as_str(), *v, *h)).collect();
+            if let Some(i) = footer_row(ui, display, &items, p.delay.on.value()) {
+                if i == 0 {
+                    set(setter, &p.delay.division, next_division);
+                } else {
+                    set(setter, &p.delay.duck_release, next_release);
+                }
+            }
+        } else {
+            let bbd = p.delay.mode.value() == DelayModeParam::Bbd;
+            let duck = p.delay.duck.value();
+            let sync = p.delay.sync.value();
+            let items = [
+                (if bbd { "BBD" } else { "DIG" }, bbd, "DIG is the digital line. BBD darkens the repeats the way a bucket-brigade chip does, more on long delays. Click to switch"),
+                ("DUCK", duck, "Turns the repeats down while you play, so they don't crowd the note. Click to switch"),
+                ("SYNC", sync, "Takes the time from the host's tempo, as the note length on the next page. Click to switch"),
+            ];
+            if let Some(i) = footer_row(ui, display, &items, p.delay.on.value()) {
+                match i {
+                    0 => set(setter, &p.delay.mode, if bbd { DelayModeParam::Digital } else { DelayModeParam::Bbd }),
+                    1 => set(setter, &p.delay.duck, !duck),
+                    _ => set(setter, &p.delay.sync, !sync),
+                }
+            }
+        }
         }
         Kind::Eq => {
         pedal(ui, setter, r, &Pedal { number, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
@@ -947,9 +982,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         let display = pedal(ui, setter, r, &Pedal { number, name: "NOISE GATE", color: GATE, on: &p.gate.on, hover: "Silences hum and noise between notes" });
         knobs(ui, setter, r, GATE, &[
             Knob::new(&p.gate.threshold, "THRESHOLD", "How loud a note has to be to open the gate. Set it just above the hum", 0.0).short("THRESH"),
-            Knob::new(&p.gate.release, "RELEASE", "How fast it closes after a note, so long notes can ring out", 0.0),
+            Knob::new(&p.gate.release, "RELEASE", "How fast it closes after a note, so long notes can ring out", 0.0).short("REL"),
+            Knob::new(&p.gate.range, "RANGE", "How far a closed gate drops. All the way down is silence; less lets some of the note's tail and noise through", 0.0),
+            Knob::new(&p.gate.hold, "HOLD", "How long it stays open after the note falls under the threshold, so a decaying note doesn't chatter", 0.0),
         ]);
         gate_display(ui, display, p, shared);
+        let mains = p.gate.mains.value();
+        if footer_switch(ui, display, &format!("HUM {}", p.gate.mains.to_string()), p.gate.on.value(), "Filters the mains hum out of the detector only, so hum doesn't hold the gate open. Click for the next setting") {
+            let next = MainsParam::from_index((mains as usize + 1) % MainsParam::variants().len());
+            set(setter, &p.gate.mains, next);
+        }
         }
         Kind::Phaser => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "PHASER", color: PHASER, on: &p.phaser.on, hover: "A sweeping phaser over everything above the low end" });
@@ -959,7 +1001,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.phaser.feedback, "RES", "Resonance: a sharper, more vocal sweep", 0.0),
             Knob::new(&p.phaser.mix, "MIX", "How deep the notches are", 0.0),
         ]);
-        sweep_display(ui, display, PHASER, p.phaser.on.value(), p.phaser.rate.value(), p.phaser.depth.value(), &p.phaser.rate.to_string());
+        sweep_display(ui, display, PHASER, p.phaser.on.value(), p.phaser.rate.value(), p.phaser.depth.value(), &p.phaser.rate.to_string(), "SWEEP · JFET");
         }
         Kind::Flanger => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "FLANGER", color: FLANGER, on: &p.flanger.on, hover: "A jet-like flanger. The lows stay out of it" });
@@ -969,7 +1011,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.flanger.feedback, "REGEN", "Feedback: from subtle to metallic", 0.0),
             Knob::new(&p.flanger.mix, "MIX", "The level of the flanged copy", 0.0),
         ]);
-        sweep_display(ui, display, FLANGER, p.flanger.on.value(), p.flanger.rate.value(), p.flanger.depth.value(), &p.flanger.rate.to_string());
+        sweep_display(ui, display, FLANGER, p.flanger.on.value(), p.flanger.rate.value(), p.flanger.depth.value(), &p.flanger.rate.to_string(), "SWEEP");
         let (sweep, thru, invert) = (p.flanger.sweep.value(), p.flanger.through_zero.value(), p.flanger.regen_invert.value());
         let switches = [
             (if sweep { "LOG" } else { "LIN" }, "LIN sweeps the delay evenly; LOG moves through octaves at the same rate, like a tape or BBD", sweep, &p.flanger.sweep),
@@ -988,9 +1030,62 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.tremolo.depth, "DEPTH", "How far the volume dips", 0.0),
         ]);
         tremolo_display(ui, display, p);
-        let square = p.tremolo.square.value();
-        if footer_switch(ui, display, if square { "SQUARE" } else { "SINE" }, p.tremolo.on.value(), "SINE pulses smoothly, SQUARE chops. Click to switch") {
-            set(setter, &p.tremolo.square, !square);
+        // Each footer button cycles its own choice (ADR 0044).
+        let (shape, lows, stereo, sync) = (p.tremolo.shape.value(), p.tremolo.lows.value(), p.tremolo.stereo.value(), p.tremolo.sync.value());
+        let shape_label = match shape {
+            crate::TremoloShapeParam::Sine => "SINE",
+            crate::TremoloShapeParam::Square => "SQUARE",
+            crate::TremoloShapeParam::Optical => "OPTICAL",
+        };
+        let lows_label = match lows {
+            crate::TremoloLowsParam::Pulse => "PULSE",
+            crate::TremoloLowsParam::Steady => "STEADY",
+            crate::TremoloLowsParam::Opposite => "OPPOSITE",
+        };
+        let stereo_label = match stereo {
+            crate::TremoloStereoParam::Same => "SAME",
+            crate::TremoloStereoParam::Opposite => "OPPOSITE",
+        };
+        let sync_label = match sync {
+            crate::TremoloSyncParam::Free => "FREE",
+            crate::TremoloSyncParam::Bar => "1/1",
+            crate::TremoloSyncParam::Half => "1/2",
+            crate::TremoloSyncParam::Quarter => "1/4",
+            crate::TremoloSyncParam::DottedQuarter => "1/4.",
+            crate::TremoloSyncParam::Eighth => "1/8",
+            crate::TremoloSyncParam::TripletEighth => "1/8T",
+            crate::TremoloSyncParam::Sixteenth => "1/16",
+        };
+        let switches = [
+            (shape_label, "The LFO shape: SINE pulses smoothly, SQUARE chops, OPTICAL is an LED and an LDR, a quick dip and a slow swell. Click to change"),
+            (lows_label, "Which bands pulse: PULSE moves the whole sound, STEADY keeps the bass below 250 Hz level and pulses the top, OPPOSITE moves the bass against the top. Click to change"),
+            (stereo_label, "SAME pulses both channels together. OPPOSITE pulses them out of step, an auto-pan that keeps the mono sum steady. Click to change"),
+            (sync_label, "FREE runs at the RATE knob. The others run one pulse per division of the host's tempo. Click to change"),
+        ];
+        let items: Vec<(&str, bool, &str)> = switches.iter().map(|(t, h)| (*t, true, *h)).collect();
+        if let Some(i) = footer_row(ui, display, &items, p.tremolo.on.value()) {
+            match i {
+                0 => set(setter, &p.tremolo.shape, match shape {
+                    crate::TremoloShapeParam::Sine => crate::TremoloShapeParam::Square,
+                    crate::TremoloShapeParam::Square => crate::TremoloShapeParam::Optical,
+                    crate::TremoloShapeParam::Optical => crate::TremoloShapeParam::Sine,
+                }),
+                1 => set(setter, &p.tremolo.lows, match lows {
+                    crate::TremoloLowsParam::Pulse => crate::TremoloLowsParam::Steady,
+                    crate::TremoloLowsParam::Steady => crate::TremoloLowsParam::Opposite,
+                    crate::TremoloLowsParam::Opposite => crate::TremoloLowsParam::Pulse,
+                }),
+                2 => set(setter, &p.tremolo.stereo, match stereo {
+                    crate::TremoloStereoParam::Same => crate::TremoloStereoParam::Opposite,
+                    crate::TremoloStereoParam::Opposite => crate::TremoloStereoParam::Same,
+                }),
+                _ => {
+                    use crate::TremoloSyncParam as S;
+                    const ORDER: [S; 8] = [S::Free, S::Bar, S::Half, S::Quarter, S::DottedQuarter, S::Eighth, S::TripletEighth, S::Sixteenth];
+                    let at = ORDER.iter().position(|&v| v == sync).unwrap_or(0);
+                    set(setter, &p.tremolo.sync, ORDER[(at + 1) % ORDER.len()]);
+                }
+            }
         }
         }
         Kind::Reverb => {
@@ -1003,11 +1098,6 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.reverb.duck, "DUCK", "How far the reverb dips while you play, so it sits under the bass. 0 is off", 0.0).short("DUCK"),
         ]);
         reverb_display(ui, display, p);
-        let network = p.reverb.engine.value();
-        if footer_switch(ui, display, &p.reverb.engine.to_string(), p.reverb.on.value(), "Dense: a smooth, even tail. Classic: the original sound. Click for the other one") {
-            let next = crate::effects::ReverbEngine::from_index((network as usize + 1) % crate::effects::ReverbEngine::variants().len());
-            set(setter, &p.reverb.engine, next);
-        }
         }
         Kind::Wah => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "WAH", color: WAH, on: &p.wah.on, hover: "A wah voiced for bass. Automate Position from the host to rock it" });
@@ -1029,9 +1119,14 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         knobs(ui, setter, r, FREEZE, &[
             Knob::new(&p.freeze.level, "LEVEL", "The level of the held note", 0.0),
             Knob::new(&p.freeze.dry, "DRY", "The level of what you play over it", 0.0),
+            Knob::new(&p.freeze.octave, "OCTAVE", "The level of the held note an octave down, or up with UP", 0.0),
             Knob::new(&p.freeze.swell, "SWELL", "How long the held note takes to fade in", 0.0),
         ]);
         freeze_display(ui, display, p, shared);
+        let up = p.freeze.octave_up.value();
+        if footer_switch(ui, display, if up { "UP" } else { "DOWN" }, up, "Sets the octave layer an octave up (2x) or down (0.5x). Click to switch") {
+            set(setter, &p.freeze.octave_up, !up);
+        }
         }
         Kind::Split => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "SPLIT", color: SPLIT, on: &p.split.on, hover: "Sends the bass down two paths, A and B, until the MERGE. Put effects on either path with its A/B switch" });
@@ -1048,7 +1143,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         knobs(ui, setter, r, NAM, &[
             Knob::new(&p.nam.input, "INPUT", "The level into the capture: more drives it harder", p.nam.input.preview_normalized(0.0)),
             Knob::new(&p.nam.output, "OUTPUT", "The level out of the capture", p.nam.output.preview_normalized(0.0)).short("OUT"),
-            Knob::new(&p.nam.blend, "CLEAN", "Clean bass under the capture, like a DI beside the amp", 0.0),
+            Knob::new(&p.nam.crossover, "XOVER", "Where the clean bass stops: the lows below it skip the capture, like a DI beside the amp", p.nam.crossover.preview_normalized(0.0)).short("XO"),
         ]);
         nam_display(ui, display, p, files);
         let normalize = p.nam.normalize.value();
@@ -1066,6 +1161,10 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.bitcrusher.level, "LEVEL", "The level of the crushed bass", p.bitcrusher.level.preview_normalized(0.0)),
         ]);
         crush_display(ui, display, p);
+        let alias = p.bitcrusher.alias.value();
+        if footer_switch(ui, display, if alias { "AA 8TH" } else { "AA 4TH" }, p.bitcrusher.on.value(), "The anti-alias before the held samples. 8TH cuts the alias harder, about 40 dB more, and darkens the top above about 2.7 kHz. 4TH is the crusher's own. Click to switch") {
+            set(setter, &p.bitcrusher.alias, !alias);
+        }
         }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
@@ -1076,6 +1175,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.cab.level, "LEVEL", "The level of the cabinet", p.cab.level.preview_normalized(0.0)),
         ]);
         cab_display(ui, display, p, files);
+        cab_selectors(ui, setter, display, p);
         }
         Kind::Merge => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "MERGE", color: MERGE, on: &p.merge.on, hover: "Joins the two paths back into one: a level and a pan for each, and a phase flip for B" });
@@ -1086,7 +1186,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.merge.pan_b, "PAN B", "Where path B sits: left, centre or right", 0.5).short("PAN B"),
         ]);
         let flip = p.merge.flip_b.value();
-        if footer_switch(ui, display, if flip { "FLIP" } else { "NORM" }, p.merge.on.value(), "FLIP inverts path B's phase, which can thin or thicken the sum. Click to switch") {
+        if footer_switch(ui, display, if flip { "FLIP" } else { "NORM" }, p.merge.on.value(), "FLIP inverts path B's phase. With the crossover on, it makes a notch at the crossover (about 120 Hz, nearly silent there) and thins the bass around it. Click to switch") {
             set(setter, &p.merge.flip_b, !flip);
         }
         }
@@ -1320,8 +1420,8 @@ fn comp_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Sh
         return;
     }
     let (input, ratio) = (p.comp.input.value(), p.comp.ratio.value().ratio());
-    // The RMS detector reads COMP_RMS_CAL_DB above the level, so the curve shifts with it.
-    let cal = if p.comp.detect.value() == CompDetectParam::Rms { COMP_RMS_CAL_DB } else { 0.0 };
+    // The detector reads COMP_RMS_CAL_DB above the level, so the curve shifts with it.
+    let cal = COMP_RMS_CAL_DB;
     let to_pos = |level: f32, out: f32| {
         Pos2::new(plot.left() + (level + 48.0) / 48.0 * plot.width(), plot.bottom() - ((out + 48.0) / 48.0).clamp(0.0, 1.0) * plot.height())
     };
@@ -1421,7 +1521,6 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
     let on = p.filter.on.value();
     let (painter, color) = screen(ui, rect, FILTER, on);
     let down = p.filter.down.value();
-    let band = p.filter.mode.value() == FilterModeParam::BandPass;
     let f_max = FILTER_MAX_HZ;
     let live = shared.filter_cutoff_hz.load(Ordering::Relaxed);
     let cutoff = if on && live > 0.0 { live } else if down { f_max } else { FILTER_MIN_HZ };
@@ -1444,18 +1543,12 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
             // beside it. The band-pass adds the clean low (a 120 Hz low-pass, ADR 0031).
             let (re, im) = (1.0 - r * r, r / q);
             let den = re * re + im * im;
-            let (out_re, out_im) = if band {
-                // j·(r/q) / (1 - r² + j·r/q), with the peak at unity, and the clean low beside it.
-                let r2 = f / FILTER_CLEAN_LOW_HZ;
-                let (lre, lim) = (1.0 - r2 * r2, std::f32::consts::SQRT_2 * r2);
-                let d2 = lre * lre + lim * lim;
-                let (wet_re, wet_im) = (im * im / den + FILTER_CLEAN_LOW_LEVEL * lre / d2, im * re / den - FILTER_CLEAN_LOW_LEVEL * lim / d2);
-                (dry + fx * wet_re, fx * wet_im)
-            } else {
-                // The low-pass with its level compensation, and the dry level beside it.
-                let comp = 1.0 / q.sqrt().max(1.0);
-                (dry + fx * re / den * comp, -fx * im / den * comp)
-            };
+            // j·(r/q) / (1 - r² + j·r/q), with the peak at unity, and the clean low beside it.
+            let r2 = f / FILTER_CLEAN_LOW_HZ;
+            let (lre, lim) = (1.0 - r2 * r2, std::f32::consts::SQRT_2 * r2);
+            let d2 = lre * lre + lim * lim;
+            let (wet_re, wet_im) = (im * im / den + FILTER_CLEAN_LOW_LEVEL * lre / d2, im * re / den - FILTER_CLEAN_LOW_LEVEL * lim / d2);
+            let (out_re, out_im) = (dry + fx * wet_re, fx * wet_im);
             let db = 10.0 * (out_re * out_re + out_im * out_im).max(1e-9).log10();
             Pos2::new(plot.left() + i as f32 / 120.0 * plot.width(), y_of(db))
         })
@@ -1467,14 +1560,9 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
     if footer_switch(ui, rect, if down { "DOWN" } else { "UP" }, on, "UP: the filter opens as you play harder. DOWN: it closes. Click to switch") {
         set(setter, &p.filter.down, !down);
     }
-    let band = p.filter.mode.value() == FilterModeParam::BandPass;
-    let mode_hover = "BAND: a band-pass sweep with the low end added back, for the classic quack. LOW: a low-pass sweep, a wah with a fixed bottom. Click to switch";
-    if footer_switch_left(ui, rect, if band { "BAND" } else { "LOW" }, on, mode_hover) {
-        set(setter, &p.filter.mode, if band { FilterModeParam::LowPass } else { FilterModeParam::BandPass });
-    }
 }
 
-/// A small two-way switch in a pedal's footer, opposite its ON/OFF label, under `display`.
+/// A small two-way switch in a pedal's footer/// A small two-way switch in a pedal's footer, opposite its ON/OFF label, under `display`.
 /// Returns true when clicked.
 /// Several footer switches in a row under the display, right-aligned. Returns the one clicked, if any.
 fn footer_row(ui: &mut egui::Ui, display: Rect, items: &[(&str, bool, &str)], on: bool) -> Option<usize> {
@@ -1497,11 +1585,6 @@ fn footer_switch(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: 
     footer_switch_at(ui, display, true, text, on, hover)
 }
 
-/// The same switch on the footer's left, for a pedal with a second one on the right.
-fn footer_switch_left(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
-    footer_switch_at(ui, display, false, text, on, hover)
-}
-
 fn footer_switch_at(ui: &mut egui::Ui, display: Rect, right: bool, text: &str, on: bool, hover: &str) -> bool {
     // 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
     let width = footer_width(text);
@@ -1514,13 +1597,6 @@ fn footer_switch_at(ui: &mut egui::Ui, display: Rect, right: bool, text: &str, o
 /// The width of a footer switch for its words: 42 pixels is enough for the usual ones.
 fn footer_width(text: &str) -> f32 {
     (text.chars().count() as f32 * 7.0 + 18.0).max(42.0)
-}
-
-/// A footer switch `x` pixels in from the display's left edge, for a pedal with two on the left.
-fn footer_switch_x(ui: &mut egui::Ui, display: Rect, x: f32, text: &str, on: bool, hover: &str) -> bool {
-    let button = Rect::from_min_size(Pos2::new(display.left() + x, display.bottom() + 21.0), Vec2::new(footer_width(text), 18.0));
-    let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
-    ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
 }
 
 /// The chorus's sweep, with a dot for each channel moving at the Rate.
@@ -1545,6 +1621,17 @@ fn chorus_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &
         let right = (phase + 0.25).fract();
         painter.circle_stroke(Pos2::new(plot.left() + right * plot.width(), y_of(right)), 4.5, Stroke::new(1.5, color));
     }
+}
+
+/// Whether the delay shows its second knob row, flipped by a click on the echoes' screen.
+fn delay_more_toggle(ui: &mut egui::Ui, display: Rect) -> bool {
+    let id = ui.scope_id().with("delay_more");
+    let more = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if ui.interact(display, id, Sense::click()).on_hover_text("Click to switch between the time and repeats, and the wobble, modulation and ducking").clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !more));
+        return !more;
+    }
+    more
 }
 
 /// The note and its echoes over time, each at its level.
@@ -1604,8 +1691,11 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
         painter.line_segment([Pos2::new(panel.left() + scale_w, y), Pos2::new(column_x(EQ_BANDS - 1) + column_w * 0.5, y)], Stroke::new(1.0, if db == 0.0 { GRID } else { Color32::from_gray(30) }));
     }
 
-    // The response, drawn so it passes over each band's slider at that band's frequency.
-    let bands: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(DISPLAY_RATE, i, p.eq.bands()[i].value()));
+    // The summed response the engine runs: the pre-warped band gains (ADR 0043), so the curve
+    // passes over each slider at that band's frequency.
+    let sliders = p.eq.bands().map(|b| b.value());
+    let gains = eq_prewarp(DISPLAY_RATE, &sliders);
+    let bands: [Coeffs; EQ_BANDS] = std::array::from_fn(|i| eq_band(DISPLAY_RATE, i, gains[i]));
     let level = p.eq.level.value();
     let logs: Vec<f32> = EQ_BANDS_HZ.iter().map(|f| f.ln()).collect();
     let x_of_freq = |f: f32| {
@@ -1624,7 +1714,7 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
         .collect();
     painter.add(Path::line(curve, Stroke::new(2.0, color.gamma_multiply(0.75))));
 
-    const NAMES: [&str; EQ_BANDS] = ["50", "120", "400", "500", "800", "4.5k", "10k"];
+    const NAMES: [&str; EQ_BANDS] = ["40", "100", "250", "630", "1.6k", "4k", "10k"];
     let mut sliders: Vec<(&FloatParam, &str, String)> =
         p.eq.bands().into_iter().zip(NAMES).map(|(b, n)| (b, n, format!("{n} Hz"))).collect();
     sliders.push((&p.eq.level, if narrow { "LVL" } else { "LEVEL" }, "The level after the EQ".to_owned()));
@@ -1692,7 +1782,13 @@ const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#",
 
 /// The nearest note to `hz` (A4 = 440 Hz), its octave, and how far off it is in cents.
 fn note_of(hz: f32) -> (&'static str, i32, f32) {
-    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+    note_at(hz, 440.0)
+}
+
+/// The note nearest `hz` against an A4 of `reference` Hz, its octave, and how far off it is in
+/// cents.
+fn note_at(hz: f32, reference: f32) -> (&'static str, i32, f32) {
+    let midi = 69.0 + 12.0 * (hz / reference).log2();
     let nearest = midi.round();
     let n = nearest as i32;
     (NOTE_NAMES[n.rem_euclid(12) as usize], n.div_euclid(12) - 1, (midi - nearest) * 100.0)
@@ -1721,17 +1817,30 @@ fn input_tuner(ui: &mut egui::Ui, setter: &ParamSetter, top: f32, column: Rect, 
     let painter = ui.painter_at(screen_rect);
     painter.rect_filled(screen_rect, 6.0, SCREEN);
     let hz = if on { shared.tuner_hz.load(Ordering::Relaxed) } else { 0.0 };
+    let fit_hz = if on { shared.tuner_fit_hz.load(Ordering::Relaxed) } else { 0.0 };
+    let reference = shared.tuner_reference_hz.load(Ordering::Relaxed).max(1.0);
     if hz > 0.0 {
-        let (name, octave, cents) = note_of(hz);
-        let color = if cents.abs() < 3.0 { LEVEL } else if cents.abs() < 15.0 { WARM } else { HOT };
+        // The needle is the fast reading (ADR 0026). The number is the stretch fit's, once the
+        // note has held for 0.4 s (ADR 0049); until then it shows a dash.
+        let needle = note_at(hz, reference);
+        let needle_cents = needle.2;
+        let fit = (fit_hz > 0.0).then(|| note_at(fit_hz, reference));
+        let (name, octave) = fit.map_or((needle.0, needle.1), |(n, o, _)| (n, o));
+        let shown = fit.map_or(needle_cents, |(_, _, c)| c);
+        let color = tune_color(shown);
         painter.text(Pos2::new(screen_rect.center().x - 4.0, screen_rect.top() + 17.0), Align2::CENTER_CENTER, name, FontId::proportional(22.0), color);
         painter.text(Pos2::new(screen_rect.center().x + 12.0, screen_rect.top() + 21.0), Align2::LEFT_CENTER, octave.to_string(), FontId::proportional(10.0), LABEL);
-        // A needle for -50 to +50 cents.
+        let (text, text_color) = match fit {
+            Some((_, _, c)) => (format!("{c:+.1} c"), color),
+            None => ("-- c".to_owned(), LABEL),
+        };
+        painter.text(Pos2::new(screen_rect.right() - 6.0, screen_rect.top() + 7.0), Align2::RIGHT_CENTER, text, FontId::proportional(10.0), text_color);
+        // A needle for -50 to +50 cents, from the fast reading.
         let bar = Rect::from_min_max(Pos2::new(screen_rect.left() + 6.0, screen_rect.bottom() - 9.0), Pos2::new(screen_rect.right() - 6.0, screen_rect.bottom() - 5.0));
         painter.rect_filled(bar, 2.0, Color32::from_gray(30));
         painter.line_segment([Pos2::new(bar.center().x, bar.top() - 2.0), Pos2::new(bar.center().x, bar.bottom() + 1.0)], Stroke::new(1.0, DIM));
-        let x = bar.center().x + (cents / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
-        painter.line_segment([Pos2::new(x, bar.top() - 3.0), Pos2::new(x, bar.bottom() + 2.0)], Stroke::new(3.0, color));
+        let x = bar.center().x + (needle_cents / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
+        painter.line_segment([Pos2::new(x, bar.top() - 3.0), Pos2::new(x, bar.bottom() + 2.0)], Stroke::new(3.0, tune_color(needle_cents)));
     } else {
         painter.text(screen_rect.center(), Align2::CENTER_CENTER, if on { "play a note" } else { "TUNER" }, FontId::proportional(10.0), DIM);
     }
@@ -1754,7 +1863,31 @@ fn input_tuner(ui: &mut egui::Ui, setter: &ParamSetter, top: f32, column: Rect, 
     {
         set(setter, &p.tuner.mute, !mute);
     }
-    switch.bottom() - top
+    // The A4 reference (ADR 0049), 430 to 450 Hz.
+    let reference_row = Rect::from_min_size(Pos2::new(screen_rect.left(), switch.bottom() + 3.0), Vec2::new(screen_rect.width(), 16.0));
+    let mut a4 = p.tuner.reference.value();
+    let changed = ui
+        .put(
+            reference_row,
+            egui::DragValue::new(&mut a4).range(430.0..=450.0).speed(0.1).fixed_decimals(1).suffix(" Hz"),
+        )
+        .on_hover_text("The A4 the tuner measures against: 440 Hz by default. Drag to change it")
+        .changed();
+    if changed {
+        set(setter, &p.tuner.reference, a4);
+    }
+    reference_row.bottom() - top
+}
+
+/// The tuner's colour bands (ADR 0049): green within half a cent, amber within 5 cents, red past.
+fn tune_color(cents: f32) -> Color32 {
+    if cents.abs() <= 0.5 {
+        LEVEL
+    } else if cents.abs() <= 5.0 {
+        WARM
+    } else {
+        HOT
+    }
 }
 
 
@@ -1867,9 +2000,9 @@ fn gate_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Sh
 }
 
 /// A modulation effect's sweep, with a dot moving at its Rate on the editor's clock.
-fn sweep_display(ui: &egui::Ui, rect: Rect, color: Color32, on: bool, rate: f32, depth: f32, rate_text: &str) {
+fn sweep_display(ui: &egui::Ui, rect: Rect, color: Color32, on: bool, rate: f32, depth: f32, rate_text: &str, title: &str) {
     let (painter, color) = screen(ui, rect, color, on);
-    caption(&painter, rect, "SWEEP");
+    caption(&painter, rect, title);
     value_text(&painter, rect, rate_text.to_owned(), color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 8.0));
     let depth = depth.max(0.02);
@@ -1889,25 +2022,32 @@ fn tremolo_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let on = p.tremolo.on.value();
     let (painter, color) = screen(ui, rect, TREMOLO, on);
     caption(&painter, rect, "VOLUME");
-    value_text(&painter, rect, p.tremolo.rate.to_string(), color);
+    let synced = !matches!(p.tremolo.sync.value(), crate::TremoloSyncParam::Free);
+    value_text(&painter, rect, if synced { p.tremolo.sync.to_string() } else { p.tremolo.rate.to_string() }, color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 8.0));
-    let (depth, square) = (p.tremolo.depth.value(), p.tremolo.square.value());
+    let depth = p.tremolo.depth.value();
+    let shape = match p.tremolo.shape.value() {
+        crate::TremoloShapeParam::Sine => crate::effects::TremoloShape::Sine,
+        crate::TremoloShapeParam::Square => crate::effects::TremoloShape::Square,
+        crate::TremoloShapeParam::Optical => crate::effects::TremoloShape::Optical,
+    };
     let y_of = |gain: f32| plot.bottom() - gain * plot.height();
     let points: Vec<Pos2> = (0..=160).map(|i| {
         let t = i as f32 / 160.0;
-        Pos2::new(plot.left() + t * plot.width(), y_of(tremolo_gain((2.0 * t).fract(), depth, square)))
+        Pos2::new(plot.left() + t * plot.width(), y_of(tremolo_gain((2.0 * t).fract(), depth, shape)))
     }).collect();
     painter.add(Path::line(points, Stroke::new(2.0, color.gamma_multiply(0.7))));
+    // The dot runs at the knob's rate; when synced the real rate follows the host's tempo.
     let phase = if on { (ui.input(|i| i.time) as f32 * p.tremolo.rate.value() * 0.5).fract() } else { 0.0 };
     let x = plot.left() + phase * plot.width();
-    painter.circle_filled(Pos2::new(x, y_of(tremolo_gain((2.0 * phase).fract(), depth, square))), 4.5, color);
+    painter.circle_filled(Pos2::new(x, y_of(tremolo_gain((2.0 * phase).fract(), depth, shape))), 4.5, color);
 }
 
 /// The reverb's tail as it dies away, and where its low cut is.
 fn reverb_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, REVERB, p.reverb.on.value());
     caption(&painter, rect, "TAIL");
-    let seconds = crate::effects::reverb_tail_seconds(p.reverb.engine.value(), p.reverb.decay.value());
+    let seconds = crate::effects::dense_t60(p.reverb.decay.value());
     value_text(&painter, rect, format!("{seconds:.1} s"), color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 16.0));
     let shown = (seconds * 1.2).max(0.5);
@@ -2055,8 +2195,14 @@ fn nam_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     if let Some(by) = m.modeled_by.as_deref() {
         lines.push((format!("by {by}"), DIM));
     }
+    if let Some(dbu) = m.input_level_dbu {
+        lines.push((format!("0 dBFS = {dbu:.1} dBu in"), DIM));
+    }
     if status.latency > 0 {
         lines.push((format!("resampled: {} samples of latency", status.latency), DIM));
+    }
+    if let Some(warning) = status.warning.as_deref() {
+        lines.push((warning.to_owned(), HOT));
     }
     let mut y = rest.top() + 6.0;
     for (text, c) in lines {
@@ -2072,10 +2218,9 @@ fn cab_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     let status = files.loader.cab_status.lock().map(|s| s.clone()).unwrap_or_default();
     let rest = file_row(ui, &painter, rect, color, files, FileKind::Ir, &status.name, status.error.as_deref());
     let plot = rest.shrink2(Vec2::new(6.0, 6.0));
-    if status.response.is_empty() || plot.height() < 12.0 {
-        if status.name.is_empty() {
-            painter.text(rest.center(), Align2::CENTER_CENTER, "Load a cabinet IR (.wav)", FontId::proportional(10.0), DIM);
-        }
+    // With no IR response, the pedal plays the built-in cabinet (ADR 0040): its curve is drawn instead.
+    let built_in = status.response.is_empty();
+    if plot.height() < 12.0 {
         return;
     }
     let (lo, hi) = (20f32.ln(), 20_000f32.ln());
@@ -2084,14 +2229,55 @@ fn cab_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     let (low, high) = (cab_low_cut_hz(p.cab.low_cut.value()), cab_high_cut_hz(p.cab.high_cut.value()));
     painter.rect_filled(Rect::from_x_y_ranges(plot.left()..=x_of(low), plot.y_range()), 0.0, Color32::from_black_alpha(90));
     painter.rect_filled(Rect::from_x_y_ranges(x_of(high)..=plot.right(), plot.y_range()), 0.0, Color32::from_black_alpha(90));
-    let points: Vec<Pos2> = status
-        .response
-        .iter()
-        .enumerate()
-        .map(|(i, &db)| Pos2::new(x_of(response_frequency(i, RESPONSE_POINTS)), y_of(db)))
-        .collect();
+    let points: Vec<Pos2> = if built_in {
+        let (cab_type, enclosure, mic) = (p.cab.cab_type.value() as usize, p.cab.enclosure.value() as usize, p.cab.mic.value() as usize);
+        (0..RESPONSE_POINTS)
+            .map(|i| {
+                let f = response_frequency(i, RESPONSE_POINTS);
+                Pos2::new(x_of(f), y_of(cabinet::response_db(cab_type, enclosure, mic, f)))
+            })
+            .collect()
+    } else {
+        status.response.iter().enumerate().map(|(i, &db)| Pos2::new(x_of(response_frequency(i, RESPONSE_POINTS)), y_of(db))).collect()
+    };
     painter.add(Path::line(points, Stroke::new(2.0, color)));
-    painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, format!("{:.0} ms", status.seconds * 1000.0), FontId::proportional(9.0), DIM);
+    if built_in {
+        painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, "BUILT-IN", FontId::proportional(9.0), DIM);
+    } else {
+        painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, format!("{:.0} ms", status.seconds * 1000.0), FontId::proportional(9.0), DIM);
+    }
+}
+
+/// The built-in cabinet's speaker, enclosure and mic (ADR 0040), each clicked to the next one.
+/// They sit under the display, as the other pedals' footer switches do.
+fn cab_selectors(ui: &mut egui::Ui, setter: &ParamSetter, display: Rect, p: &BassPedalboardParams) {
+    const SPEAKERS: [&str; cabinet::TYPES] = ["8x10", "4x10", "1x15", "2x12"];
+    const ENCLOSURES: [&str; cabinet::ENCLOSURES] = ["PORTED", "SEALED"];
+    const MICS: [&str; cabinet::MICS] = ["ON NEAR", "ON FAR", "OFF NEAR", "OFF FAR"];
+    let on = p.cab.on.value();
+    let y = display.bottom() + 21.0;
+    let mut x = display.left();
+    let speaker = p.cab.cab_type.value() as usize;
+    let enclosure = p.cab.enclosure.value() as usize;
+    let mic = p.cab.mic.value() as usize;
+    let items = [
+        (SPEAKERS[speaker], "The built-in cabinet's speaker: a small one is brighter, a big one darker. Click for the next one"),
+        (ENCLOSURES[enclosure], "Ported: a vented box, tighter at the tuning with a bass bump. Sealed: a softer, tighter bottom. Click to switch"),
+        (MICS[mic], "The mic: on the cone's axis or off it, and near the grille (a bass lift) or far. Click for the next one"),
+    ];
+    for (i, (text, hover)) in items.into_iter().enumerate() {
+        let width = (text.chars().count() as f32 * 6.5 + 14.0).max(34.0);
+        let button = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 18.0));
+        let label = egui::RichText::new(text).size(9.5).color(if on { TEXT } else { LABEL });
+        if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(40))).on_hover_text(hover).clicked() {
+            match i {
+                0 => set(setter, &p.cab.cab_type, CabTypeParam::from_index((speaker + 1) % cabinet::TYPES)),
+                1 => set(setter, &p.cab.enclosure, CabEnclosureParam::from_index((enclosure + 1) % cabinet::ENCLOSURES)),
+                _ => set(setter, &p.cab.mic, CabMicParam::from_index((mic + 1) % cabinet::MICS)),
+            }
+        }
+        x += width + 4.0;
+    }
 }
 
 /// A knob with its name and value under it. Drag up and down to turn it (hold Shift for fine

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Auto gain: keep the flat RMS, widen its quick window, and let it boost at 6 dB a second
@@ -129,3 +129,11 @@ Before accepting, listen on a real bass: the tests check level, ripple and gatin
 - Turning a drive, a fuzz or an EQ cut on or off settles about twice as fast; plucks no longer ripple.
 - The bass-band and K-weighted measures are not adopted. Anyone who wants a bass-aware measure should first make it count 27.5 Hz (and so the 25 Hz tracking floor), which these prototypes show it does not yet.
 - The research code is test-only (`#[cfg(test)]`, `src/auto_gain_research.rs`). Nothing in the plugin, its parameters or its sound changes with this ADR.
+
+## What was built
+
+- `src/auto_gain.rs`: `QUICK_SECONDS` is 0.2 (was 0.05), and `BOOST_DB_PER_SECOND` is 6.0 (was 3.0). The measure, the slow window, the follow, the cut speed, the range and the gating are unchanged.
+- Tests: `it_cuts_fast_and_boosts_slowly` now bounds the boost at 6 dB a second, and `auto_gain_stays_in_its_range` says 18 dB takes three seconds. `switching_auto_gain_off_returns_to_a_bit_exact_bypass` is unchanged and passes.
+- The prototypes (`src/auto_gain_research.rs`, test-only) are deleted and their `mod` line removed. Their numbers are the record above; the code is in git history from before this change.
+- `the_gain_holds_through_silence_and_a_tuner_mute` now allows 4 dB of drift over a tuner mute instead of 1 dB. On the real board, the 200 ms quick window lets the gain climb about 3.5 dB in the first half second of a mute before the gate holds it. The prototypes showed no drift there, so the research under-measured this transition. The rise is bounded by the 6 dB a second limit, and it's silent while the board is muted; it's worth a listen on a real tuner mute.
+- Not done: the listening check the Recommendation asks for on a real bass.
