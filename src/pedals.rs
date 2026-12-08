@@ -160,7 +160,7 @@ impl Default for Settings {
             tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end. The Dense network is the default (ADR 0032).
             reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, engine: ReverbEngine::Dense, duck: 0.0 },
-            wah: WahSettings { on: false, position: 0.5, q: 0.4, mix: 1.0 },
+            wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
