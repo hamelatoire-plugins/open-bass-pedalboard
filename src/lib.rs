@@ -21,6 +21,8 @@ pub mod effects;
 #[cfg(test)]
 mod phaser_research;
 pub mod pitch;
+#[cfg(test)]
+mod freeze_research;
 pub mod layout;
 pub mod pages;
 pub mod dsp;
