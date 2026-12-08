@@ -27,6 +27,9 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
+/// Research prototypes for the flanger (ADR 0038): test-only, not part of the plugin.
+#[cfg(test)]
+mod flanger_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
