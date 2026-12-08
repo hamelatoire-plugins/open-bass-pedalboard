@@ -160,7 +160,15 @@ impl Default for Settings {
             gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off },
             phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0, jfet: true },
             flanger: FlangerSettings { on: false, rate_hz: 0.25, depth: 0.6, feedback: 0.5, mix: 0.6, log_sweep: false, through_zero: false, regen_invert: false },
-            tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
+            tremolo: TremoloSettings {
+                on: false,
+                rate_hz: 4.0,
+                depth: 0.6,
+                shape: TremoloShape::Sine,
+                lows: TremoloLows::Steady,
+                stereo: TremoloStereo::Same,
+                sync: TremoloSync::Free,
+            },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end. The Dense network is the default (ADR 0032).
             reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, engine: ReverbEngine::Dense, duck: 0.0 },
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
@@ -1333,6 +1341,11 @@ impl Board {
     /// Changes the order and paths the pedals run in. With any pedal on, the output fades out,
     /// the change is made, and it fades back in; with every pedal off it changes nothing, so
     /// it's made at once.
+    /// The host's tempo for the next block, for the tremolo's synced rate (ADR 0044).
+    pub fn set_tempo(&mut self, bpm: Option<f64>) {
+        self.tremolo.set_tempo(bpm);
+    }
+
     pub fn set_order(&mut self, layout: &Layout) {
         self.next.layout = *layout;
         self.retarget();
