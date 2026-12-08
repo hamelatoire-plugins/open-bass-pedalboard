@@ -13,6 +13,7 @@
 //!   sample-and-hold clocking. The chorus rolls its top end off with this low-pass.
 //! - **Tape loop saturation** (`tape_saturate`): the repeats in a tape loop round off their peaks.
 
+use crate::dsp::{Biquad, Coeffs};
 use std::f32::consts::LN_2;
 use std::f64::consts::TAU;
 
@@ -85,8 +86,66 @@ impl TapeWobble {
     }
 }
 
-/// The bucket-brigade's tone: a low-pass on the chorus's wet signal, in Hz.
+/// The bucket-brigade's tone: a low-pass on the chorus's wet signal, in Hz. The brigade's own
+/// filters (`BucketBrigade`) now do this job, so this is kept for the delay's notes.
 pub const BBD_TONE_HZ: f32 = 6_500.0;
+
+/// Buckets in the brigade: a 1024-stage chip clocked on two phases, so the delay is 512 samples
+/// of the brigade's own clock (ADR 0041).
+const BBD_BUCKETS: usize = 512;
+/// The anti-alias filter before the brigade, and the reconstruction filter after it, in Hz.
+const BBD_AA_HZ: f32 = 9_000.0;
+const BBD_RECON_HZ: f32 = 7_000.0;
+
+/// A bucket-brigade delay line (ADR 0041): the input is anti-aliased, sampled and held into a
+/// bucket at the brigade's clock, and the output is the oldest bucket, reconstructed. The clock
+/// sets the delay (`BBD_BUCKETS` clock periods), so the sample rate moves with the modulation.
+/// The ring is allocated once in `new`, so `process` never allocates.
+#[derive(Clone, Debug)]
+pub struct BucketBrigade {
+    sr: f32,
+    ring: Vec<f32>,
+    write: usize,
+    acc: f32,
+    aa: Biquad,
+    recon: Biquad,
+}
+
+impl BucketBrigade {
+    pub fn new(sr: f32) -> Self {
+        Self {
+            sr,
+            ring: vec![0.0; BBD_BUCKETS],
+            write: 0,
+            acc: 0.0,
+            aa: Biquad::new(Coeffs::lowpass(sr, BBD_AA_HZ, 0.707)),
+            recon: Biquad::new(Coeffs::lowpass(sr, BBD_RECON_HZ, 0.707)),
+        }
+    }
+
+    /// One sample in, the delayed sample out, with the delay in ms.
+    #[inline]
+    pub fn process(&mut self, x: f32, delay_ms: f32) -> f32 {
+        let sampled = self.aa.process(x);
+        // The clock that puts BBD_BUCKETS buckets across the delay.
+        let clock = BBD_BUCKETS as f32 / (delay_ms.max(0.1) * 0.001);
+        self.acc += clock / self.sr;
+        while self.acc >= 1.0 {
+            self.acc -= 1.0;
+            self.ring[self.write] = sampled;
+            self.write = (self.write + 1) % BBD_BUCKETS;
+        }
+        self.recon.process(self.ring[self.write])
+    }
+
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.write = 0;
+        self.acc = 0.0;
+        self.aa.reset();
+        self.recon.reset();
+    }
+}
 
 /// How hard a tape loop's repeats are pushed into their saturation.
 const LOOP_DRIVE: f32 = 2.5;
