@@ -41,6 +41,9 @@ pub struct OctSettings {
     pub up: f32,
     /// The level of the note two octaves down, 0 to 1.
     pub sub2: f32,
+    /// Tracked (ADR 0030): a lock-out after each detected crossing and a level gate on the
+    /// octave-down notes. False is the classic flip, bit-exact with the octaver before ADR 0030.
+    pub tracked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,7 +145,7 @@ impl Default for Settings {
             output_db: 0.0,
             auto_gain: false,
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, rms: true, two_stage: true, blend: 1.0 },
-            oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
+            oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0, tracked: true },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
             filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0, band_pass: true },
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
@@ -419,10 +422,23 @@ pub fn filter_q(res: f32) -> f32 {
 
 // ------------------------------------------------------------------- octaver
 
+/// The tracked mode's dead time after a detected upward crossing, as a fraction of the tracked
+/// period (ADR 0030).
+const OCT_LOCK: f32 = 0.6;
+/// The tracked mode's gate opens while the level is above this fraction of its slow peak (-40 dB).
+const OCT_GATE_RATIO: f32 = 0.01;
+/// The gate's slow peak falls by this factor per sample (about 21 s to 1/e at 48 kHz).
+const OCT_PEAK_DECAY: f32 = 0.999_999_0;
+
 /// One octave down by flipping a square wave on every other upward zero crossing of the
 /// low-passed note, and two down by flipping a second square on every other flip of the
 /// first, each scaled by the note's level. One octave up by full-wave rectifying the note.
 /// Monophonic, as an analogue octave pedal is (ADR 0012).
+///
+/// Tracked (ADR 0030) keeps the same flip-flops, but a crossing that comes within 0.6 of the
+/// tracked period of the last accepted one is ignored, so a pick click or a second harmonic
+/// doesn't flip the square again, and the octaves down follow the lowest note of a chord. A
+/// gate closes them when the note has gone.
 #[derive(Clone, Copy)]
 struct OctaveChannel {
     pre: [Biquad; 2],
@@ -435,6 +451,44 @@ struct OctaveChannel {
     flip: bool,
     flip2: bool,
     floor: f32,
+    /// Samples so far, and the sample of the last crossing seen and of the last one accepted.
+    n: u64,
+    seen: u64,
+    last: u64,
+    /// The tracked period in samples, 0 until two crossings have been accepted.
+    t_est: f32,
+    gate_peak: f32,
+    gate_lp: Biquad,
+}
+
+impl OctaveChannel {
+    /// Tracked mode: whether an upward crossing at the current sample is accepted, and if so
+    /// updates the period estimate. A note that has stopped for more than two periods starts
+    /// the tracker again.
+    fn accept_crossing(&mut self) -> bool {
+        let since_seen = (self.n - self.seen) as f32;
+        self.seen = self.n;
+        if self.t_est > 0.0 && (self.n - self.last) as f32 > 2.0 * self.t_est {
+            self.t_est = 0.0;
+        }
+        let blocked = self.t_est > 0.0 && since_seen < OCT_LOCK * self.t_est;
+        if blocked {
+            return false;
+        }
+        if self.last > 0 {
+            let p = (self.n - self.last) as f32;
+            self.t_est = if self.t_est == 0.0 { p } else { 0.8 * self.t_est + 0.2 * p };
+        }
+        self.last = self.n;
+        true
+    }
+
+    /// Tracked mode: 1 while the level is above the gate's threshold, smoothed, else 0.
+    fn gate(&mut self, level: f32) -> f32 {
+        self.gate_peak = level.max(self.gate_peak * OCT_PEAK_DECAY);
+        let target = if level > OCT_GATE_RATIO * self.gate_peak { 1.0 } else { 0.0 };
+        self.gate_lp.process(target)
+    }
 }
 
 struct Octaver {
@@ -444,6 +498,7 @@ struct Octaver {
     dry: f32,
     up: f32,
     sub2: f32,
+    tracked: bool,
 }
 
 impl Octaver {
@@ -460,8 +515,14 @@ impl Octaver {
             flip: false,
             flip2: false,
             floor: 0.0,
+            n: 0,
+            seen: 0,
+            last: 0,
+            t_est: 0.0,
+            gate_peak: 0.0,
+            gate_lp: Biquad::new(Coeffs::lowpass(sr, 20.0, 0.707)),
         };
-        Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 }
+        Self { fade: Fade::new(false, sr), channels: [channel; MAX_CHANNELS], sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0, tracked: true }
     }
 
     fn set(&mut self, s: &OctSettings) {
@@ -470,6 +531,7 @@ impl Octaver {
         self.dry = s.dry;
         self.up = s.up;
         self.sub2 = s.sub2;
+        self.tracked = s.tracked;
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -477,26 +539,36 @@ impl Octaver {
         if fade == 0.0 {
             return;
         }
+        let tracked = self.tracked;
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             let first = c.pre[0].process(*x);
             let low = c.pre[1].process(first);
             c.floor = flush(c.floor * 0.9995).max(low.abs() * 0.05);
             let h = c.floor + 1e-5;
-            if !c.positive && low > h {
+            c.n += 1;
+            let rise = if !c.positive && low > h {
                 c.positive = true;
+                !tracked || c.accept_crossing()
+            } else {
+                if c.positive && low < -h {
+                    c.positive = false;
+                }
+                false
+            };
+            if rise {
                 c.flip = !c.flip;
                 if c.flip {
                     c.flip2 = !c.flip2;
                 }
-            } else if c.positive && low < -h {
-                c.positive = false;
             }
             // The rectified level, smoothed, is about 0.64 of the peak of a sine.
             let level = c.level.process(low.abs()) * 2.2;
+            // The gate is open (1) in the classic mode, so that mode is unchanged.
+            let gate = if tracked { c.gate(level) } else { 1.0 };
             let square = if c.flip { 1.0 } else { -1.0 };
-            let sub = c.post.process(square * level) * self.sub * 2.0;
+            let sub = c.post.process(square * level) * self.sub * 2.0 * gate;
             let square2 = if c.flip2 { 1.0 } else { -1.0 };
-            let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0;
+            let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0 * gate;
             // |x| doubles the frequency; the high-pass takes off the DC it leaves.
             let up = c.up_post.process(c.up_pre.process(*x).abs()) * self.up * 2.0;
             let wet = *x * self.dry + sub + sub2 + up;
@@ -514,10 +586,16 @@ impl Octaver {
             c.post2.reset();
             c.up_pre.reset();
             c.up_post.reset();
+            c.gate_lp.reset();
             c.positive = false;
             c.flip = false;
             c.flip2 = false;
             c.floor = 0.0;
+            c.n = 0;
+            c.seen = 0;
+            c.last = 0;
+            c.t_est = 0.0;
+            c.gate_peak = 0.0;
         }
     }
 }
@@ -1750,7 +1828,7 @@ mod tests {
     /// crossings after a low-pass that keeps only the lowest note in it.
     fn octave_hz(set: impl Fn(&mut OctSettings), lowpass_hz: f32) -> (f32, f32) {
         let mut s = Settings::default();
-        s.oct = OctSettings { on: true, sub: 0.0, dry: 0.0, up: 0.0, sub2: 0.0 };
+        s.oct = OctSettings { on: true, sub: 0.0, dry: 0.0, up: 0.0, sub2: 0.0, tracked: false };
         set(&mut s.oct);
         let mut board = Board::new(SR);
         board.set_block(&s);
@@ -1777,6 +1855,161 @@ mod tests {
         // The rectified note has its strongest part at twice the pitch.
         let (hz, level) = octave_hz(|o| o.up = 1.0, 300.0);
         assert!((hz - 220.0).abs() < 8.0 && level > 0.02, "+1: {hz} Hz, {level}");
+    }
+
+    /// The octaver as it was before ADR 0030, kept here so the classic mode can be checked
+    /// against the code it replaced, on whatever platform the test runs.
+    #[derive(Clone, Copy)]
+    struct OldChannel {
+        pre: [Biquad; 2],
+        level: Biquad,
+        post: Biquad,
+        post2: Biquad,
+        up_pre: Biquad,
+        up_post: Biquad,
+        positive: bool,
+        flip: bool,
+        flip2: bool,
+        floor: f32,
+    }
+
+    struct OldOctave {
+        fade: Fade,
+        channels: [OldChannel; MAX_CHANNELS],
+        sub: f32,
+        dry: f32,
+        up: f32,
+        sub2: f32,
+    }
+
+    impl OldOctave {
+        fn new(sr: f32, s: &OctSettings) -> Self {
+            let pre = Biquad::new(Coeffs::lowpass(sr, 260.0, 0.707));
+            let channel = OldChannel {
+                pre: [pre, pre],
+                level: Biquad::new(Coeffs::lowpass(sr, 60.0, 0.707)),
+                post: Biquad::new(Coeffs::lowpass(sr, 140.0, 0.707)),
+                post2: Biquad::new(Coeffs::lowpass(sr, 90.0, 0.707)),
+                up_pre: Biquad::new(Coeffs::lowpass(sr, 1_500.0, 0.707)),
+                up_post: Biquad::new(Coeffs::highpass(sr, 50.0, 0.707)),
+                positive: false,
+                flip: false,
+                flip2: false,
+                floor: 0.0,
+            };
+            let mut fade = Fade::new(false, sr);
+            fade.set(s.on);
+            Self { fade, channels: [channel; MAX_CHANNELS], sub: s.sub, dry: s.dry, up: s.up, sub2: s.sub2 }
+        }
+
+        fn process(&mut self, frame: &mut Frame) {
+            let fade = self.fade.next();
+            if fade == 0.0 {
+                return;
+            }
+            for (x, c) in frame.iter_mut().zip(&mut self.channels) {
+                let first = c.pre[0].process(*x);
+                let low = c.pre[1].process(first);
+                c.floor = flush(c.floor * 0.9995).max(low.abs() * 0.05);
+                let h = c.floor + 1e-5;
+                if !c.positive && low > h {
+                    c.positive = true;
+                    c.flip = !c.flip;
+                    if c.flip {
+                        c.flip2 = !c.flip2;
+                    }
+                } else if c.positive && low < -h {
+                    c.positive = false;
+                }
+                let level = c.level.process(low.abs()) * 2.2;
+                let square = if c.flip { 1.0 } else { -1.0 };
+                let sub = c.post.process(square * level) * self.sub * 2.0;
+                let square2 = if c.flip2 { 1.0 } else { -1.0 };
+                let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0;
+                let up = c.up_post.process(c.up_pre.process(*x).abs()) * self.up * 2.0;
+                let wet = *x * self.dry + sub + sub2 + up;
+                *x += (wet - *x) * fade;
+            }
+        }
+    }
+
+    /// The classic mode is the old octaver, sample for sample and bit for bit, on this platform.
+    #[test]
+    fn classic_octaver_is_bit_exact_with_the_flip_before_tracking() {
+        let settings = OctSettings { on: true, sub: 0.7, dry: 1.0, up: 0.3, sub2: 0.4, tracked: false };
+        let mut new = Octaver::new(SR);
+        new.set(&settings);
+        let mut old = OldOctave::new(SR, &settings);
+        let mut rng = 1u32;
+        for i in 0..96_000 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((rng >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.02;
+            let t = i as f32 / SR;
+            let env = if (i / 24_000) % 2 == 0 { 1.0 } else { 0.5 };
+            let x = env * 0.3 * ((TAU * 41.2 * t).sin() + 0.5 * (TAU * 82.4 * t).sin() + 0.25 * (TAU * 61.7 * t).sin()) + noise;
+            let mut a = [x, x * 0.5];
+            let mut b = a;
+            new.process(&mut a, MAX_CHANNELS);
+            old.process(&mut b);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "sample {i}");
+        }
+    }
+
+    /// Rising-crossing frequencies of a signal, in Hz, for the cycles after `from` seconds.
+    fn cycle_hz(x: &[f32], from: f32) -> Vec<f32> {
+        let start = (from * SR) as usize;
+        let rises: Vec<usize> = (start.max(1)..x.len()).filter(|&i| x[i - 1] <= 0.0 && x[i] > 0.0).collect();
+        rises.windows(2).filter(|w| x[w[0]..w[1]].iter().any(|v| v.abs() > 1e-3)).map(|w| SR / (w[1] - w[0]) as f32).collect()
+    }
+
+    /// Plucked bass notes: decaying harmonics, summed.
+    fn plucks(hzs: &[f32], tau: f32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let env = (-t / tau).exp();
+                hzs.iter().map(|&hz| 0.2 * env * ((TAU * hz * t).sin() + 0.5 * (TAU * 2.0 * hz * t).sin() + 0.3 * (TAU * 3.0 * hz * t).sin())).sum()
+            })
+            .collect()
+    }
+
+    /// Runs one octave down (sub only) over a signal, with the given tracking.
+    fn sub_only(input: &[f32], tracked: bool) -> Vec<f32> {
+        let mut s = Settings::default();
+        s.oct = OctSettings { on: true, sub: 1.0, dry: 0.0, up: 0.0, sub2: 0.0, tracked };
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        input
+            .iter()
+            .map(|&x| {
+                let mut f = [x];
+                board.process(&mut f);
+                f[0]
+            })
+            .collect()
+    }
+
+    /// Tracked, a chord's octave follows its lowest note: the sub stays at E1 / 2 (20.6 Hz).
+    #[test]
+    fn tracked_octaver_follows_the_lowest_note_of_a_chord() {
+        let input = plucks(&[41.2, 61.7], 1.0, 96_000);
+        let sub = sub_only(&input, true);
+        let hz = cycle_hz(&sub, 0.3);
+        assert!(hz.len() > 20, "{}", hz.len());
+        let right = hz.iter().filter(|&&f| (1200.0 * (f / 20.6).log2()).abs() < 50.0).count();
+        assert!(right as f32 > 0.9 * hz.len() as f32, "{right} of {}", hz.len());
+    }
+
+    /// Tracked, the sub closes once a decaying note has gone (about 1.5 s after a 0.3 s pluck);
+    /// the classic flip keeps ringing on the noise floor after it.
+    #[test]
+    fn tracked_octaver_gates_the_sub_after_the_note_stops() {
+        let input = plucks(&[41.2], 0.3, 96_000);
+        let late = |x: &[f32]| rms(&x[72_000..76_800]);
+        let tracked = late(&sub_only(&input, true));
+        let classic = late(&sub_only(&input, false));
+        assert!(tracked < 1e-5, "tracked {tracked}");
+        assert!(classic > 100.0 * tracked, "classic {classic}, tracked {tracked}");
     }
 
     #[test]

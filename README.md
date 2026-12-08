@@ -44,8 +44,8 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 
 ### Drive
 
-- **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. It follows one note at a time
-  ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md)).
+- **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. Tracked (the default) locks out double crossings, gates the octaves when the note stops and follows the lowest note of a chord; Classic is the flip as before
+  ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md), [ADR 0030](docs/adr/0030-octaver-tracking-research.md)).
 - **Amp drive:** Level, Blend, Presence and Drive, and a Bass, Mid and Treble tone stack. The BASS switch
   picks 80 or 40 Hz and the MID switch picks 500 Hz or 1 kHz ([ADR 0016](docs/adr/0016-amp-drive-with-a-tone-stack.md)).
 - **Fuzz:** Fuzz, Tone, Lows and Level. The Lows control keeps the bass clean under the fuzz

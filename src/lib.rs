@@ -207,6 +207,17 @@ pub enum CompReleaseParam {
     Two,
 }
 
+/// The octaver's tracking (ADR 0030). The variant ids are saved in sessions.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OctTrackParam {
+    #[id = "classic"]
+    #[name = "Classic"]
+    Classic,
+    #[id = "tracked"]
+    #[name = "Tracked"]
+    Tracked,
+}
+
 #[derive(Params)]
 pub struct OctParams {
     #[id = "on"]
@@ -221,6 +232,9 @@ pub struct OctParams {
     pub sub: FloatParam,
     #[id = "sub2"]
     pub sub2: FloatParam,
+    /// Classic is the flip as before ADR 0030; Tracked locks out double crossings and gates.
+    #[id = "track"]
+    pub track: EnumParam<OctTrackParam>,
 }
 
 #[derive(Params)]
@@ -743,6 +757,7 @@ impl Default for BassPedalboardParams {
                 up: percent("+1 octave level", d.oct.up),
                 sub: percent("-1 octave level", d.oct.sub),
                 sub2: percent("-2 octave level", d.oct.sub2),
+                track: EnumParam::new("Tracking", if d.oct.tracked { OctTrackParam::Tracked } else { OctTrackParam::Classic }),
             },
             drive: DriveParams {
                 on: BoolParam::new("Overdrive", d.drive.on),
@@ -1002,6 +1017,7 @@ impl BassPedalboardParams {
                 dry: self.oct.dry.value(),
                 up: self.oct.up.value(),
                 sub2: self.oct.sub2.value(),
+                tracked: self.oct.track.value() == OctTrackParam::Tracked,
             },
             drive: DriveSettings {
                 on: self.drive.on.value(),
