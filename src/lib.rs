@@ -28,6 +28,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 
+#[cfg(test)]
+mod cab_sim_research;
+
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, FreezeSettings, FuzzSettings, GateSettings, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
