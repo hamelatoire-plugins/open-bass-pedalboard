@@ -22,6 +22,12 @@ pub struct CompSettings {
     pub release_ms: f32,
     pub ratio: f32,
     pub output_db: f32,
+    /// Detect the mean square over a 20 ms window (`true`) or each sample's peak (ADR 0026).
+    pub rms: bool,
+    /// The release has a fast 50 ms stage and a slow stage at the Release time (ADR 0026).
+    pub two_stage: bool,
+    /// 0 is the input with no compression, 1 is fully compressed (a parallel mix).
+    pub blend: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,7 +141,7 @@ impl Default for Settings {
             input_db: 0.0,
             output_db: 0.0,
             auto_gain: false,
-            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0 },
+            comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, rms: true, two_stage: true, blend: 1.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
             filter: FilterSettings { on: false, sens: 0.5, res: 0.4, down: false, dry: 0.2, fx: 0.8, decay_ms: 120.0, band_pass: true },
@@ -187,23 +193,76 @@ pub fn comp_gain_db(level_db: f32, ratio: f32) -> f32 {
     }
 }
 
+/// The RMS detector reads this many dB above the mean square, so the Input knob keeps its
+/// meaning from the peak detector: a sine's RMS sits 3 dB under its peak (ADR 0026, to be
+/// checked by ear).
+pub const COMP_RMS_CAL_DB: f32 = 2.5;
+/// The RMS detector's window (ADR 0026): one bass period or more, so a held note's ripple goes.
+const COMP_RMS_MS: f32 = 20.0;
+/// The fast release stage of the two-stage release (ADR 0026).
+const COMP_FAST_RELEASE_MS: f32 = 50.0;
+/// The slow stage builds up over this long while the fast stage is the deeper (ADR 0026).
+const COMP_SLOW_BUILD_MS: f32 = 400.0;
+
 /// A feed-forward compressor that looks at the loudest channel, so the stereo image holds.
+///
+/// Two paths. The legacy one (peak detector, one release) smooths the linear level before the
+/// curve, as the plugin always has. Otherwise (RMS detector or two-stage release) it detects
+/// per sample and smooths the gain reduction in dB after the curve, decoupled (Open Compressor
+/// ADR 0003), so the detector and the release's shape stay apart (ADR 0026).
 struct Compressor {
     fade: Fade,
     sr: f32,
+    /// Legacy path: the loudest channel's level, smoothed.
     env: f32,
+    /// Decoupled path: the mean square of the loudest channel, smoothed.
+    ms: f32,
+    /// Decoupled path: the gain reduction's fast stage and slow stage, in dB (0 or below).
+    fast: f32,
+    slow: f32,
+    /// One-pole coefficients (the increment per sample), as `one_pole` gives them.
     attack: f32,
     release: f32,
+    ms_coeff: f32,
+    fast_release: f32,
+    slow_attack: f32,
+    slow_release: f32,
+    decoupled: bool,
+    rms: bool,
+    two_stage: bool,
+    blend: f32,
     input: f32,
     ratio: f32,
     output: f32,
-    /// The gain reduction at the last sample, in dB (0 or below).
+    /// The gain reduction the listener hears at the last sample, in dB (0 or below). With Blend
+    /// below 1 this is the reduction of the mix, so the meter matches the sound.
     reduction_db: f32,
 }
 
 impl Compressor {
     fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), sr, env: 0.0, attack: 1.0, release: 1.0, input: 1.0, ratio: 4.0, output: 1.0, reduction_db: 0.0 }
+        Self {
+            fade: Fade::new(false, sr),
+            sr,
+            env: 0.0,
+            ms: 0.0,
+            fast: 0.0,
+            slow: 0.0,
+            attack: 1.0,
+            release: 1.0,
+            ms_coeff: 1.0,
+            fast_release: 1.0,
+            slow_attack: 1.0,
+            slow_release: 1.0,
+            decoupled: false,
+            rms: false,
+            two_stage: false,
+            blend: 1.0,
+            input: 1.0,
+            ratio: 4.0,
+            output: 1.0,
+            reduction_db: 0.0,
+        }
     }
 
     fn set(&mut self, s: &CompSettings) {
@@ -213,6 +272,14 @@ impl Compressor {
         self.input = db_to_gain(s.input_db);
         self.ratio = s.ratio.max(1.0);
         self.output = db_to_gain(s.output_db);
+        self.rms = s.rms;
+        self.two_stage = s.two_stage;
+        self.decoupled = s.rms || s.two_stage;
+        self.blend = s.blend.clamp(0.0, 1.0);
+        self.ms_coeff = one_pole(self.sr, COMP_RMS_MS * 0.001);
+        self.fast_release = if s.two_stage { one_pole(self.sr, COMP_FAST_RELEASE_MS * 0.001) } else { self.release };
+        self.slow_attack = one_pole(self.sr, COMP_SLOW_BUILD_MS * 0.001);
+        self.slow_release = self.release;
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -221,18 +288,61 @@ impl Compressor {
             self.reduction_db = 0.0;
             return;
         }
-        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
-        let coeff = if peak > self.env { self.attack } else { self.release };
-        self.env = flush(self.env + coeff * (peak - self.env));
-        self.reduction_db = comp_gain_db(20.0 * self.env.max(1e-6).log10(), self.ratio);
-        let gain = self.input * db_to_gain(self.reduction_db) * self.output;
+        let gr = if self.decoupled { self.detect(frame, n) } else { self.legacy_reduction(frame, n) };
+        // Blend mixes the uncompressed level back in. At 1 this is exactly the reduction.
+        let wet = db_to_gain(gr);
+        let mix = (1.0 - self.blend) + self.blend * wet;
+        self.reduction_db = if self.blend >= 1.0 { gr } else { 20.0 * mix.max(1e-6).log10() };
+        let gain = self.input * mix * self.output;
         for x in &mut frame[..n] {
             *x += (*x * gain - *x) * fade;
         }
     }
 
+    /// The legacy reduction: the loudest channel's peak, smoothed, then the curve.
+    fn legacy_reduction(&mut self, frame: &Frame, n: usize) -> f32 {
+        let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
+        let coeff = if peak > self.env { self.attack } else { self.release };
+        self.env = flush(self.env + coeff * (peak - self.env));
+        comp_gain_db(20.0 * self.env.max(1e-6).log10(), self.ratio)
+    }
+
+    /// The decoupled reduction: the level per sample (peak, or the mean square over 20 ms), the
+    /// curve, then the release and attack smoothed in dB.
+    fn detect(&mut self, frame: &Frame, n: usize) -> f32 {
+        let level_db = if self.rms {
+            let sq = frame[..n].iter().fold(0.0f32, |m, x| {
+                let y = x * self.input;
+                m.max(y * y)
+            });
+            self.ms = flush(self.ms + self.ms_coeff * (sq - self.ms));
+            10.0 * self.ms.max(1e-12).log10() + COMP_RMS_CAL_DB
+        } else {
+            let peak = frame[..n].iter().fold(0.0f32, |m, x| m.max(x.abs())) * self.input;
+            20.0 * peak.max(1e-6).log10()
+        };
+        self.smooth(comp_gain_db(level_db, self.ratio))
+    }
+
+    /// The fast stage follows the target with the attack when the reduction deepens and the
+    /// fast release otherwise. The slow stage builds up behind a deeper fast stage and releases
+    /// at the Release time; the reduction applied is the deeper of the two.
+    fn smooth(&mut self, target: f32) -> f32 {
+        let inc = if target < self.fast { self.attack } else { self.fast_release };
+        self.fast = flush(self.fast + inc * (target - self.fast));
+        if !self.two_stage {
+            return self.fast;
+        }
+        let inc = if self.fast < self.slow { self.slow_attack } else { self.slow_release };
+        self.slow = flush(self.slow + inc * (self.fast - self.slow));
+        self.fast.min(self.slow)
+    }
+
     fn reset(&mut self) {
         self.env = 0.0;
+        self.ms = 0.0;
+        self.fast = 0.0;
+        self.slow = 0.0;
         self.reduction_db = 0.0;
     }
 }
@@ -1455,6 +1565,129 @@ mod tests {
             .collect()
     }
 
+    /// A bass note at `f0`: eight harmonics falling as 1/h, peak-normalised to about 1.
+    fn bass_note(f0: f32, seconds: f32, amp: f32) -> Vec<f32> {
+        let norm: f32 = (1..=8).map(|h| 1.0 / h as f32).sum();
+        (0..(seconds * SR) as usize)
+            .map(|i| {
+                let t = i as f32 / SR;
+                amp * (1..=8).map(|h| (TAU * h as f32 * f0 * t).sin() / h as f32).sum::<f32>() / norm
+            })
+            .collect()
+    }
+
+    /// The compressor's reduction at every sample (the meter's readout) for a mono signal.
+    fn comp_trace(s: &Settings, x: &[f32]) -> Vec<f32> {
+        let mut board = Board::new(SR);
+        board.set_block(s);
+        x.iter()
+            .map(|&v| {
+                board.process(&mut [v]);
+                board.readout().comp_reduction_db
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_compressor_defaults_are_rms_two_stage_and_fully_compressed() {
+        let s = Settings::default();
+        assert!(s.comp.rms && s.comp.two_stage);
+        assert_eq!(s.comp.blend, 1.0);
+    }
+
+    /// The RMS detector cuts the peak detector's ripple on a held low note (ADR 0026): the
+    /// peak detector ripples about 0.36 dB here, the RMS one about 0.14 dB in this build.
+    #[test]
+    fn rms_detector_removes_the_ripple_on_a_held_low_note() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        let x = bass_note(41.2, 4.0, 0.1);
+        let trace = comp_trace(&s, &x);
+        let held = &trace[(2.0 * SR) as usize..(3.5 * SR) as usize];
+        let lo = held.iter().fold(f32::MAX, |m, &g| m.min(g));
+        let hi = held.iter().fold(f32::MIN, |m, &g| m.max(g));
+        assert!(hi - lo < 0.2, "ripple {} dB", hi - lo);
+        let mut peak = s.clone();
+        peak.comp.rms = false;
+        let peak_trace = comp_trace(&peak, &x);
+        let held = &peak_trace[(2.0 * SR) as usize..(3.5 * SR) as usize];
+        let lo = held.iter().fold(f32::MAX, |m, &g| m.min(g));
+        let hi = held.iter().fold(f32::MIN, |m, &g| m.max(g));
+        assert!(hi - lo > 0.2, "peak ripple {} dB", hi - lo);
+    }
+
+    /// Time from the end of a burst until the reduction is back within 1 dB.
+    fn recovery_samples(s: &Settings, burst: f32) -> f32 {
+        let mut x = bass_note(41.2, burst, 0.25);
+        x.extend(std::iter::repeat(0.0).take((2.5 * SR) as usize));
+        let trace = comp_trace(s, &x);
+        let end = (burst * SR) as usize;
+        trace[end..].iter().position(|&g| g > -1.0).unwrap_or(trace.len() - end) as f32
+    }
+
+    /// The two-stage release is program dependent: a 1 s burst takes longer to let go than a
+    /// 50 ms one, by about 2x in this build (249 ms and 499 ms; the prototype's I measured 4x,
+    /// ADR 0026). One stage does not depend on the length: about 1.05x (434 ms and 456 ms).
+    #[test]
+    fn two_stage_release_is_program_dependent() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        let (short, long) = (recovery_samples(&s, 0.05), recovery_samples(&s, 1.0));
+        assert!(long >= 1.5 * short, "{short} {long}");
+        s.comp.two_stage = false;
+        let (short, long) = (recovery_samples(&s, 0.05), recovery_samples(&s, 1.0));
+        assert!(long < 1.2 * short, "one stage: {short} {long}");
+    }
+
+    /// Blend at 0 is the input and output gains with no compression; at 1 it compresses.
+    #[test]
+    fn blend_zero_is_the_input_and_one_is_full_compression() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.comp.blend = 0.0;
+        let x = bass_note(82.4, 2.0, 0.2);
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        let y: Vec<f32> = x
+            .iter()
+            .map(|&v| {
+                let mut f = [v];
+                board.process(&mut f);
+                f[0]
+            })
+            .collect();
+        assert!(board.readout().comp_reduction_db.abs() < 1e-3);
+        let gain = db_to_gain(s.comp.input_db) * db_to_gain(s.comp.output_db);
+        for i in (SR as usize)..x.len() {
+            assert!((y[i] - x[i] * gain).abs() < 1e-4, "{i}: {} vs {}", y[i], x[i] * gain);
+        }
+        s.comp.blend = 1.0;
+        let full = comp_trace(&s, &x);
+        assert!(full[(SR as usize)..].iter().all(|&g| g < -1.0));
+    }
+
+    /// The legacy compressor (peak detector, one stage) is unchanged: its reduction matches the
+    /// original formula sample for sample.
+    #[test]
+    fn legacy_settings_sound_exactly_as_before() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.comp.rms = false;
+        s.comp.two_stage = false;
+        s.comp.blend = 1.0;
+        let x = bass_note(41.2, 1.0, 0.2);
+        let trace = comp_trace(&s, &x);
+        let (input, attack, release) = (db_to_gain(s.comp.input_db), one_pole(SR, 0.005), one_pole(SR, 0.2));
+        let mut env = 0.0f32;
+        for (i, &v) in x.iter().enumerate() {
+            let peak = v.abs() * input;
+            let coeff = if peak > env { attack } else { release };
+            env = flush(env + coeff * (peak - env));
+            let gr = comp_gain_db(20.0 * env.max(1e-6).log10(), s.comp.ratio);
+            assert!((trace[i] - gr).abs() < 1e-4, "{i}: {} vs {gr}", trace[i]);
+        }
+    }
+
     #[test]
     fn higher_ratio_and_more_input_squeeze_harder() {
         let mut s = Settings::default();
@@ -1497,6 +1730,8 @@ mod tests {
             s.comp.on = true;
             s.comp.input_db = 18.0;
             s.comp.release_ms = release_ms;
+            // The Release knob sets the one-stage release; the two-stage slow stage would hide it.
+            s.comp.two_stage = false;
             let mut board = Board::new(SR);
             board.set_block(&s);
             for i in 0..24_000 {
@@ -2343,3 +2578,5 @@ mod builtin_tuner_tests {
         assert!((board.readout().tuner_hz - 41.2).abs() < 0.3);
     }
 }
+
+
