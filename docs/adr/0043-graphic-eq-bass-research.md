@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted (built)
 ---
 
 # Graphic EQ for bass: band centres, Q, summed accuracy and a gyrator core
 
-Research for the graphic EQ (ADR 0010). Nothing in the plugin changes: the prototypes are test-only in `src/eq_research.rs`, registered in `src/lib.rs` behind `#[cfg(test)]`. Run them with `cargo test --release --lib eq_research -- --nocapture`. The numbers below come from that run; they are model results (the RBJ biquads the plugin uses, and a tanh stage standing in for a gyrator), not measurements of a real pedal or a real bass.
+Research for the graphic EQ (ADR 0010). The prototypes were test-only in `src/eq_research.rs`; that file has been removed, and the built parts are in the plugin (see "What was built"). The numbers below come from that prototype run; they are model results (the RBJ biquads the plugin uses, and a tanh stage standing in for a gyrator), not measurements of a real pedal or a real bass.
 
 ## Where the current pedal stands
 
@@ -98,7 +98,21 @@ With the pre-warp limit lifted, the current layout converges to 0.006 dB but nee
 - The gyrator harmonics are from a tanh stand-in.
 - Timings are for one release build on one machine.
 
+## What was built
+
+Recommendations 1, 2, 3 and 5 are built; 4 and 6 are not.
+
+- **Band centres** are 40, 100, 250, 630, 1.6k, 4k and 10 kHz, Q 1.4 (`EQ_BANDS_HZ`, `EQ_Q` in `src/pedals.rs`). The new ids are `eq_b40`, `eq_b100`, `eq_b250`, `eq_b630`, `eq_b1k6`, `eq_b4k` and `eq_b10k2`. The 10 kHz band can't take `eq_b10k`, which the v0.2.x band already uses, so it is `eq_b10k2`.
+- **The old bands** (`eq_b50`, `eq_b120`, `eq_b400`, `eq_b500`, `eq_b800`, `eq_b4k5`, `eq_b10k`) stay registered and hidden, unused, so v0.2.x sessions load (`the_v0_1_0_ids_that_were_replaced_still_load_but_are_hidden`). Those sessions open with the new bands flat, as ADR 0010 did for v0.1.0. There is no switch back to the old sound.
+- **Pre-warp** (`eq_prewarp`): the filter gains are solved, Gauss-Seidel with up to 24 sweeps and each filter driven to at most ±30 dB, so the summed response at each centre equals its slider. `Eq::set` solves it only when a slider or the sample rate changes, not every block, so the audio thread does no solve during steady playback. A test checks 40 random slider sets land within 0.1 dB at each centre.
+- **Editor**: the curve is the summed response from the same pre-warped gains, so it passes over each slider at its band's frequency. Each slider now sets the summed level at its own centre.
+- **Level** stays at ±15 dB. The all-+15 response is kept under 30 dB by the test `a_full_boost_stays_bounded`.
+- **Flat, on**: a test checks that an EQ that is on with every slider at 0 is a bit-exact bypass.
+
+Not built: proportional Q (recommendation 3, rejected for the low bands) and the gyrator core (recommendation 4). The low-end shelf (recommendation 6) is a separate follow-up.
+
 ## Consequences
 
-- Test-only: `src/eq_research.rs` (registered in `src/lib.rs` after `pub mod loading;`). No plugin code, parameter or sound changes.
-- Measurement tests in `src/eq_research.rs` assert that the prototype's current layout matches `eq_band` exactly, that the gyrator's linear case has no harmonics and a driven one does, and that the pre-warp converges for the bass layouts.
+- `src/eq_research.rs` is deleted. Its useful checks are the tests above; the cost and the harmonic and headroom numbers stay in this ADR.
+- Cost: pre-warp is about 14 µs per slider change (release, this machine, from the prototype). The per-sample cost is the same seven biquads as before.
+- Sessions saved with v0.2.x open with a flat EQ; their band settings aren't converted, since the bands don't line up.

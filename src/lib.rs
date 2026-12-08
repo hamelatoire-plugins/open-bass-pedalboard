@@ -13,9 +13,6 @@ pub mod convolver;
 pub mod engine;
 pub mod ir;
 pub mod loading;
-// Graphic EQ research prototype (ADR 0043): test-only, not part of the plugin.
-#[cfg(test)]
-mod eq_research;
 pub mod nam;
 pub mod resample;
 #[cfg(test)]
@@ -438,22 +435,39 @@ pub struct DelayParams {
 pub struct EqParams {
     #[id = "on"]
     pub on: BoolParam,
-    #[id = "b50"]
-    pub b50: FloatParam,
-    #[id = "b120"]
-    pub b120: FloatParam,
-    #[id = "b400"]
-    pub b400: FloatParam,
-    #[id = "b500"]
-    pub b500: FloatParam,
-    #[id = "b800"]
-    pub b800: FloatParam,
-    #[id = "b4k5"]
-    pub b4k5: FloatParam,
-    #[id = "b10k"]
-    pub b10k: FloatParam,
+    #[id = "b40"]
+    pub b40: FloatParam,
+    #[id = "b100"]
+    pub b100: FloatParam,
+    #[id = "b250"]
+    pub b250: FloatParam,
+    #[id = "b630"]
+    pub b630: FloatParam,
+    #[id = "b1k6"]
+    pub b1k6: FloatParam,
+    #[id = "b4k"]
+    pub b4k: FloatParam,
+    /// The 10 kHz band. Its id can't be `b10k`, which is the v0.2.x 10 kHz band below.
+    #[id = "b10k2"]
+    pub b10k2: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    /// The v0.2.x bands (ADR 0010), kept so sessions saved with them still load. Hidden from
+    /// hosts and unused: the bands above replaced them (ADR 0043).
+    #[id = "b50"]
+    pub legacy_b50: FloatParam,
+    #[id = "b120"]
+    pub legacy_b120: FloatParam,
+    #[id = "b400"]
+    pub legacy_b400: FloatParam,
+    #[id = "b500"]
+    pub legacy_b500: FloatParam,
+    #[id = "b800"]
+    pub legacy_b800: FloatParam,
+    #[id = "b4k5"]
+    pub legacy_b4k5: FloatParam,
+    #[id = "b10k"]
+    pub legacy_b10k: FloatParam,
     /// The three-band EQ's controls from v0.1.0, kept so sessions saved with it still load.
     /// Hidden from hosts and unused: the graphic EQ replaced them (ADR 0010).
     #[id = "low"]
@@ -467,7 +481,7 @@ pub struct EqParams {
 impl EqParams {
     /// The band sliders, in the order of `EQ_BANDS_HZ`.
     pub fn bands(&self) -> [&FloatParam; EQ_BANDS] {
-        [&self.b50, &self.b120, &self.b400, &self.b500, &self.b800, &self.b4k5, &self.b10k]
+        [&self.b40, &self.b100, &self.b250, &self.b630, &self.b1k6, &self.b4k, &self.b10k2]
     }
 }
 
@@ -1140,14 +1154,21 @@ impl Default for BassPedalboardParams {
             },
             eq: EqParams {
                 on: BoolParam::new("EQ", d.eq.on),
-                b50: eq_param("EQ 50 Hz", d.eq.bands_db[0]),
-                b120: eq_param("EQ 120 Hz", d.eq.bands_db[1]),
-                b400: eq_param("EQ 400 Hz", d.eq.bands_db[2]),
-                b500: eq_param("EQ 500 Hz", d.eq.bands_db[3]),
-                b800: eq_param("EQ 800 Hz", d.eq.bands_db[4]),
-                b4k5: eq_param("EQ 4.5 kHz", d.eq.bands_db[5]),
-                b10k: eq_param("EQ 10 kHz", d.eq.bands_db[6]),
+                b40: eq_param("EQ 40 Hz", d.eq.bands_db[0]),
+                b100: eq_param("EQ 100 Hz", d.eq.bands_db[1]),
+                b250: eq_param("EQ 250 Hz", d.eq.bands_db[2]),
+                b630: eq_param("EQ 630 Hz", d.eq.bands_db[3]),
+                b1k6: eq_param("EQ 1.6 kHz", d.eq.bands_db[4]),
+                b4k: eq_param("EQ 4 kHz", d.eq.bands_db[5]),
+                b10k2: eq_param("EQ 10 kHz", d.eq.bands_db[6]),
                 level: eq_param("EQ level", d.eq.level_db),
+                legacy_b50: eq_param("EQ 50 Hz (v0.2)", 0.0).hide(),
+                legacy_b120: eq_param("EQ 120 Hz (v0.2)", 0.0).hide(),
+                legacy_b400: eq_param("EQ 400 Hz (v0.2)", 0.0).hide(),
+                legacy_b500: eq_param("EQ 500 Hz (v0.2)", 0.0).hide(),
+                legacy_b800: eq_param("EQ 800 Hz (v0.2)", 0.0).hide(),
+                legacy_b4k5: eq_param("EQ 4.5 kHz (v0.2)", 0.0).hide(),
+                legacy_b10k: eq_param("EQ 10 kHz (v0.2)", 0.0).hide(),
                 legacy_low: db_param("Low (v0.1.0)", 0.0, -12.0, 12.0).hide(),
                 legacy_mid: db_param("Mid (v0.1.0)", 0.0, -12.0, 12.0).hide(),
                 legacy_high: db_param("High (v0.1.0)", 0.0, -12.0, 12.0).hide(),
@@ -1767,8 +1788,13 @@ mod tests {
             let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
             assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
         }
-        for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k", "eq_level"] {
+        for id in ["eq_b40", "eq_b100", "eq_b250", "eq_b630", "eq_b1k6", "eq_b4k", "eq_b10k2", "eq_level"] {
             assert!(map.iter().any(|(i, _, _)| i == id), "{id}");
+        }
+        // The v0.2.x bands (ADR 0010) still load, hidden and unused (ADR 0043).
+        for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k"] {
+            let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
+            assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
         }
     }
 
