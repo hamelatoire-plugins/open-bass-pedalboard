@@ -14,8 +14,13 @@ pub mod ir;
 pub mod loading;
 pub mod nam;
 pub mod resample;
+/// Octaver research prototypes (ADR 0030, proposed): test-only, not wired into the plugin.
+#[cfg(test)]
+mod octaver_research;
 pub mod chain;
 pub mod effects;
+#[cfg(test)]
+mod phaser_research;
 pub mod pitch;
 pub mod layout;
 pub mod pages;
@@ -25,11 +30,18 @@ pub mod preset_menu;
 pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
+#[cfg(test)]
+mod compressor_research;
+#[cfg(test)]
+mod envelope_research;
 pub mod filter;
 pub mod quantize;
-/// Octaver research prototypes (ADR 0030, proposed): test-only, not wired into the plugin.
+// Wah research prototype (ADR 0037): test-only, not part of the plugin.
 #[cfg(test)]
-mod octaver_research;
+mod wah_research;
+
+#[cfg(test)]
+mod cab_sim_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
@@ -107,7 +119,7 @@ fn time_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_value_to_string(Arc::new(|v| if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") }))
 }
 
-/// A graphic EQ slider: ±15 dB in half-dB steps.
+/// A graphic EQ slider: Â±15 dB in half-dB steps.
 fn eq_param(name: &str, default: f32) -> FloatParam {
     db_param(name, default, -EQ_RANGE_DB, EQ_RANGE_DB).with_step_size(0.5)
 }
