@@ -1102,7 +1102,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.merge.pan_b, "PAN B", "Where path B sits: left, centre or right", 0.5).short("PAN B"),
         ]);
         let flip = p.merge.flip_b.value();
-        if footer_switch(ui, display, if flip { "FLIP" } else { "NORM" }, p.merge.on.value(), "FLIP inverts path B's phase, which can thin or thicken the sum. Click to switch") {
+        if footer_switch(ui, display, if flip { "FLIP" } else { "NORM" }, p.merge.on.value(), "FLIP inverts path B's phase. With the crossover on, it makes a notch at the crossover (about 120 Hz, nearly silent there) and thins the bass around it. Click to switch") {
             set(setter, &p.merge.flip_b, !flip);
         }
         }

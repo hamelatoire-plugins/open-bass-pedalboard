@@ -2410,6 +2410,51 @@ mod tests {
         assert_eq!(board.latency(), 0);
     }
 
+    /// Latency on one path without alignment (ADR 0046). Path A is the whole signal delayed by
+    /// 127 samples, what a linear-phase effect on A would add, merged with an undelayed path B.
+    /// The two comb-filter the bass: a null at 189 Hz (48000 / (2 * 127)) and its odd multiples,
+    /// such as 567 Hz. Delaying B by the same 127 samples, as `join` does for the NAM pedal,
+    /// keeps the sum at +6 dB at every frequency tested.
+    #[test]
+    fn a_latency_on_one_path_needs_the_other_delayed_to_match() {
+        const SR: f64 = 48_000.0;
+        const DELAY: usize = 127;
+        const RUN: usize = 96_000;
+        const WIN: usize = 48_000; // the last second, a whole number of cycles at each frequency
+        // Level of the steady sine at `f` in `y`, in dB relative to a unit sine.
+        let level_db = |y: &[f64], f: f64| {
+            let (mut s, mut c) = (0.0, 0.0);
+            for t in RUN - WIN..RUN {
+                let w = std::f64::consts::TAU * f * t as f64 / SR;
+                s += y[t] * w.sin();
+                c += y[t] * w.cos();
+            }
+            20.0 * (2.0 * (s * s + c * c).sqrt() / WIN as f64).log10()
+        };
+        let mut unaligned = Vec::new();
+        let mut aligned = Vec::new();
+        for &f in &[41.0, 120.0, 189.0, 250.0, 378.0, 567.0] {
+            let x: Vec<f64> = (0..RUN).map(|t| (std::f64::consts::TAU * f * t as f64 / SR).sin()).collect();
+            let delayed = |t: usize| if t >= DELAY { x[t - DELAY] } else { 0.0 };
+            let a: Vec<f64> = (0..RUN).map(delayed).collect();
+            let sum: Vec<f64> = (0..RUN).map(|t| a[t] + x[t]).collect();
+            let matched: Vec<f64> = (0..RUN).map(|t| a[t] + delayed(t)).collect();
+            unaligned.push((f, level_db(&sum, f)));
+            aligned.push((f, level_db(&matched, f)));
+        }
+        for ((f, u), (_, al)) in unaligned.iter().zip(&aligned) {
+            println!("{f:>5} Hz  unaligned {u:+7.2} dB   aligned {al:+7.2} dB");
+        }
+        // The combs null at 189 Hz and at its odd multiple 567 Hz; the lows and 120 Hz only dip.
+        assert!(unaligned[2].1 < -40.0, "unaligned 189 Hz should null: {} dB", unaligned[2].1);
+        assert!(unaligned[5].1 < -40.0, "unaligned 567 Hz should null: {} dB", unaligned[5].1);
+        assert!(unaligned[0].1 > 0.0 && unaligned[1].1 > -3.0, "41 and 120 Hz should not null: {:?}", &unaligned[..2]);
+        // Aligned, the two paths add to +6 dB everywhere in the bass.
+        for &(f, al) in &aligned {
+            assert!((al - 6.02).abs() < 0.1, "aligned {f} Hz should be +6 dB: {al} dB");
+        }
+    }
+
     /// Writes a 32-bit float mono WAV, for listening. Run with
     /// `RENDER_DIR=<folder> cargo test --release --lib render_wavs -- --ignored`.
     fn write_wav(path: &std::path::Path, x: &[f32], sr: u32) {
