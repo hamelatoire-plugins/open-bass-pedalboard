@@ -154,7 +154,7 @@ impl Default for Settings {
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
-            tuner: TunerSettings { on: false, mute: true },
+            tuner: TunerSettings { on: false, mute: true, reference_hz: 440.0 },
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
             fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0, bias: 1.0 },
             gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off },
@@ -1135,6 +1135,10 @@ pub struct Readout {
     pub filter_cutoff_hz: f32,
     /// The tuner's note in Hz, or 0 with none.
     pub tuner_hz: f32,
+    /// The stretch fit's note in Hz (ADR 0049), or 0 until a note has held for 0.4 s.
+    pub tuner_fit_hz: f32,
+    /// The A4 the tuner measures against, in Hz.
+    pub tuner_reference_hz: f32,
     pub synth_hz: f32,
     pub gate_open: bool,
     pub gate_level_db: f32,
@@ -1558,6 +1562,8 @@ impl Board {
             comp_reduction_db: self.comp.reduction_db,
             filter_cutoff_hz: self.filter.cutoff,
             tuner_hz: self.tuner.freq(),
+            tuner_fit_hz: self.tuner.fit_hz(),
+            tuner_reference_hz: self.tuner.reference_hz(),
             synth_hz: self.synth.freq(),
             gate_open: self.gate.is_open(),
             gate_level_db: self.gate.level_db(),
@@ -2902,6 +2908,115 @@ mod builtin_tuner_tests {
         board.set_block(&s);
         let out = play(&mut board, SR as usize);
         assert!(out.iter().enumerate().all(|(i, v)| *v == low_e(SR as usize + i)));
+    }
+
+    /// A stiff string: harmonic k at k * hz * sqrt(1 + b k^2), harmonics at 1/k, the
+    /// fundamental at 0.4, and white noise at `noise` times the signal's RMS (fixed seed).
+    fn stiff_string(hz: f32, b: f32, noise: f32, start: usize, count: usize) -> Vec<f32> {
+        let clean: Vec<f32> = (start..start + count)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let mut v = 0.0;
+                for k in 1..=8 {
+                    let kf = k as f32;
+                    let level = if k == 1 { 0.4 } else { 1.0 };
+                    v += level / kf * (TAU * kf * hz * (1.0 + b * kf * kf).sqrt() * t).sin();
+                }
+                0.2 * v
+            })
+            .collect();
+        let rms = (clean.iter().map(|s| s * s).sum::<f32>() / clean.len() as f32).sqrt();
+        let mut state = 987_654_321u32;
+        clean
+            .iter()
+            .map(|&s| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = (state >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                s + noise * rms * u * 12f32.sqrt()
+            })
+            .collect()
+    }
+
+    /// Runs `x` through a tuner on a board a chunk at a time and returns the board's readout
+    /// at the end.
+    fn run_tuner(x: &[f32], reference_hz: f32) -> Readout {
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        s.tuner.reference_hz = reference_hz;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for chunk in x.chunks(CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (f, &v) in frames.iter_mut().zip(chunk) {
+                f[0] = v;
+            }
+            board.process_chunk(&mut frames, 1);
+        }
+        board.readout()
+    }
+
+    fn cents(a: f32, b: f32) -> f32 {
+        1200.0 * (a / b).log2()
+    }
+
+    #[test]
+    fn the_stretch_fit_reads_a_stiff_string_within_a_tenth_of_a_cent() {
+        // The fast needle reads a stiff string sharp (ADR 0049); the fit's number doesn't.
+        for hz in [30.87f32, 41.20, 82.41] {
+            let x = stiff_string(hz, 2e-4, 0.03, 0, SR as usize * 3);
+            let r = run_tuner(&x, 440.0);
+            assert!(cents(r.tuner_fit_hz, hz).abs() < 0.1, "{hz} Hz: fit {:+.3} cents", cents(r.tuner_fit_hz, hz));
+            assert!(cents(r.tuner_hz, hz) > 3.0, "{hz} Hz: the needle should still read the stiffness sharp");
+        }
+    }
+
+    #[test]
+    fn the_stretch_fit_holds_back_until_a_note_has_held_for_0_4_s() {
+        let x = stiff_string(41.20, 2e-4, 0.03, 0, (SR * 0.3) as usize);
+        let r = run_tuner(&x, 440.0);
+        assert!(r.tuner_hz > 0.0, "the needle has the note");
+        assert_eq!(r.tuner_fit_hz, 0.0, "no fit before a full window");
+    }
+
+    #[test]
+    fn the_reference_pitch_moves_the_cents_not_the_detector() {
+        let x = stiff_string(41.20, 0.0, 0.0, 0, SR as usize * 3);
+        let a = run_tuner(&x, 440.0);
+        let b = run_tuner(&x, 442.0);
+        // The same note reads the same frequency; the reference only changes its distance.
+        assert!((a.tuner_hz - b.tuner_hz).abs() < 1e-3, "{} vs {}", a.tuner_hz, b.tuner_hz);
+        assert_eq!(b.tuner_reference_hz, 442.0);
+    }
+
+    #[test]
+    fn a_quiet_note_with_noise_reads_within_half_a_cent_after_the_lock() {
+        // A tenth of the level of the test above, the same noise.
+        let x: Vec<f32> = stiff_string(41.20, 2e-4, 0.03, 0, SR as usize * 3).iter().map(|s| s * 0.1).collect();
+        let r = run_tuner(&x, 440.0);
+        assert!(r.tuner_fit_hz > 0.0, "a fit");
+        assert!(cents(r.tuner_fit_hz, 41.20).abs() < 0.5, "{:+.3} cents", cents(r.tuner_fit_hz, 41.20));
+    }
+
+    #[test]
+    fn the_fit_is_cleared_when_the_tuner_turns_off() {
+        let x = stiff_string(41.20, 2e-4, 0.03, 0, SR as usize * 2);
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for chunk in x.chunks(CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (f, &v) in frames.iter_mut().zip(chunk) {
+                f[0] = v;
+            }
+            board.process_chunk(&mut frames, 1);
+        }
+        assert!(board.readout().tuner_fit_hz > 0.0);
+        s.tuner.on = false;
+        board.set_block(&s);
+        assert_eq!(board.readout().tuner_fit_hz, 0.0);
     }
 
     #[test]
