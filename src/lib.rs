@@ -25,6 +25,9 @@ pub mod effects;
 #[cfg(test)]
 mod phaser_research;
 pub mod pitch;
+// Amp-drive research prototypes (ADR 0035): test-only, not in the plugin.
+#[cfg(test)]
+mod amp_research;
 pub mod layout;
 pub mod pages;
 pub mod dsp;
