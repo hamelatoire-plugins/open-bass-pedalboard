@@ -33,8 +33,6 @@ pub mod user_presets;
 pub mod crusher;
 #[cfg(test)]
 mod compressor_research;
-#[cfg(test)]
-mod envelope_research;
 pub mod filter;
 pub mod quantize;
 // Wah research prototype (ADR 0037): test-only, not part of the plugin.
@@ -130,6 +128,17 @@ fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_smoother(SmoothingStyle::Linear(30.0))
         .with_step_size(0.1)
         .with_unit(" dB")
+}
+
+/// The envelope filter's mode (ADR 0031). The variant ids are saved in sessions; add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterModeParam {
+    #[id = "band_pass"]
+    #[name = "Band-pass"]
+    BandPass,
+    #[id = "low_pass"]
+    #[name = "Low-pass"]
+    LowPass,
 }
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +244,9 @@ pub struct FilterParams {
     pub fx: FloatParam,
     #[id = "decay"]
     pub decay: FloatParam,
+    /// Band-pass with the clean low (the default) or the low-pass (ADR 0031). A new id.
+    #[id = "mode"]
+    pub mode: EnumParam<FilterModeParam>,
     /// v0.1.0's Range and Mix, kept so old sessions load. Hidden and unused (ADR 0015).
     #[id = "range"]
     pub legacy_range: FloatParam,
@@ -676,6 +688,7 @@ impl Default for BassPedalboardParams {
                 dry: percent("Filter dry", d.filter.dry),
                 fx: percent("Filter FX", d.filter.fx),
                 decay: time_param("Decay", d.filter.decay_ms, 20.0, 1_000.0),
+                mode: EnumParam::new("Filter mode", if d.filter.band_pass { FilterModeParam::BandPass } else { FilterModeParam::LowPass }),
                 legacy_range: percent("Range (v0.1.0)", 0.5).hide(),
                 legacy_mix: percent("Filter mix (v0.1.0)", 0.8).hide(),
             },
@@ -924,6 +937,7 @@ impl BassPedalboardParams {
                 dry: self.filter.dry.value(),
                 fx: self.filter.fx.value(),
                 decay_ms: self.filter.decay.value(),
+                band_pass: self.filter.mode.value() == FilterModeParam::BandPass,
             },
             chorus: ChorusSettings {
                 on: self.chorus.on.value(),
