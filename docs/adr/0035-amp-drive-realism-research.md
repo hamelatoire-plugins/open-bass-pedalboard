@@ -130,7 +130,7 @@ Parameter ids and saved identities: the new controls get new ids beside the old 
 - Makeup gain for the tilt. The +5 dB at 55 Hz needs a level that does not jump when the control moves. A fixed compensation is the simplest; the right one needs a real bass.
 - The sag's time constants (3 ms attack, 150 ms release, 2.0 sag) and the bias rise (0.5) were chosen by hand for the measurements. They need tuning by ear.
 - Whether 8 to 13 dB of extra aliasing at drive 1 with the cab on (-65 to -71 dBc against today's -79) is audible on a real bass. The sine test is the worst case, and the cab low-pass already removes most of it. This is a listening question.
-- The renders are not committed. The task asked for them in the scratchpad (`C:\Users\Hamel\AppData\Local\Temp\claude\s\950772305140\scratchpad\renders`): `dry_*`, `baseline_*` (before) and `tilt_*`, `dynamic_*`, `interstage_*`, `bias_only_*` (after), as `phrase` (the low E to high phrase) and `pluck` (the hard pluck). The render test is `RENDER_DIR=<folder> cargo test --release --lib amp_research::render_wavs -- --ignored`.
+- The renders are not committed. They were written to the research session's scratchpad (folder `renders`): `dry_*`, `baseline_*` (before) and `tilt_*`, `dynamic_*`, `interstage_*`, `bias_only_*` (after), as `phrase` and `pluck`. The render test is `RENDER_DIR=<folder> cargo test --release --lib amp_research::render_wavs -- --ignored`.
 
 ## Sources
 
