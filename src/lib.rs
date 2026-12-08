@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 mod editor;
 pub mod amp;
 pub mod analogue;
+#[cfg(test)]
+mod chorus_research;
 pub mod analyzer;
 pub mod auto_gain;
 pub mod convolver;
