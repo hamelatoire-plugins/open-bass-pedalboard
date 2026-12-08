@@ -8,6 +8,7 @@ use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
 use crate::pedals::{Frame, MAX_CHANNELS};
+use crate::stretch_fit::StretchFit;
 use nice_plug::prelude::Enum;
 use std::f32::consts::{PI, TAU};
 
@@ -27,24 +28,56 @@ pub struct TunerSettings {
     pub on: bool,
     /// Silence the output while the tuner is on, as a tuner pedal does.
     pub mute: bool,
+    /// The A4 the readout is measured against, in Hz (ADR 0049): 430 to 450, 440 by default.
+    pub reference_hz: f32,
 }
+
+/// Analyses in a row on one note before the stretch fit runs: 0.4 s at 60 analyses a second.
+const FIT_AFTER: usize = 24;
+/// Then the stretch fit runs every this many analyses: twice a second.
+const FIT_EVERY: usize = 30;
 
 pub struct Tuner {
     pub(crate) fade: Fade,
+    /// The fast needle (ADR 0026), from `analyzer.rs` and `pitch.rs`, unchanged.
     analyzer: Analyzer,
+    /// The stretch fit's cents readout (ADR 0049), beside the needle.
+    fit: StretchFit,
     mute: bool,
     on: bool,
+    reference_hz: f32,
+    /// Analyses in a row that read the same note, and that note's last reading (0 for none).
+    steady: usize,
+    last_hz: f32,
+    /// The stretch fit's note in Hz, or 0 before the lock or with none.
+    fit_hz: f32,
 }
 
 impl Tuner {
     pub fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), analyzer: Analyzer::new(sr), mute: true, on: false }
+        Self {
+            fade: Fade::new(false, sr),
+            analyzer: Analyzer::new(sr),
+            fit: StretchFit::new(sr),
+            mute: true,
+            on: false,
+            reference_hz: 440.0,
+            steady: 0,
+            last_hz: 0.0,
+            fit_hz: 0.0,
+        }
     }
 
     pub fn set(&mut self, s: &TunerSettings) {
         self.fade.set(s.on);
+        if s.on != self.on {
+            // A change of state starts the readout afresh, so no window from before is used.
+            self.clear_fit();
+            self.fit.reset();
+        }
         self.mute = s.mute;
         self.on = s.on;
+        self.reference_hz = s.reference_hz;
     }
 
     /// The note being played, in Hz, or 0 with no clear note or the tuner off.
@@ -56,13 +89,32 @@ impl Tuner {
         }
     }
 
+    /// The stretch fit's note in Hz, or 0 until a note has been steady for 0.4 s, or with the
+    /// tuner off.
+    pub fn fit_hz(&self) -> f32 {
+        if self.on {
+            self.fit_hz
+        } else {
+            0.0
+        }
+    }
+
+    /// The A4 the readout is measured against, in Hz.
+    pub fn reference_hz(&self) -> f32 {
+        self.reference_hz
+    }
+
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
         if fade == 0.0 {
             return;
         }
         // It listens to what comes into it, and passes it on unless muted.
-        self.analyzer.push(mono(frame, n));
+        let x = mono(frame, n);
+        self.fit.push(x);
+        if self.analyzer.push(x) {
+            self.after_analysis();
+        }
         if self.mute {
             for x in &mut frame[..n] {
                 *x -= *x * fade;
@@ -70,8 +122,33 @@ impl Tuner {
         }
     }
 
+    /// Runs after each fast analysis: counts how long the note has held, and once it has held
+    /// for a full window, runs the stretch fit now and then.
+    fn after_analysis(&mut self) {
+        let Some(hz) = self.analyzer.freq() else {
+            self.clear_fit();
+            return;
+        };
+        let same = self.last_hz > 0.0 && (hz / self.last_hz).log2().abs() < 1.0 / 12.0;
+        self.steady = if same { self.steady + 1 } else { 1 };
+        self.last_hz = hz;
+        if self.steady < FIT_AFTER {
+            self.fit_hz = 0.0;
+        } else if (self.steady - FIT_AFTER) % FIT_EVERY == 0 {
+            self.fit_hz = self.fit.estimate(hz).unwrap_or(0.0);
+        }
+    }
+
+    fn clear_fit(&mut self) {
+        self.steady = 0;
+        self.last_hz = 0.0;
+        self.fit_hz = 0.0;
+    }
+
     pub fn reset(&mut self) {
         self.analyzer.reset();
+        self.fit.reset();
+        self.clear_fit();
     }
 }
 
@@ -1614,10 +1691,19 @@ pub struct BitcrusherSettings {
     /// at 0 the crush takes the whole bass.
     pub lows: f32,
     pub level_db: f32,
+    /// An extra 8th-order anti-alias ahead of the crusher's own 4th (ADR 0048). Off by default: it
+    /// cuts the alias about 40 dB more at the same cutoff, and darkens the top above about 2.7 kHz.
+    pub alias: bool,
 }
 
 /// Below this the bass comes through clean when Lows is up, so the fundamental stays solid.
 pub const CRUSH_LOWS_HZ: f32 = 200.0;
+
+/// The Butterworth Qs of the optional 8th-order anti-alias's four sections (ADR 0048).
+const CRUSH_ALIAS_Q: [f32; 4] = [0.509_796, 0.601_345, 0.899_976, 2.562_916];
+
+/// The anti-alias sits at this fraction of the held rate (ADR 0048), as the crusher's own does.
+const CRUSH_ALIAS_AT: f32 = 0.45;
 
 /// The crusher's settings for the pedal's controls. The pedal does its own mix and level, so
 /// the crusher runs fully wet at unit gain. The anti-alias filter is on, so the held samples don't
@@ -1642,8 +1728,15 @@ pub struct Bitcrusher {
     sample_rate: f32,
     crusher: Crusher,
     crush: CrusherSettings,
-    /// The bass's low band, below `CRUSH_LOWS_HZ`, for the Lows setting.
-    low: [Biquad; MAX_CHANNELS],
+    /// The 4th-order Linkwitz-Riley-style split at `CRUSH_LOWS_HZ` (ADR 0048), per channel: two
+    /// Butterworth sections for the low band and two for the high band. The low band is the clean
+    /// bass for Lows; the high band is what the crusher takes.
+    low: [[Biquad; 2]; MAX_CHANNELS],
+    high: [[Biquad; 2]; MAX_CHANNELS],
+    /// The optional 8th-order anti-alias ahead of the crusher's own (ADR 0048), per channel. Its
+    /// sections are always run, so switching it on doesn't start from stale state.
+    alias: [[Biquad; 4]; MAX_CHANNELS],
+    alias_on: bool,
     mix: f32,
     lows: f32,
     level: f32,
@@ -1652,12 +1745,18 @@ pub struct Bitcrusher {
 impl Bitcrusher {
     pub fn new(sample_rate: f32) -> Self {
         let crush = CrusherSettings::default();
+        let lo = Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_LOWS_HZ, 0.707));
+        let hi = Biquad::new(Coeffs::highpass(sample_rate, CRUSH_LOWS_HZ, 0.707));
+        let aa = Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_ALIAS_AT * 6_000.0, CRUSH_ALIAS_Q[0]));
         Self {
             fade: Fade::new(false, sample_rate),
             sample_rate,
             crusher: Crusher::new(sample_rate, &crush),
             crush,
-            low: [Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_LOWS_HZ, 0.707)); MAX_CHANNELS],
+            low: [[lo; 2]; MAX_CHANNELS],
+            high: [[hi; 2]; MAX_CHANNELS],
+            alias: [[aa; 4]; MAX_CHANNELS],
+            alias_on: false,
             mix: 1.0,
             lows: 0.0,
             level: 1.0,
@@ -1670,6 +1769,15 @@ impl Bitcrusher {
         self.mix = s.mix.clamp(0.0, 1.0);
         self.lows = s.lows.clamp(0.0, 1.0);
         self.level = db_to_gain(s.level_db);
+        self.alias_on = s.alias;
+        // The anti-alias follows the held rate, as the crusher's own filter does (ADR 0048).
+        let at = CRUSH_ALIAS_AT * s.rate_hz;
+        for (section, &q) in CRUSH_ALIAS_Q.iter().enumerate() {
+            let c = Coeffs::lowpass(self.sample_rate, at, q);
+            for channel in &mut self.alias {
+                channel[section].set(c);
+            }
+        }
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -1678,27 +1786,49 @@ impl Bitcrusher {
             return;
         }
         let dry = *frame;
-        // The crusher gets the bass above the low band, and the low band only as far as Lows
-        // leaves it crushable. The low band itself is added back clean by Lows, so the
-        // fundamental stays solid however far the rest is crushed.
+        // The bass splits at CRUSH_LOWS_HZ into a low band and a high band (ADR 0048). The high
+        // band is crushed, and the low band is added back clean by Lows, so the fundamental stays
+        // solid however far the rest is crushed. The low and high bands sum to an allpass of the
+        // input, so the dry signal for the Mix is that sum: its phase matches the wet's, and a Mix
+        // below 100 % doesn't comb the fundamental.
         let mut feed = [0.0f32; MAX_CHANNELS];
         let mut low = [0.0f32; MAX_CHANNELS];
+        let mut allpass = [0.0f32; MAX_CHANNELS];
         for c in 0..n {
-            low[c] = self.low[c].process(dry[c]);
-            feed[c] = dry[c] - low[c] + (1.0 - self.lows) * low[c];
+            let [l0, l1] = &mut self.low[c];
+            let lo = l1.process(l0.process(dry[c]));
+            let [h0, h1] = &mut self.high[c];
+            let hi = h1.process(h0.process(dry[c]));
+            low[c] = lo;
+            allpass[c] = lo + hi;
+            let high = hi + (1.0 - self.lows) * lo;
+            let filtered = self.alias[c].iter_mut().fold(high, |v, s| s.process(v));
+            feed[c] = if self.alias_on { filtered } else { high };
         }
         self.crusher.process(&self.crush, &mut feed[..n]);
         for c in 0..n {
             let crushed = feed[c] + self.lows * low[c];
-            let wet = dry[c] * (1.0 - self.mix) + crushed * self.mix;
+            let wet = allpass[c] * (1.0 - self.mix) + crushed * self.mix;
             frame[c] += (wet * self.level - frame[c]) * fade;
         }
     }
 
     pub fn reset(&mut self) {
         self.crusher.reset(&self.crush);
-        for b in &mut self.low {
-            b.reset();
+        for channel in &mut self.low {
+            for b in channel {
+                b.reset();
+            }
+        }
+        for channel in &mut self.high {
+            for b in channel {
+                b.reset();
+            }
+        }
+        for channel in &mut self.alias {
+            for b in channel {
+                b.reset();
+            }
         }
     }
 }
@@ -1730,11 +1860,11 @@ mod tests {
     #[test]
     fn tuner_finds_a_low_e_and_mutes() {
         let mut t = Tuner::new(SR);
-        t.set(&TunerSettings { on: true, mute: true });
+        t.set(&TunerSettings { on: true, mute: true, reference_hz: 440.0 });
         let out = run(48_000, |i| sine(i, 41.2, 0.3) + sine(i, 82.4, 0.15), |f| t.process(f, 1));
         assert!((t.freq() - 41.2).abs() < 0.3, "{}", t.freq());
         assert!(rms(&out[24_000..]) < 1e-6);
-        t.set(&TunerSettings { on: true, mute: false });
+        t.set(&TunerSettings { on: true, mute: false, reference_hz: 440.0 });
         let out = run(4_800, |i| sine(i, 41.2, 0.3), |f| t.process(f, 1));
         assert!(rms(&out) > 0.15);
     }
@@ -2433,7 +2563,66 @@ mod tests {
     }
 
     fn crush_settings(bits: f32, rate_hz: f32, lows: f32, mix: f32) -> BitcrusherSettings {
-        BitcrusherSettings { on: true, bits, rate_hz, mix, lows, level_db: 0.0 }
+        BitcrusherSettings { on: true, bits, rate_hz, mix, lows, level_db: 0.0, alias: false }
+    }
+
+    /// The amplitude of the sine at `hz` in `out[from..]`, and the RMS of what a sine at `hz`
+    /// doesn't explain (distortion, aliasing, leakage), both as a best fit with its phase free.
+    fn fit(out: &[f32], from: usize, hz: f32) -> (f32, f32) {
+        let (mut sc, mut ss) = (0.0f64, 0.0f64);
+        let n = (out.len() - from) as f64;
+        for (j, &v) in out.iter().enumerate().skip(from) {
+            let p = TAU as f64 * hz as f64 * j as f64 / SR as f64;
+            sc += v as f64 * p.cos();
+            ss += v as f64 * p.sin();
+        }
+        let (a, b) = (2.0 * sc / n, 2.0 * ss / n);
+        let mut e2 = 0.0f64;
+        for (j, &v) in out.iter().enumerate().skip(from) {
+            let p = TAU as f64 * hz as f64 * j as f64 / SR as f64;
+            let r = v as f64 - (a * p.cos() + b * p.sin());
+            e2 += r * r;
+        }
+        ((a * a + b * b).sqrt() as f32, (e2 / n).sqrt() as f32)
+    }
+
+    #[test]
+    fn the_bass_below_the_split_is_clean_at_full_lows() {
+        // A low E crushed to 2 bits at 1 kHz with Lows and Mix at 1. The bass is all in the clean
+        // low band, so the crush leaves no error on it (the old 2nd-order split leaked about -31 dB).
+        let mut bc = Bitcrusher::new(SR);
+        bc.set(&crush_settings(2.0, 1_000.0, 1.0, 1.0));
+        let out = run(96_000, |i| sine(i, 41.0, 0.5), |f| bc.process(f, 1));
+        let (amp, residual) = fit(&out, 48_000, 41.0);
+        assert!((amp - 0.5).abs() < 0.005, "{amp}");
+        assert!(residual < 1e-3, "{residual}");
+    }
+
+    #[test]
+    fn the_dry_at_half_mix_keeps_the_fundamental_level() {
+        // At Lows 1 and Mix 50 %, the dry is the split's allpass sum, so its phase matches the
+        // wet's and a 100 Hz tone isn't combed. A plain dry would cancel part of it.
+        let mut bc = Bitcrusher::new(SR);
+        bc.set(&crush_settings(16.0, 22_000.0, 1.0, 0.5));
+        let out = run(96_000, |i| sine(i, 100.0, 0.5), |f| bc.process(f, 1));
+        let (amp, _) = fit(&out, 48_000, 100.0);
+        assert!((amp - 0.5).abs() < 0.01, "{amp}");
+    }
+
+    #[test]
+    fn the_extra_anti_alias_cuts_the_alias() {
+        // A 4.7 kHz tone held at 6 kHz folds down to 1.3 kHz. At 16 bits the quantizer doesn't
+        // mask it. The 8th-order filter cuts it about 40 dB more than the crusher's own 4th.
+        let alias_at_1_3_khz = |alias: bool| {
+            let mut bc = Bitcrusher::new(SR);
+            bc.set(&BitcrusherSettings { alias, ..crush_settings(16.0, 6_000.0, 0.0, 1.0) });
+            let out = run(96_000, |i| sine(i, 4_700.0, 0.5), |f| bc.process(f, 1));
+            fit(&out, 48_000, 1_300.0).0
+        };
+        let fourth = alias_at_1_3_khz(false);
+        let eighth = alias_at_1_3_khz(true);
+        assert!(fourth > 0.01, "{fourth}");
+        assert!(eighth < fourth / 10.0, "4th {fourth}, 8th {eighth}");
     }
 
     #[test]
@@ -2496,14 +2685,18 @@ mod tests {
             let out = run(96_000, |i| sine(i, e, 0.5), |f| bc.process(f, 1));
             // The reference is the clean note through the pedal's own crossover, and both sides
             // then go through a low pass at 100 Hz, so only what the crush leaves in the low end counts.
-            let mut crossover = Biquad::new(Coeffs::lowpass(SR, CRUSH_LOWS_HZ, 0.707));
+            // The crossover is the pedal's own 4th-order split (ADR 0048), so the clean low band
+            // has the same phase on both sides.
+            let mut crossover = [Biquad::new(Coeffs::lowpass(SR, CRUSH_LOWS_HZ, 0.707)); 2];
             let lowpass = || [Biquad::new(Coeffs::lowpass(SR, 100.0, 0.707)); 2];
             let (mut wet_lp, mut dry_lp) = (lowpass(), lowpass());
             let mut sum = 0.0;
             for (i, &y) in out.iter().enumerate().skip(24_000) {
                 let mut wet_now = wet_lp[0].process(y);
                 wet_now = wet_lp[1].process(wet_now);
-                let mut dry_now = dry_lp[0].process(crossover.process(sine(i, e, 0.5)));
+                let [c0, c1] = &mut crossover;
+                let mut dry_now = c1.process(c0.process(sine(i, e, 0.5)));
+                dry_now = dry_lp[0].process(dry_now);
                 dry_now = dry_lp[1].process(dry_now);
                 sum += (wet_now - dry_now).powi(2);
             }
@@ -2536,7 +2729,7 @@ mod tests {
             (6.0, 1_000.0, 1.0, 1.0, 0.0),
         ] {
             let mut bc = Bitcrusher::new(SR);
-            bc.set(&crush_settings(bits, rate, lows, mix));
+            bc.set(&BitcrusherSettings { alias: true, ..crush_settings(bits, rate, lows, mix) });
             bc.level = db_to_gain(level);
             let out = run(20_000, |i| (if i % 97 < 48 { 1.0 } else { -1.0 }) * (i as f32 * 0.01).sin(), |f| bc.process(f, 1));
             assert!(out.iter().all(|v| v.is_finite()), "{bits} {rate} {lows} {mix} {level}");

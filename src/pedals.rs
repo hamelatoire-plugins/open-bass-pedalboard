@@ -3,7 +3,7 @@
 
 use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
-use crate::analogue::{ln_cosh, tape_saturate, Adaa, TapeWobble, BBD_TONE_HZ};
+use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble};
 use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
@@ -82,7 +82,7 @@ pub struct ChorusSettings {
     pub depth: f32,
     /// The effect level.
     pub mix: f32,
-    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat.
+    /// How much low end the chorus keeps: 0 cuts everything under about 500 Hz, 1 is flat. The cut is 4th order (ADR 0041).
     pub low_filter: f32,
 }
 
@@ -145,7 +145,7 @@ impl Default for Settings {
             chorus: ChorusSettings { on: false, rate_hz: 0.8, depth: 0.5, mix: 0.4, low_filter: 0.3 },
             delay: DelaySettings { on: false, time_ms: 380.0, feedback: 0.3, mix: 0.25 },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
-            tuner: TunerSettings { on: false, mute: true },
+            tuner: TunerSettings { on: false, mute: true, reference_hz: 440.0 },
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
             fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0, bias: 1.0 },
             gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0, range_db: GATE_SILENCE_DB, hold_ms: 0.0, mains: GateMains::Off },
@@ -156,7 +156,7 @@ impl Default for Settings {
             reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0 },
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
-            bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0 },
+            bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
             nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
@@ -750,31 +750,29 @@ impl EnvelopeFilter {
 struct Chorus {
     fade: Fade,
     sr: f32,
-    lines: [DelayLine; MAX_CHANNELS],
-    /// Keeps the low end out of the chorus, so bass stays solid and mono.
-    highpass: [Biquad; MAX_CHANNELS],
-    /// The bucket brigade's tone: the wet signal's top end rolls off (ADR 0025).
-    bbd_tone: [Biquad; MAX_CHANNELS],
+    /// The bucket-brigade delay line of each channel (ADR 0041).
+    brigade: [BucketBrigade; MAX_CHANNELS],
+    /// The Low Filter: a 4th-order high-pass (two stages) on the wet, so the lows stay dry and mono.
+    highpass: [[Biquad; 2]; MAX_CHANNELS],
     phase: f32,
     rate_hz: f32,
     depth_ms: f32,
     mix: f32,
 }
 
-pub const CHORUS_CENTRE_MS: f32 = 14.0;
+/// Each channel's centre delay in ms: 12 ms left and 16 ms right, so the two channels' combs
+/// don't line up and the mono sum comb-filters less (ADR 0041).
+pub const CHORUS_CENTRE_MS: [f32; MAX_CHANNELS] = [12.0, 16.0];
 pub const CHORUS_MAX_DEPTH_MS: f32 = 6.0;
 
 impl Chorus {
     fn new(sr: f32) -> Self {
-        let len = (0.04 * sr) as usize + 4;
         let hp = Biquad::new(Coeffs::highpass(sr, 180.0, 0.707));
-        let tone = Biquad::new(Coeffs::lowpass(sr, BBD_TONE_HZ, 0.707));
         Self {
             fade: Fade::new(false, sr),
             sr,
-            lines: std::array::from_fn(|_| DelayLine::new(len)),
-            highpass: [hp; MAX_CHANNELS],
-            bbd_tone: [tone; MAX_CHANNELS],
+            brigade: std::array::from_fn(|_| BucketBrigade::new(sr)),
+            highpass: [[hp; 2]; MAX_CHANNELS],
             phase: 0.0,
             rate_hz: 0.8,
             depth_ms: 3.0,
@@ -785,8 +783,10 @@ impl Chorus {
     fn set(&mut self, s: &ChorusSettings) {
         self.fade.set(s.on);
         let low_cut = Coeffs::highpass(self.sr, chorus_low_cut_hz(s.low_filter), 0.707);
-        for h in &mut self.highpass {
-            h.set(low_cut);
+        for stages in &mut self.highpass {
+            for h in stages {
+                h.set(low_cut);
+            }
         }
         self.rate_hz = s.rate_hz;
         self.depth_ms = s.depth * CHORUS_MAX_DEPTH_MS;
@@ -801,20 +801,20 @@ impl Chorus {
         self.phase = (self.phase + self.rate_hz / self.sr).fract();
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let phase = self.phase + 0.25 * c as f32;
-            let delay_ms = CHORUS_CENTRE_MS + self.depth_ms * (phase * TAU).sin();
-            let line = &mut self.lines[c];
-            line.push(*x);
-            let wet = self.bbd_tone[c].process(self.highpass[c].process(line.read(delay_ms * 0.001 * self.sr)));
+            let delay_ms = CHORUS_CENTRE_MS[c] + self.depth_ms * (phase * TAU).sin();
+            let delayed = self.brigade[c].process(*x, delay_ms);
+            let [h1, h2] = &mut self.highpass[c];
+            let wet = h2.process(h1.process(delayed));
             let out = *x + wet * self.mix;
             *x += (out - *x) * fade;
         }
     }
 
     fn reset(&mut self) {
-        for l in &mut self.lines {
-            l.reset();
+        for b in &mut self.brigade {
+            b.reset();
         }
-        for h in self.highpass.iter_mut().chain(&mut self.bbd_tone) {
+        for h in self.highpass.iter_mut().flatten() {
             h.reset();
         }
     }
@@ -1084,6 +1084,10 @@ pub struct Readout {
     pub filter_cutoff_hz: f32,
     /// The tuner's note in Hz, or 0 with none.
     pub tuner_hz: f32,
+    /// The stretch fit's note in Hz (ADR 0049), or 0 until a note has held for 0.4 s.
+    pub tuner_fit_hz: f32,
+    /// The A4 the tuner measures against, in Hz.
+    pub tuner_reference_hz: f32,
     pub synth_hz: f32,
     pub gate_open: bool,
     pub gate_level_db: f32,
@@ -1507,6 +1511,8 @@ impl Board {
             comp_reduction_db: self.comp.reduction_db,
             filter_cutoff_hz: self.filter.cutoff,
             tuner_hz: self.tuner.freq(),
+            tuner_fit_hz: self.tuner.fit_hz(),
+            tuner_reference_hz: self.tuner.reference_hz(),
             synth_hz: self.synth.freq(),
             gate_open: self.gate.is_open(),
             gate_level_db: self.gate.level_db(),
@@ -1909,8 +1915,8 @@ mod tests {
         s.chorus.mix = 1.0;
         s.chorus.depth = 0.0;
         s.chorus.low_filter = 0.0;
-        // At 1/14 ms the 14 ms-late copy is back in phase, so it adds to the note.
-        let freq = 1_000.0 / CHORUS_CENTRE_MS;
+        // At 1/12 ms the left channel's 12 ms-late copy is back in phase, so it adds to the note.
+        let freq = 1_000.0 / CHORUS_CENTRE_MS[0];
         let cut = steady_level(&s, freq, 0.1);
         s.chorus.low_filter = 1.0;
         let flat = steady_level(&s, freq, 0.1);
@@ -2103,6 +2109,51 @@ mod tests {
         // The bucket brigade's tone takes the top off the wet copy; the lows stay.
         assert!(db < -6.0, "{db}");
         assert!(wet_level(&mut ch, 120.0) > 0.5 * low, "the low end must stay in the chorus");
+    }
+
+    #[test]
+    fn the_brigade_delays_each_channel_by_its_centre() {
+        // With no depth the wet copy is a plain delay: an impulse comes back after 12 ms on the
+        // left and 16 ms on the right (ADR 0041), each within half a millisecond.
+        let mut ch = Chorus::new(SR);
+        ch.set(&ChorusSettings { on: true, rate_hz: 0.8, depth: 0.0, mix: 1.0, low_filter: 1.0 });
+        for _ in 0..9_600 {
+            ch.process(&mut [0.0, 0.0], MAX_CHANNELS);
+        }
+        let mut peak = [(0usize, 0.0f32); MAX_CHANNELS];
+        for i in 0..1_200 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let mut f = [x, x];
+            ch.process(&mut f, MAX_CHANNELS);
+            for c in 0..MAX_CHANNELS {
+                let w = (f[c] - x).abs();
+                if w > peak[c].1 {
+                    peak[c] = (i, w);
+                }
+            }
+        }
+        let want = [CHORUS_CENTRE_MS[0], CHORUS_CENTRE_MS[1]].map(|ms| ms * 0.001 * SR);
+        eprintln!("chorus impulse peaks: left {} right {} (want {:.0}, {:.0})", peak[0].0, peak[1].0, want[0], want[1]);
+        for c in 0..MAX_CHANNELS {
+            assert!((peak[c].0 as f32 - want[c]).abs() < 24.0, "channel {c}: {} vs {}", peak[c].0, want[c]);
+        }
+    }
+
+    #[test]
+    fn the_brigade_delay_follows_the_clock() {
+        // The brigade is 512 buckets on its clock, so the delay is the clock's period times 512:
+        // a 14 ms delay runs the clock at about 36.6 kHz.
+        let mut b = BucketBrigade::new(SR);
+        let mut peak = (0usize, 0.0f32);
+        for i in 0..1_000 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = b.process(x, 14.0).abs();
+            if y > peak.1 {
+                peak = (i, y);
+            }
+        }
+        let want = 0.014 * SR;
+        assert!((peak.0 as f32 - want).abs() < 24.0, "{} vs {want}", peak.0);
     }
 
     /// A board with `order` in its slots and `s` set.
@@ -2661,6 +2712,115 @@ mod builtin_tuner_tests {
         board.set_block(&s);
         let out = play(&mut board, SR as usize);
         assert!(out.iter().enumerate().all(|(i, v)| *v == low_e(SR as usize + i)));
+    }
+
+    /// A stiff string: harmonic k at k * hz * sqrt(1 + b k^2), harmonics at 1/k, the
+    /// fundamental at 0.4, and white noise at `noise` times the signal's RMS (fixed seed).
+    fn stiff_string(hz: f32, b: f32, noise: f32, start: usize, count: usize) -> Vec<f32> {
+        let clean: Vec<f32> = (start..start + count)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let mut v = 0.0;
+                for k in 1..=8 {
+                    let kf = k as f32;
+                    let level = if k == 1 { 0.4 } else { 1.0 };
+                    v += level / kf * (TAU * kf * hz * (1.0 + b * kf * kf).sqrt() * t).sin();
+                }
+                0.2 * v
+            })
+            .collect();
+        let rms = (clean.iter().map(|s| s * s).sum::<f32>() / clean.len() as f32).sqrt();
+        let mut state = 987_654_321u32;
+        clean
+            .iter()
+            .map(|&s| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = (state >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                s + noise * rms * u * 12f32.sqrt()
+            })
+            .collect()
+    }
+
+    /// Runs `x` through a tuner on a board a chunk at a time and returns the board's readout
+    /// at the end.
+    fn run_tuner(x: &[f32], reference_hz: f32) -> Readout {
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        s.tuner.reference_hz = reference_hz;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for chunk in x.chunks(CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (f, &v) in frames.iter_mut().zip(chunk) {
+                f[0] = v;
+            }
+            board.process_chunk(&mut frames, 1);
+        }
+        board.readout()
+    }
+
+    fn cents(a: f32, b: f32) -> f32 {
+        1200.0 * (a / b).log2()
+    }
+
+    #[test]
+    fn the_stretch_fit_reads_a_stiff_string_within_a_tenth_of_a_cent() {
+        // The fast needle reads a stiff string sharp (ADR 0049); the fit's number doesn't.
+        for hz in [30.87f32, 41.20, 82.41] {
+            let x = stiff_string(hz, 2e-4, 0.03, 0, SR as usize * 3);
+            let r = run_tuner(&x, 440.0);
+            assert!(cents(r.tuner_fit_hz, hz).abs() < 0.1, "{hz} Hz: fit {:+.3} cents", cents(r.tuner_fit_hz, hz));
+            assert!(cents(r.tuner_hz, hz) > 3.0, "{hz} Hz: the needle should still read the stiffness sharp");
+        }
+    }
+
+    #[test]
+    fn the_stretch_fit_holds_back_until_a_note_has_held_for_0_4_s() {
+        let x = stiff_string(41.20, 2e-4, 0.03, 0, (SR * 0.3) as usize);
+        let r = run_tuner(&x, 440.0);
+        assert!(r.tuner_hz > 0.0, "the needle has the note");
+        assert_eq!(r.tuner_fit_hz, 0.0, "no fit before a full window");
+    }
+
+    #[test]
+    fn the_reference_pitch_moves_the_cents_not_the_detector() {
+        let x = stiff_string(41.20, 0.0, 0.0, 0, SR as usize * 3);
+        let a = run_tuner(&x, 440.0);
+        let b = run_tuner(&x, 442.0);
+        // The same note reads the same frequency; the reference only changes its distance.
+        assert!((a.tuner_hz - b.tuner_hz).abs() < 1e-3, "{} vs {}", a.tuner_hz, b.tuner_hz);
+        assert_eq!(b.tuner_reference_hz, 442.0);
+    }
+
+    #[test]
+    fn a_quiet_note_with_noise_reads_within_half_a_cent_after_the_lock() {
+        // A tenth of the level of the test above, the same noise.
+        let x: Vec<f32> = stiff_string(41.20, 2e-4, 0.03, 0, SR as usize * 3).iter().map(|s| s * 0.1).collect();
+        let r = run_tuner(&x, 440.0);
+        assert!(r.tuner_fit_hz > 0.0, "a fit");
+        assert!(cents(r.tuner_fit_hz, 41.20).abs() < 0.5, "{:+.3} cents", cents(r.tuner_fit_hz, 41.20));
+    }
+
+    #[test]
+    fn the_fit_is_cleared_when_the_tuner_turns_off() {
+        let x = stiff_string(41.20, 2e-4, 0.03, 0, SR as usize * 2);
+        let mut s = Settings::default();
+        s.tuner.on = true;
+        s.tuner.mute = false;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        for chunk in x.chunks(CHUNK) {
+            let mut frames = [[0.0f32; MAX_CHANNELS]; CHUNK];
+            for (f, &v) in frames.iter_mut().zip(chunk) {
+                f[0] = v;
+            }
+            board.process_chunk(&mut frames, 1);
+        }
+        assert!(board.readout().tuner_fit_hz > 0.0);
+        s.tuner.on = false;
+        board.set_block(&s);
+        assert_eq!(board.readout().tuner_fit_hz, 0.0);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A bitcrusher that keeps the bass, controls its aliasing, and ends its decays cleanly
@@ -123,6 +123,21 @@ On this host the shipped chain costs about 0.5 % of one core per channel, and al
 - Decide the default for the split and whether it is a new parameter.
 - Test the aligned dry with the Mix knob in the standalone, to check that the allpass is the only phase shift in the path.
 - If the retro switch is wanted, prototype the anti-alias as a cutoff knob before deciding.
+
+## What was built
+
+Recommendations 1 and 2 are built in `next`, and recommendation 3 is kept as it was. The prototype is gone: its useful tests are in `src/effects.rs`, and `src/crusher.rs`, `src/quantize.rs` and `src/filter.rs` are unchanged.
+
+- **The split (recommendation 1):** the crush band is now a 4th-order split at 200 Hz (two Butterworth Q 0.707 sections each side), not the 2nd-order subtraction. The new sound replaces the old one, with no switch back, as the release asked. Saved sessions with Lows below 1 sound different, and the release notes should say so.
+- **The dry for Mix:** taken from the split's own allpass sum (low band plus high band), so a Mix below 100 % doesn't comb the fundamental. Mix 0 is now the allpass of the input rather than the input itself, which is a phase shift with the same level. It isn't a bypass: Off still is, through the footswitch fade.
+- **The 8th-order anti-alias (recommendation 2):** a new control, `alias`, shown as `AA 4TH` / `AA 8TH` on the pedal's footer and off by default. It runs ahead of the crusher's own 4th-order filter at 0.45 of the held rate, and it follows the Rate knob. Its id is `crush_alias`, a new id beside the others.
+- **Not changed (recommendation 3):** the mid-tread quantizer and the tail. No gate, dither or mid-rise was added.
+- **No control was replaced,** so there is no hidden parameter: the Bits, Rate, Lows, Mix and Level ids are the same, and their meaning is the same.
+- **Latency and CPU:** still zero latency. The split adds two biquads per channel over the old single one, and the anti-alias adds four per channel when it is on (the prototype's timing put the split and the anti-alias together at about a third more CPU than the shipped chain, on one host).
+
+The tests are `the_bass_below_the_split_is_clean_at_full_lows`, `the_dry_at_half_mix_keeps_the_fundamental_level`, and `the_extra_anti_alias_cuts_the_alias`, with `lows_keep_a_low_e_through_the_crush` now compared against the same 4th-order split. `cargo test --lib` passes (304 tests), including the bit-exact bypass, the no-allocation check and the no-NaN check at the extremes.
+
+Not done: listening on a real bass, through the standalone, at a few Bits and Rate settings and at Lows 0, 0.5 and 1. The tests check levels and pitch, not how it sounds (AGENTS.md). The editor's footer switch is also not yet checked at the minimum size.
 
 ## Sources
 
