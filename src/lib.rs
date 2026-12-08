@@ -10,8 +10,6 @@ mod fuzz_research;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
-#[cfg(test)]
-mod reverb_research;
 pub mod convolver;
 pub mod engine;
 #[cfg(test)]
@@ -434,6 +432,10 @@ pub struct ReverbParams {
     pub low_cut: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    #[id = "engine"]
+    pub engine: EnumParam<effects::ReverbEngine>,
+    #[id = "duck"]
+    pub duck: FloatParam,
 }
 
 #[derive(Params)]
@@ -755,6 +757,8 @@ impl Default for BassPedalboardParams {
                 low_cut: FloatParam::new("Reverb low cut", d.reverb.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v)))),
                 mix: percent("Reverb mix", d.reverb.mix),
+                engine: EnumParam::new("Reverb network", d.reverb.engine),
+                duck: percent("Reverb duck", d.reverb.duck),
             },
             wah: WahParams {
                 on: BoolParam::new("Wah", d.wah.on),
@@ -957,6 +961,8 @@ impl BassPedalboardParams {
                 tone: self.reverb.tone.value(),
                 low_cut: self.reverb.low_cut.value(),
                 mix: self.reverb.mix.value(),
+                engine: self.reverb.engine.value(),
+                duck: self.reverb.duck.value(),
             },
             wah: WahSettings { on: self.wah.on.value(), position: self.wah.position.value(), q: self.wah.q.value(), mix: self.wah.mix.value() },
             freeze: FreezeSettings {
