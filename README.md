@@ -63,8 +63,9 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 - **Synth:** Dry, Synth, Sens and Ctrl. It follows the note's pitch and plays one of eleven voices, from Saw
   and Square to Wobble, Glide and Ghost. Its filter opens with how hard you play
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
-- **Wah:** Position, Q and Mix. A band-pass from 180 Hz to 1.6 kHz, lower than a guitar wah, with some dry
-  bass under it. Position can be automated ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+- **Wah:** Position, Q, Q Follow, Lows and Mix, with a Bass or Guitar range. Bass sweeps 180 Hz to 1.6 kHz and
+  guitar 350 Hz to 2.2 kHz. Lows keeps the low E under the wah, and Q Follow thins the peak as the pedal goes toe
+  down, as an inductor wah does. Position can be automated ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0037](docs/adr/0037-wah-inductor-model-and-bass-range.md)).
 - **Freeze:** Level, Dry and Swell. It holds the last quarter-second you played and loops it, swelling in over Swell
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
@@ -83,7 +84,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 - **Delay:** Time (up to 1 s), Repeats and Mix. Each repeat is darker, and the tape wow, flutter and saturation
   round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Reverb:** Decay, Tone, Low Cut and Mix. The Low Cut on its input, about 190 Hz by default, keeps the reverb
+- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, with a network switch: Dense (the default, ADR 0032) or Classic, the original sound. The Low Cut on its input, about 190 Hz by default, keeps the reverb
   from muddying the bass ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
 ### Utility

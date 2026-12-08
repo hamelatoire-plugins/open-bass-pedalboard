@@ -180,6 +180,37 @@ impl Svf {
     }
 }
 
+/// A state-variable filter that returns its low-pass and band-pass outputs together, from one
+/// pass (ADR 0037). The band-pass has a peak gain of 1, as `Svf::bandpass`; the low-pass has a
+/// DC gain of 1 and peaks at the resonance Q.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Svf2 {
+    ic1: f32,
+    ic2: f32,
+}
+
+impl Svf2 {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `(low_pass, band_pass)` for a centre `freq` and resonance `q`.
+    #[inline]
+    pub fn tick(&mut self, x: f32, sample_rate: f32, freq: f32, q: f32) -> (f32, f32) {
+        let g = (std::f32::consts::PI * freq.clamp(10.0, sample_rate * 0.45) / sample_rate).tan();
+        let k = 1.0 / q.max(0.1);
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let v3 = x - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = flush(2.0 * v1 - self.ic1);
+        self.ic2 = flush(2.0 * v2 - self.ic2);
+        (v2, v1 * k)
+    }
+}
+
 /// A circular delay line with linear interpolation, sized once.
 pub struct DelayLine {
     buffer: Vec<f32>,
@@ -218,6 +249,21 @@ impl DelayLine {
         let frac = delay - whole as f32;
         let at = |n: usize| self.buffer[(self.write + len - n) % len];
         at(whole) * (1.0 - frac) + at(whole + 1) * frac
+    }
+
+    /// Like `read`, with 4-point Hermite interpolation: the top end stays steady as the delay moves (ADR 0038).
+    #[inline]
+    pub fn read_hermite(&self, delay: f32) -> f32 {
+        let len = self.buffer.len();
+        let delay = delay.clamp(2.0, self.max_delay() - 1.0);
+        let whole = delay as usize;
+        let t = delay - whole as f32;
+        let at = |n: usize| self.buffer[(self.write + len - n) % len];
+        let (xm1, x0, x1, x2) = (at(whole - 1), at(whole), at(whole + 1), at(whole + 2));
+        let c1 = 0.5 * (x1 - xm1);
+        let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
+        let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+        ((c3 * t + c2) * t + c1) * t + x0
     }
 }
 
