@@ -22,8 +22,6 @@ pub mod nam;
 pub mod resample;
 pub mod chain;
 pub mod effects;
-#[cfg(test)]
-mod phaser_research;
 pub mod pitch;
 pub mod layout;
 pub mod pages;
@@ -316,6 +314,35 @@ pub struct TunerParams {
     pub mute: BoolParam,
 }
 
+/// The phaser's stage character (ADR 0033): the JFET stage is the default. Its ids are saved
+/// in sessions, so add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaserCharacter {
+    #[id = "jfet"]
+    #[name = "JFET"]
+    Jfet,
+    #[id = "ideal"]
+    #[name = "Ideal"]
+    Ideal,
+}
+
+/// The phaser's controls: the flanger's shape plus the character (ADR 0033).
+#[derive(Params)]
+pub struct PhaserParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "character"]
+    pub character: EnumParam<PhaserCharacter>,
+}
+
 /// The synth's voices (ADR 0018). The variant ids are saved in sessions; add new ones at the
 /// end, in the same order as `effects::VOICES`.
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,7 +580,7 @@ pub struct BassPedalboardParams {
     #[nested(id_prefix = "gate", group = "Noise gate")]
     pub gate: GateParams,
     #[nested(id_prefix = "phaser", group = "Phaser")]
-    pub phaser: ModParams,
+    pub phaser: PhaserParams,
     #[nested(id_prefix = "flanger", group = "Flanger")]
     pub flanger: ModParams,
     #[nested(id_prefix = "trem", group = "Tremolo")]
@@ -722,7 +749,7 @@ impl Default for BassPedalboardParams {
                 threshold: db_param("Gate threshold", d.gate.threshold_db, -90.0, -20.0).with_step_size(1.0),
                 release: time_param("Gate release", d.gate.release_ms, 10.0, 500.0),
             },
-            phaser: ModParams {
+            phaser: PhaserParams {
                 on: BoolParam::new("Phaser", d.phaser.on),
                 rate: FloatParam::new("Phaser rate", d.phaser.rate_hz, FloatRange::Skewed { min: 0.05, max: 8.0, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
@@ -730,6 +757,7 @@ impl Default for BassPedalboardParams {
                 depth: percent("Phaser depth", d.phaser.depth),
                 feedback: percent("Phaser resonance", d.phaser.feedback),
                 mix: percent("Phaser mix", d.phaser.mix),
+                character: EnumParam::new("Phaser character", if d.phaser.jfet { PhaserCharacter::Jfet } else { PhaserCharacter::Ideal }),
             },
             flanger: ModParams {
                 on: BoolParam::new("Flanger", d.flanger.on),
@@ -937,6 +965,7 @@ impl BassPedalboardParams {
                 depth: self.phaser.depth.value(),
                 feedback: self.phaser.feedback.value(),
                 mix: self.phaser.mix.value(),
+                jfet: self.phaser.character.value() == PhaserCharacter::Jfet,
             },
             flanger: FlangerSettings {
                 on: self.flanger.on.value(),

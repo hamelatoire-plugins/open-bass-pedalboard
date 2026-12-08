@@ -144,7 +144,7 @@ impl Default for Settings {
             synth: SynthSettings { on: false, dry: 0.5, synth: 0.8, sens: 0.5, ctrl: 0.5, voice: 0 },
             fuzz: FuzzSettings { on: false, fuzz: 0.5, tone: 0.5, blend: 0.5, level_db: 0.0 },
             gate: GateSettings { on: false, threshold_db: -55.0, release_ms: 80.0 },
-            phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0 },
+            phaser: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.6, feedback: 0.4, mix: 1.0, jfet: true },
             flanger: FlangerSettings { on: false, rate_hz: 0.25, depth: 0.6, feedback: 0.5, mix: 0.6 },
             tremolo: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.6, square: false },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end.

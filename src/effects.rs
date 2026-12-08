@@ -520,9 +520,17 @@ pub struct PhaserSettings {
     pub depth: f32,
     pub feedback: f32,
     pub mix: f32,
+    /// The mild JFET stage (ADR 0033) rather than the ideal all-pass.
+    pub jfet: bool,
 }
 
 const PHASER_STAGES: usize = 4;
+/// The JFET stage: tanh drive and a small bias, so its distortion is mostly third harmonic at
+/// bass levels (ADR 0033 measured H2 about -25 dBc and H3 about -47 dBc at -12 dBFS).
+const PHASER_JFET_DRIVE: f32 = 2.0;
+const PHASER_JFET_BIAS: f32 = 0.1;
+/// The drive of the feedback path with the JFET stage.
+const PHASER_JFET_FB: f32 = 2.0;
 /// The phaser works above this; the lows pass under it untouched, so the bass stays solid.
 pub const PHASER_CROSSOVER_HZ: f32 = 120.0;
 pub const PHASER_MIN_HZ: f32 = 150.0;
@@ -532,10 +540,19 @@ pub fn phaser_hz(lfo: f32, depth: f32) -> f32 {
     PHASER_MIN_HZ * (1.0 + depth * 15.0).powf(lfo)
 }
 
+/// The JFET stage's saturation of a stage's input, normalised so its slope at zero is 1, so
+/// small signals pass as they do through the ideal stage. `tb` and `den` are `tanh(drive * bias)`
+/// and `drive * (1 - tb^2)`, worked out once per block.
+fn jfet_sat(u: f32, tb: f32, den: f32) -> f32 {
+    (
+        (PHASER_JFET_DRIVE * (u + PHASER_JFET_BIAS)).tanh() - tb
+    ) / den
+}
+
 pub struct Phaser {
     pub(crate) fade: Fade,
     sr: f32,
-    /// One-pole allpass states, per channel and stage.
+    /// Trapezoidal (TPT) integrator state of each one-pole all-pass, per channel and stage.
     state: [[f32; PHASER_STAGES]; MAX_CHANNELS],
     last: [f32; MAX_CHANNELS],
     /// A Linkwitz-Riley crossover: the two halves add back up flat.
@@ -555,7 +572,7 @@ impl Phaser {
             lows: [[Biquad::new(Coeffs::lowpass(sr, PHASER_CROSSOVER_HZ, 0.707)); 2]; MAX_CHANNELS],
             highs: [[Biquad::new(Coeffs::highpass(sr, PHASER_CROSSOVER_HZ, 0.707)); 2]; MAX_CHANNELS],
             phase: 0.0,
-            s: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.5, feedback: 0.3, mix: 1.0 },
+            s: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.5, feedback: 0.3, mix: 1.0, jfet: true },
         }
     }
 
@@ -574,22 +591,34 @@ impl Phaser {
             return;
         }
         advance(&mut self.phase, self.s.rate_hz, self.sr);
+        // The JFET's saturation constants, once per frame (they depend on nothing per sample).
+        let k_tb = (PHASER_JFET_DRIVE * PHASER_JFET_BIAS).tanh();
+        let k_den = PHASER_JFET_DRIVE * (1.0 - k_tb * k_tb);
+        let jfet = self.s.jfet;
         for (c, x) in frame[..n].iter_mut().enumerate() {
             // The right channel's sweep runs a quarter cycle ahead.
             let lfo = 0.5 + 0.5 * ((self.phase + 0.25 * c as f32) * TAU).sin();
             let hz = phaser_hz(lfo, self.s.depth).min(self.sr * 0.4);
-            let t = (PI * hz / self.sr).tan();
-            let a = (t - 1.0) / (t + 1.0);
+            let g = (PI * hz / self.sr).tan();
+            let gg = g / (1.0 + g);
             let first = self.lows[c][0].process(*x);
             let lows = self.lows[c][1].process(first);
             let first = self.highs[c][0].process(*x);
             let highs = self.highs[c][1].process(first);
-            let mut y = highs + self.last[c] * self.s.feedback.clamp(0.0, 0.9);
+            // With the JFET stage the feedback is saturated too, which keeps the resonance bounded
+            // (ADR 0033): a loud note in the loop would otherwise run the stages out of their
+            // linear range and the peak would climb.
+            let fb = if jfet { (PHASER_JFET_FB * self.last[c]).tanh() / PHASER_JFET_FB } else { self.last[c] };
+            let mut y = highs + fb * self.s.feedback.clamp(0.0, 0.9);
             for z in &mut self.state[c] {
-                // A first-order allpass: y = a*x + z; z = x - a*y.
-                let out = a * y + *z;
-                *z = flush(y - a * out);
-                y = out;
+                // A first-order all-pass as a trapezoidal integrator. Its response is the same
+                // as the bilinear all-pass y = a*x + z, and with the JFET stage the input to the
+                // integrator is saturated.
+                let input = if jfet { jfet_sat(y - *z, k_tb, k_den) } else { y - *z };
+                let v = gg * input;
+                let lp = v + *z;
+                *z = flush(lp + v);
+                y = flush(2.0 * lp - y);
             }
             self.last[c] = flush(y);
             let out = lows + highs * (1.0 - 0.5 * self.s.mix) + y * 0.5 * self.s.mix;
@@ -1225,15 +1254,83 @@ mod tests {
         assert!(level(1.0, 2_000.0) < 0.01, "{}", level(1.0, 2_000.0));
     }
 
+    /// The amplitude of a `hz` component in `out`, over the whole buffer.
+    fn tone(out: &[f32], hz: f32) -> f32 {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &y) in out.iter().enumerate() {
+            let ph = TAU as f64 * hz as f64 * i as f64 / SR as f64;
+            re += y as f64 * ph.cos();
+            im += y as f64 * ph.sin();
+        }
+        (2.0 * (re * re + im * im).sqrt() / out.len() as f64) as f32
+    }
+
+    /// The steady-state gain in dB at `hz` with the LFO held at its middle (rate 0).
+    fn phaser_gain_db(hz: f32, jfet: bool, depth: f32, amp: f32) -> f32 {
+        let mut ph = Phaser::new(SR);
+        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth, feedback: 0.0, mix: 1.0, jfet });
+        let out = run(38_400, |i| sine(i, hz, amp), |f| ph.process(f, 1));
+        20.0 * (tone(&out[14_400..], hz) / amp).max(1e-9).log10()
+    }
+
     #[test]
     fn phaser_leaves_the_low_end_alone() {
+        for jfet in [false, true] {
+            let mut ph = Phaser::new(SR);
+            ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet });
+            let out = run(48_000, |i| sine(i, 41.2, 0.3), |f| ph.process(f, 1));
+            let level: Vec<f32> = out[4_800..].chunks(4_800).map(rms).collect();
+            let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+            // A low E barely moves as the phaser sweeps.
+            assert!(hi < lo * 1.15, "jfet {jfet}: {lo} {hi}");
+        }
+    }
+
+    #[test]
+    fn ideal_phaser_notches_at_the_validated_frequencies() {
+        // At the LFO's middle, with Depth 0.5 and mix 1, the four stages notch at 187.6 and
+        // 1049.5 Hz (ADR 0033's measured positions; the ideal stage is the same all-pass).
+        for hz in [187.6, 1_049.5] {
+            let gain = phaser_gain_db(hz, false, 0.5, 0.1);
+            assert!(gain < -15.0, "{hz} Hz: {gain} dB");
+        }
+    }
+
+    #[test]
+    fn phaser_keeps_the_bass_fundamentals_with_either_stage() {
+        // The E and its octave pass at about unity (ADR 0033: within a couple of dB at every
+        // LFO position); the crossover at 120 Hz keeps the lows out of the sweep.
+        for jfet in [false, true] {
+            for hz in [41.2, 82.4] {
+                let gain = phaser_gain_db(hz, jfet, 0.5, 0.1);
+                assert!(gain.abs() < 2.0, "jfet {jfet} at {hz} Hz: {gain} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn jfet_stage_adds_mild_odd_harmonics_at_bass_levels() {
+        // A 165 Hz note at -12 dBFS. ADR 0033 measured H2 near -25 dBc and H3 near -47 dBc,
+        // where the ideal stage adds almost nothing.
+        let (amp, hz) = (0.25, 165.0);
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
-        let out = run(48_000, |i| sine(i, 41.2, 0.3), |f| ph.process(f, 1));
-        let level: Vec<f32> = out[4_800..].chunks(4_800).map(rms).collect();
-        let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
-        // A low E barely moves as the phaser sweeps.
-        assert!(hi < lo * 1.15, "{lo} {hi}");
+        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth: 0.5, feedback: 0.0, mix: 1.0, jfet: true });
+        let out = run(38_400, |i| sine(i, hz, amp), |f| ph.process(f, 1));
+        let body = &out[14_400..];
+        let fund = tone(body, hz);
+        let h2 = 20.0 * (tone(body, 2.0 * hz) / fund).log10();
+        let h3 = 20.0 * (tone(body, 3.0 * hz) / fund).log10();
+        assert!(h2 < -20.0, "H2 {h2} dBc");
+        assert!(h3 < -35.0, "H3 {h3} dBc");
+    }
+
+    #[test]
+    fn jfet_stage_stays_bounded_at_full_resonance() {
+        let mut ph = Phaser::new(SR);
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet: true });
+        let out = run(48_000, |i| sine(i, 165.0, 0.3), |f| ph.process(f, 1));
+        // Without the saturated feedback this peaked near 8 (a 0.3 note in, a 9 dB jump out).
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() < 1.5), "{}", out.iter().fold(0.0f32, |a, v| a.max(v.abs())));
     }
 
     #[test]
@@ -1251,7 +1348,7 @@ mod tests {
     #[test]
     fn phaser_and_flanger_change_the_sound_and_stay_bounded() {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet: false });
         let out = run(48_000, |i| sine(i, 440.0, 0.3), |f| ph.process(f, 1));
         let level: Vec<f32> = out.chunks(2_400).map(rms).collect();
         let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));

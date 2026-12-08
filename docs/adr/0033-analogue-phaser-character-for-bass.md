@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Analogue phaser character for bass
@@ -62,6 +62,28 @@ Parameter ids stay. New parameters are added beside the old ones, under a new `p
 
 ## Consequences
 
-- The prototypes stay under `#[cfg(test)]` in `src/phaser_research.rs` until the user approves a build. They are not wired into the plugin.
+- The prototypes were removed when the build was approved (`src/phaser_research.rs`); their checks are now tests in `effects.rs`.
 - Until a real-bass listen, the nonlinearity levels above are measured, not judged.
 - Notch placement against bass fundamentals: the first audible notch sits at 2.4 × the corner, above the split, so the lowest bass notes are never cancelled by the phaser. Notes in the 150 to 400 Hz range can be cancelled as a notch sweeps through them. That is inherent to a sweep and is shown in the table, not fixed here.
+
+## Built
+
+Accepted on the user's word that the researched sound becomes the default. What is in the plugin:
+
+- **Character control** (`phaser_character`, `PhaserCharacter`, ids `jfet` and `ideal`). `JFET` is the default: a mild stage with tanh drive 2 and bias 0.1 inside each of the four all-pass stages. `Ideal` is the all-pass the plugin had before. Click the phaser's screen title to switch. The ideal stage is the same first-order all-pass, written as a trapezoidal integrator, so its sound is unchanged apart from floating-point rounding.
+- **Four stages**, unchanged. Six stages, unequal spacing and oversampling are not built (the ADR's own skip list).
+- **Saturated feedback, JFET only.** Not in the decision list, but needed: with the saturating stage inside the 0.9 resonance loop, a 0.3 note at full depth peaked at 7.9 (the integrator lagged and the loop gain rose). The feedback path now goes through `tanh(2x)/2` with the JFET stage, and that peak is 0.66. The ideal stage's feedback is unchanged.
+- **Crossover (item 1): not built.** It is not a crossover defect. Measured at mix 100%, LFO 0.5, the dip between 90 and 160 Hz is the sweep's own notch skirt (the notch sits at 188 Hz), and it is the same with any split:
+
+  | Variant (4 stages, mix 1) | 90-160 Hz gain at LFO 0.5 | 41.2 Hz | 82.4 Hz |
+  |---|---|---|---|
+  | Split at 120 Hz (shipped before) | -8.8 to -1.4 dB | 0.0 dB | -0.8 dB |
+  | Split at 90 Hz | -11.7 to -2.7 dB | 0.0 dB | -1.5 dB |
+  | Split at 160 Hz | -4.6 to -0.6 dB | 0.0 dB | -0.3 dB |
+  | Split at 200 Hz | -2.3 to -0.3 dB | 0.0 dB | -0.1 dB |
+  | Lows through the same chain (phase-matched) | -12.5 to -3.7 dB | -0.6 dB | -2.7 dB, and a 63 Hz notch at LFO 0 |
+  | Whole band through the chain (no split) | -12.5 to -3.7 dB | -6.4 dB at LFO 0 | -7.5 dB at LFO 0 |
+
+  Moving the split only moves the dip (the worst dip near the corner is -11 to -12 dB for every corner tried). Phase-matching or removing the split puts a notch in the bass. The split stays at 120 Hz. The 4-stage claim that the low E and its octave stay within ±0.1 dB did not reproduce here: the measured values are up to 1.8 dB at 82.4 Hz, so the test asserts ±2 dB.
+- **Checks:** the prototype's checks are now in `effects.rs`: the ideal notches at 187.6 and 1049.5 Hz at LFO 0.5, the low end with either stage, the JFET's H2 and H3 at a 165 Hz note (asserted at H2 under -20 dBc and H3 under -35 dBc; measured -25 and -47), and bounded output at full resonance.
+- **Not heard yet.** Per the project's rule, a real-bass listen is still needed before the sound is called right. Listening renders from the scratchpad were not re-made.

@@ -10,7 +10,7 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
 };
-use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
+use crate::{BassPedalboardParams, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
@@ -942,7 +942,9 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.phaser.feedback, "RES", "Resonance: a sharper, more vocal sweep", 0.0),
             Knob::new(&p.phaser.mix, "MIX", "How deep the notches are", 0.0),
         ]);
-        sweep_display(ui, display, PHASER, p.phaser.on.value(), p.phaser.rate.value(), p.phaser.depth.value(), &p.phaser.rate.to_string());
+        let jfet = p.phaser.character.value() == PhaserCharacter::Jfet;
+        sweep_display(ui, display, PHASER, p.phaser.on.value(), p.phaser.rate.value(), p.phaser.depth.value(), &p.phaser.rate.to_string(), if jfet { "SWEEP · JFET" } else { "SWEEP · IDEAL" });
+        phaser_character(ui, setter, display, p);
         }
         Kind::Flanger => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "FLANGER", color: FLANGER, on: &p.flanger.on, hover: "A jet-like flanger. The lows stay out of it" });
@@ -952,7 +954,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.flanger.feedback, "REGEN", "Feedback: from subtle to metallic", 0.0),
             Knob::new(&p.flanger.mix, "MIX", "The level of the flanged copy", 0.0),
         ]);
-        sweep_display(ui, display, FLANGER, p.flanger.on.value(), p.flanger.rate.value(), p.flanger.depth.value(), &p.flanger.rate.to_string());
+        sweep_display(ui, display, FLANGER, p.flanger.on.value(), p.flanger.rate.value(), p.flanger.depth.value(), &p.flanger.rate.to_string(), "SWEEP");
         }
         Kind::Tremolo => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "TREMOLO", color: TREMOLO, on: &p.tremolo.on, hover: "The volume pulses up and down" });
@@ -1703,6 +1705,18 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
     }
 }
 
+/// The phaser's stage, JFET or Ideal (ADR 0033): click the screen's title to switch.
+fn phaser_character(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
+    let jfet = p.phaser.character.value() == PhaserCharacter::Jfet;
+    let hit = Rect::from_min_size(rect.left_top(), Vec2::new(130.0, 22.0));
+    let response = ui
+        .interact(hit, ui.scope_id().with("phaser_character"), Sense::click())
+        .on_hover_text("The stage: JFET adds a mild grit with little low-end change; Ideal is the clean all-pass");
+    if response.clicked() {
+        set(setter, &p.phaser.character, if jfet { PhaserCharacter::Ideal } else { PhaserCharacter::Jfet });
+    }
+}
+
 /// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
 /// engine uses: one cycle of a sine, held and rounded to the bit depth.
 fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
@@ -1772,9 +1786,9 @@ fn gate_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Sh
 }
 
 /// A modulation effect's sweep, with a dot moving at its Rate on the editor's clock.
-fn sweep_display(ui: &egui::Ui, rect: Rect, color: Color32, on: bool, rate: f32, depth: f32, rate_text: &str) {
+fn sweep_display(ui: &egui::Ui, rect: Rect, color: Color32, on: bool, rate: f32, depth: f32, rate_text: &str, title: &str) {
     let (painter, color) = screen(ui, rect, color, on);
-    caption(&painter, rect, "SWEEP");
+    caption(&painter, rect, title);
     value_text(&painter, rect, rate_text.to_owned(), color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 8.0));
     let depth = depth.max(0.02);

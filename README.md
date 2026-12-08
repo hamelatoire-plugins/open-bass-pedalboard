@@ -73,7 +73,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 - **Chorus:** E.Level, Low Filter, Rate and Depth. Low Filter sets how much low end goes into the chorus, so the
   bass stays tight. The wet signal has a bucket-brigade roll-off ([ADR 0017](docs/adr/0017-chorus-low-filter.md),
   [ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Phaser:** Rate, Depth, Res and Mix. Everything under 120 Hz passes untouched
+- **Phaser:** Rate, Depth, Res, Mix and Character (a mild JFET stage, the default, or the ideal all-pass). Everything under 120 Hz passes untouched
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 - **Flanger:** Rate, Depth, Regen and Mix. The flanged copy is high-passed at 150 Hz, so the lows stay out of it
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
