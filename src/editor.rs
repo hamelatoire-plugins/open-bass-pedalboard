@@ -1712,7 +1712,13 @@ const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#",
 
 /// The nearest note to `hz` (A4 = 440 Hz), its octave, and how far off it is in cents.
 fn note_of(hz: f32) -> (&'static str, i32, f32) {
-    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+    note_at(hz, 440.0)
+}
+
+/// The note nearest `hz` against an A4 of `reference` Hz, its octave, and how far off it is in
+/// cents.
+fn note_at(hz: f32, reference: f32) -> (&'static str, i32, f32) {
+    let midi = 69.0 + 12.0 * (hz / reference).log2();
     let nearest = midi.round();
     let n = nearest as i32;
     (NOTE_NAMES[n.rem_euclid(12) as usize], n.div_euclid(12) - 1, (midi - nearest) * 100.0)
@@ -1741,17 +1747,30 @@ fn input_tuner(ui: &mut egui::Ui, setter: &ParamSetter, top: f32, column: Rect, 
     let painter = ui.painter_at(screen_rect);
     painter.rect_filled(screen_rect, 6.0, SCREEN);
     let hz = if on { shared.tuner_hz.load(Ordering::Relaxed) } else { 0.0 };
+    let fit_hz = if on { shared.tuner_fit_hz.load(Ordering::Relaxed) } else { 0.0 };
+    let reference = shared.tuner_reference_hz.load(Ordering::Relaxed).max(1.0);
     if hz > 0.0 {
-        let (name, octave, cents) = note_of(hz);
-        let color = if cents.abs() < 3.0 { LEVEL } else if cents.abs() < 15.0 { WARM } else { HOT };
+        // The needle is the fast reading (ADR 0026). The number is the stretch fit's, once the
+        // note has held for 0.4 s (ADR 0049); until then it shows a dash.
+        let needle = note_at(hz, reference);
+        let needle_cents = needle.2;
+        let fit = (fit_hz > 0.0).then(|| note_at(fit_hz, reference));
+        let (name, octave) = fit.map_or((needle.0, needle.1), |(n, o, _)| (n, o));
+        let shown = fit.map_or(needle_cents, |(_, _, c)| c);
+        let color = tune_color(shown);
         painter.text(Pos2::new(screen_rect.center().x - 4.0, screen_rect.top() + 17.0), Align2::CENTER_CENTER, name, FontId::proportional(22.0), color);
         painter.text(Pos2::new(screen_rect.center().x + 12.0, screen_rect.top() + 21.0), Align2::LEFT_CENTER, octave.to_string(), FontId::proportional(10.0), LABEL);
-        // A needle for -50 to +50 cents.
+        let (text, text_color) = match fit {
+            Some((_, _, c)) => (format!("{c:+.1} c"), color),
+            None => ("-- c".to_owned(), LABEL),
+        };
+        painter.text(Pos2::new(screen_rect.right() - 6.0, screen_rect.top() + 7.0), Align2::RIGHT_CENTER, text, FontId::proportional(10.0), text_color);
+        // A needle for -50 to +50 cents, from the fast reading.
         let bar = Rect::from_min_max(Pos2::new(screen_rect.left() + 6.0, screen_rect.bottom() - 9.0), Pos2::new(screen_rect.right() - 6.0, screen_rect.bottom() - 5.0));
         painter.rect_filled(bar, 2.0, Color32::from_gray(30));
         painter.line_segment([Pos2::new(bar.center().x, bar.top() - 2.0), Pos2::new(bar.center().x, bar.bottom() + 1.0)], Stroke::new(1.0, DIM));
-        let x = bar.center().x + (cents / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
-        painter.line_segment([Pos2::new(x, bar.top() - 3.0), Pos2::new(x, bar.bottom() + 2.0)], Stroke::new(3.0, color));
+        let x = bar.center().x + (needle_cents / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
+        painter.line_segment([Pos2::new(x, bar.top() - 3.0), Pos2::new(x, bar.bottom() + 2.0)], Stroke::new(3.0, tune_color(needle_cents)));
     } else {
         painter.text(screen_rect.center(), Align2::CENTER_CENTER, if on { "play a note" } else { "TUNER" }, FontId::proportional(10.0), DIM);
     }
@@ -1774,7 +1793,31 @@ fn input_tuner(ui: &mut egui::Ui, setter: &ParamSetter, top: f32, column: Rect, 
     {
         set(setter, &p.tuner.mute, !mute);
     }
-    switch.bottom() - top
+    // The A4 reference (ADR 0049), 430 to 450 Hz.
+    let reference_row = Rect::from_min_size(Pos2::new(screen_rect.left(), switch.bottom() + 3.0), Vec2::new(screen_rect.width(), 16.0));
+    let mut a4 = p.tuner.reference.value();
+    let changed = ui
+        .put(
+            reference_row,
+            egui::DragValue::new(&mut a4).range(430.0..=450.0).speed(0.1).fixed_decimals(1).suffix(" Hz"),
+        )
+        .on_hover_text("The A4 the tuner measures against: 440 Hz by default. Drag to change it")
+        .changed();
+    if changed {
+        set(setter, &p.tuner.reference, a4);
+    }
+    reference_row.bottom() - top
+}
+
+/// The tuner's colour bands (ADR 0049): green within half a cent, amber within 5 cents, red past.
+fn tune_color(cents: f32) -> Color32 {
+    if cents.abs() <= 0.5 {
+        LEVEL
+    } else if cents.abs() <= 5.0 {
+        WARM
+    } else {
+        HOT
+    }
 }
 
 

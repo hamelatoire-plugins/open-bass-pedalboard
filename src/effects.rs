@@ -8,6 +8,7 @@ use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
 use crate::pedals::{Frame, MAX_CHANNELS};
+use crate::stretch_fit::StretchFit;
 use nice_plug::prelude::Enum;
 use std::f32::consts::{PI, TAU};
 
@@ -27,24 +28,56 @@ pub struct TunerSettings {
     pub on: bool,
     /// Silence the output while the tuner is on, as a tuner pedal does.
     pub mute: bool,
+    /// The A4 the readout is measured against, in Hz (ADR 0049): 430 to 450, 440 by default.
+    pub reference_hz: f32,
 }
+
+/// Analyses in a row on one note before the stretch fit runs: 0.4 s at 60 analyses a second.
+const FIT_AFTER: usize = 24;
+/// Then the stretch fit runs every this many analyses: twice a second.
+const FIT_EVERY: usize = 30;
 
 pub struct Tuner {
     pub(crate) fade: Fade,
+    /// The fast needle (ADR 0026), from `analyzer.rs` and `pitch.rs`, unchanged.
     analyzer: Analyzer,
+    /// The stretch fit's cents readout (ADR 0049), beside the needle.
+    fit: StretchFit,
     mute: bool,
     on: bool,
+    reference_hz: f32,
+    /// Analyses in a row that read the same note, and that note's last reading (0 for none).
+    steady: usize,
+    last_hz: f32,
+    /// The stretch fit's note in Hz, or 0 before the lock or with none.
+    fit_hz: f32,
 }
 
 impl Tuner {
     pub fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), analyzer: Analyzer::new(sr), mute: true, on: false }
+        Self {
+            fade: Fade::new(false, sr),
+            analyzer: Analyzer::new(sr),
+            fit: StretchFit::new(sr),
+            mute: true,
+            on: false,
+            reference_hz: 440.0,
+            steady: 0,
+            last_hz: 0.0,
+            fit_hz: 0.0,
+        }
     }
 
     pub fn set(&mut self, s: &TunerSettings) {
         self.fade.set(s.on);
+        if s.on != self.on {
+            // A change of state starts the readout afresh, so no window from before is used.
+            self.clear_fit();
+            self.fit.reset();
+        }
         self.mute = s.mute;
         self.on = s.on;
+        self.reference_hz = s.reference_hz;
     }
 
     /// The note being played, in Hz, or 0 with no clear note or the tuner off.
@@ -56,13 +89,32 @@ impl Tuner {
         }
     }
 
+    /// The stretch fit's note in Hz, or 0 until a note has been steady for 0.4 s, or with the
+    /// tuner off.
+    pub fn fit_hz(&self) -> f32 {
+        if self.on {
+            self.fit_hz
+        } else {
+            0.0
+        }
+    }
+
+    /// The A4 the readout is measured against, in Hz.
+    pub fn reference_hz(&self) -> f32 {
+        self.reference_hz
+    }
+
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
         if fade == 0.0 {
             return;
         }
         // It listens to what comes into it, and passes it on unless muted.
-        self.analyzer.push(mono(frame, n));
+        let x = mono(frame, n);
+        self.fit.push(x);
+        if self.analyzer.push(x) {
+            self.after_analysis();
+        }
         if self.mute {
             for x in &mut frame[..n] {
                 *x -= *x * fade;
@@ -70,8 +122,33 @@ impl Tuner {
         }
     }
 
+    /// Runs after each fast analysis: counts how long the note has held, and once it has held
+    /// for a full window, runs the stretch fit now and then.
+    fn after_analysis(&mut self) {
+        let Some(hz) = self.analyzer.freq() else {
+            self.clear_fit();
+            return;
+        };
+        let same = self.last_hz > 0.0 && (hz / self.last_hz).log2().abs() < 1.0 / 12.0;
+        self.steady = if same { self.steady + 1 } else { 1 };
+        self.last_hz = hz;
+        if self.steady < FIT_AFTER {
+            self.fit_hz = 0.0;
+        } else if (self.steady - FIT_AFTER) % FIT_EVERY == 0 {
+            self.fit_hz = self.fit.estimate(hz).unwrap_or(0.0);
+        }
+    }
+
+    fn clear_fit(&mut self) {
+        self.steady = 0;
+        self.last_hz = 0.0;
+        self.fit_hz = 0.0;
+    }
+
     pub fn reset(&mut self) {
         self.analyzer.reset();
+        self.fit.reset();
+        self.clear_fit();
     }
 }
 
@@ -1876,11 +1953,11 @@ mod tests {
     #[test]
     fn tuner_finds_a_low_e_and_mutes() {
         let mut t = Tuner::new(SR);
-        t.set(&TunerSettings { on: true, mute: true });
+        t.set(&TunerSettings { on: true, mute: true, reference_hz: 440.0 });
         let out = run(48_000, |i| sine(i, 41.2, 0.3) + sine(i, 82.4, 0.15), |f| t.process(f, 1));
         assert!((t.freq() - 41.2).abs() < 0.3, "{}", t.freq());
         assert!(rms(&out[24_000..]) < 1e-6);
-        t.set(&TunerSettings { on: true, mute: false });
+        t.set(&TunerSettings { on: true, mute: false, reference_hz: 440.0 });
         let out = run(4_800, |i| sine(i, 41.2, 0.3), |f| t.process(f, 1));
         assert!(rms(&out) > 0.15);
     }
