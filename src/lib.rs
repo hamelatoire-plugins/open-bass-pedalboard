@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
-#[cfg(test)]
 pub mod amp;
 pub mod analogue;
 pub mod analyzer;
@@ -15,16 +14,13 @@ pub mod ir;
 pub mod loading;
 pub mod nam;
 pub mod resample;
-#[cfg(test)]
 pub mod chain;
 pub mod effects;
 pub mod pitch;
 // The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
 pub mod stretch_fit;
-#[cfg(test)]
 pub mod layout;
 pub mod pages;
-#[cfg(test)]
 pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
