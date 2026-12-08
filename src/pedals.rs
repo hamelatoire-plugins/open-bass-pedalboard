@@ -1587,35 +1587,102 @@ mod tests {
         assert!((hz - 220.0).abs() < 8.0 && level > 0.02, "+1: {hz} Hz, {level}");
     }
 
-    /// Runs the octaver's sub, sub2 and up over a fixed signal with the given tracking, and
-    /// hashes every output sample's bits.
-    fn octaver_hash(tracked: bool) -> u64 {
-        let mut s = Settings::default();
-        s.oct = OctSettings { on: true, sub: 0.7, dry: 1.0, up: 0.3, sub2: 0.4, tracked };
-        let mut board = Board::new(SR);
-        board.set_block(&s);
+    /// The octaver as it was before ADR 0030, kept here so the classic mode can be checked
+    /// against the code it replaced, on whatever platform the test runs.
+    #[derive(Clone, Copy)]
+    struct OldChannel {
+        pre: [Biquad; 2],
+        level: Biquad,
+        post: Biquad,
+        post2: Biquad,
+        up_pre: Biquad,
+        up_post: Biquad,
+        positive: bool,
+        flip: bool,
+        flip2: bool,
+        floor: f32,
+    }
+
+    struct OldOctave {
+        fade: Fade,
+        channels: [OldChannel; MAX_CHANNELS],
+        sub: f32,
+        dry: f32,
+        up: f32,
+        sub2: f32,
+    }
+
+    impl OldOctave {
+        fn new(sr: f32, s: &OctSettings) -> Self {
+            let pre = Biquad::new(Coeffs::lowpass(sr, 260.0, 0.707));
+            let channel = OldChannel {
+                pre: [pre, pre],
+                level: Biquad::new(Coeffs::lowpass(sr, 60.0, 0.707)),
+                post: Biquad::new(Coeffs::lowpass(sr, 140.0, 0.707)),
+                post2: Biquad::new(Coeffs::lowpass(sr, 90.0, 0.707)),
+                up_pre: Biquad::new(Coeffs::lowpass(sr, 1_500.0, 0.707)),
+                up_post: Biquad::new(Coeffs::highpass(sr, 50.0, 0.707)),
+                positive: false,
+                flip: false,
+                flip2: false,
+                floor: 0.0,
+            };
+            let mut fade = Fade::new(false, sr);
+            fade.set(s.on);
+            Self { fade, channels: [channel; MAX_CHANNELS], sub: s.sub, dry: s.dry, up: s.up, sub2: s.sub2 }
+        }
+
+        fn process(&mut self, frame: &mut Frame) {
+            let fade = self.fade.next();
+            if fade == 0.0 {
+                return;
+            }
+            for (x, c) in frame.iter_mut().zip(&mut self.channels) {
+                let first = c.pre[0].process(*x);
+                let low = c.pre[1].process(first);
+                c.floor = flush(c.floor * 0.9995).max(low.abs() * 0.05);
+                let h = c.floor + 1e-5;
+                if !c.positive && low > h {
+                    c.positive = true;
+                    c.flip = !c.flip;
+                    if c.flip {
+                        c.flip2 = !c.flip2;
+                    }
+                } else if c.positive && low < -h {
+                    c.positive = false;
+                }
+                let level = c.level.process(low.abs()) * 2.2;
+                let square = if c.flip { 1.0 } else { -1.0 };
+                let sub = c.post.process(square * level) * self.sub * 2.0;
+                let square2 = if c.flip2 { 1.0 } else { -1.0 };
+                let sub2 = c.post2.process(square2 * level) * self.sub2 * 2.0;
+                let up = c.up_post.process(c.up_pre.process(*x).abs()) * self.up * 2.0;
+                let wet = *x * self.dry + sub + sub2 + up;
+                *x += (wet - *x) * fade;
+            }
+        }
+    }
+
+    /// The classic mode is the old octaver, sample for sample and bit for bit, on this platform.
+    #[test]
+    fn classic_octaver_is_bit_exact_with_the_flip_before_tracking() {
+        let settings = OctSettings { on: true, sub: 0.7, dry: 1.0, up: 0.3, sub2: 0.4, tracked: false };
+        let mut new = Octaver::new(SR);
+        new.set(&settings);
+        let mut old = OldOctave::new(SR, &settings);
         let mut rng = 1u32;
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for i in 0..96_000 {
             rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let noise = ((rng >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.02;
             let t = i as f32 / SR;
             let env = if (i / 24_000) % 2 == 0 { 1.0 } else { 0.5 };
             let x = env * 0.3 * ((TAU * 41.2 * t).sin() + 0.5 * (TAU * 82.4 * t).sin() + 0.25 * (TAU * 61.7 * t).sin()) + noise;
-            let mut f = [x, x * 0.5];
-            board.process(&mut f);
-            for v in f {
-                hash ^= v.to_bits() as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+            let mut a = [x, x * 0.5];
+            let mut b = a;
+            new.process(&mut a, MAX_CHANNELS);
+            old.process(&mut b);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "sample {i}");
         }
-        hash
-    }
-
-    /// The classic flip is bit-exact with the octaver before ADR 0030 (hash taken from that code).
-    #[test]
-    fn classic_octaver_is_bit_exact_with_the_flip_before_tracking() {
-        assert_eq!(octaver_hash(false), 0x8c05_38f7_0e31_d6fa);
     }
 
     /// Rising-crossing frequencies of a signal, in Hz, for the cycles after `from` seconds.
