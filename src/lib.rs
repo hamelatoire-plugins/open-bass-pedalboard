@@ -36,6 +36,8 @@ pub mod pages;
 mod split_research;
 pub mod dsp;
 pub mod pedals;
+#[cfg(test)]
+mod nam_research;
 pub mod preset_menu;
 pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
