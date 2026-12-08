@@ -1,10 +1,25 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A wah that sounds like a wah pedal, with a bass range and a low end kept
 
-**Proposed, not built.** The wah in `src/effects.rs` (`Wah`, ADR 0018) stays as it is until this is approved. The measurements and the prototype behind them are in `src/wah_research.rs`, which is test-only and not part of the plugin.
+**Accepted and built.** `Wah` in `src/effects.rs` (ADR 0018) now runs the inductor-style model below. The prototype `src/wah_research.rs` has been removed; its useful tests are now in `effects.rs`.
+
+## What was built
+
+- **Range** (`wah_range`, new enum Bass / Guitar, default Bass): Bass is 180 Hz to 1.6 kHz, Guitar 350 Hz to 2.2 kHz. Shown as a BASS / GUITAR switch under the wah.
+- **Lows** (`wah_lows`, new, 0 to 1, default 0.5): the low-pass share of the wet signal. The low-pass is scaled by 1/√Q, as in the prototype.
+- **Q Follow** (`wah_q_follow`, new, 0 to 1, default 1.0): Q falls as Q ~ f^-0.3 at full, so the peak thins toward the toe.
+- The band-pass and low-pass come from one trapezoidal filter, `dsp::Svf2`, with the band-pass at a peak gain of 1.
+- Position, Q and Mix keep their ids. **The Q default is now 0.25** (base Q 4.0, which is the Q the model was tuned at; it was 0.4, Q 5.2).
+- Gain is not compensated across the sweep. The peak falls with Q Follow, and the output is left to Output's auto gain (ADR 0022).
+
+**Changed defaults:** the researched sound is the default, as the user asked. A session saved before this change loads with the new sound, not the old one: a missing `wah_lows` or `wah_q_follow` takes its default. The ADR's earlier proposal (defaults at the old sound) is not followed.
+
+**Not built, as the ADR says:** saturation on the resonant peak (option 4), and a pot-taper curve. Both wait for a real pedal measurement.
+
+**Still open:** the measurements of a real pedal (see Open questions) were not made, so the direction and size of Q Follow are the model's, not measured. The sources marked **unread** are still unread. The renders were not listened to on a real bass.
 
 ## Context
 
@@ -92,7 +107,7 @@ Before building: measure a real Cry Baby or Vox at the three positions, with a l
 ## Consequences
 
 - The wah's Position, Q and Mix keep their ids. The new controls are new parameters, saved with the session and reset to a bit-exact current sound. Mix and Q behave as now.
-- Sessions saved before this change load with `wah_lows` 0 and `wah_q_follow` 0, and the range at bass. Nothing they do changes.
+- Sessions saved before this change load with the new defaults (`wah_lows` 0.5, `wah_q_follow` 1.0, range Bass, Q 0.25), so their wah sounds like the new model, not the old one. This was chosen over keeping the old sound.
 - The prototype and its measurements stay as test-only code. Building the model means moving `Svf3` into `src/dsp.rs` next to `Svf`.
 
 ## Open questions
