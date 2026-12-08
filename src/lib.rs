@@ -16,6 +16,9 @@ pub mod convolver;
 pub mod engine;
 pub mod ir;
 pub mod loading;
+/// Research prototypes for the flanger (ADR 0038): test-only, not part of the plugin.
+#[cfg(test)]
+mod flanger_research;
 pub mod nam;
 pub mod resample;
 pub mod chain;
