@@ -10,6 +10,8 @@ pub mod analyzer;
 pub mod auto_gain;
 pub mod convolver;
 pub mod engine;
+#[cfg(test)]
+mod gate_lab;
 pub mod ir;
 pub mod loading;
 pub mod nam;
@@ -116,7 +118,7 @@ fn time_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_value_to_string(Arc::new(|v| if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") }))
 }
 
-/// A graphic EQ slider: ±15 dB in half-dB steps.
+/// A graphic EQ slider: Â±15 dB in half-dB steps.
 fn eq_param(name: &str, default: f32) -> FloatParam {
     db_param(name, default, -EQ_RANGE_DB, EQ_RANGE_DB).with_step_size(0.5)
 }
