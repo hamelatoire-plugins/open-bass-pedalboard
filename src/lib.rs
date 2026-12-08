@@ -27,6 +27,8 @@ pub mod user_presets;
 pub mod crusher;
 #[cfg(test)]
 mod compressor_research;
+#[cfg(test)]
+mod envelope_research;
 pub mod filter;
 pub mod quantize;
 
