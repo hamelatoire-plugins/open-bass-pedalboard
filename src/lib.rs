@@ -16,6 +16,8 @@ pub mod ir;
 pub mod loading;
 pub mod nam;
 pub mod resample;
+#[cfg(test)]
+mod tremolo_research;
 pub mod chain;
 pub mod effects;
 #[cfg(test)]
