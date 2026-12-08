@@ -15,7 +15,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 ## Where things are
 
 - `src/dsp.rs`: biquads, the state-variable filter, the delay line and the footswitch fade.
-- `src/chain.rs`: which effect is in each slot, and which path (A or B) it's on, saved with the session as one atomic word (ADR 0013, ADR 0018, ADR 0019). `Pedal`'s numbers are saved: never renumber them, add new effects at the end. `Split` (17) and `Merge` (18) are the last two.
+- `src/chain.rs`: which effect is in each slot, and which path (A or B) it's on, saved with the session as one atomic word (ADR 0013, ADR 0018, ADR 0019). `Pedal`'s numbers are saved: never renumber them, add new effects at the end. `Split` is 17, `Merge` 18, `Nam` 19 and `Cab` 20.
 - `src/user_presets.rs`: copied unchanged from Open Lo-fi (its ADR 0016): the preset files, with save, load, delete and the folder. Don't edit it here. `src/preset_menu.rs`: the header's preset menu and the board in a preset (ADR 0020). Presets leave out Input and Output (`KEPT`).
 - `src/layout.rs`: each pedal's saved width and how a row shares its room (ADR 0014). The editor only.
 - `src/effects.rs`: the ten effects added in ADR 0018. `src/pitch.rs` and `src/analyzer.rs`: the tuner's pitch detection, copied unchanged from Open Guitar Tuner; a fix goes there too.
