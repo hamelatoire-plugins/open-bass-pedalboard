@@ -3,6 +3,7 @@
 
 use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
+use crate::analogue::{ln_cosh, tape_saturate, Adaa, TapeWobble, BBD_TONE_HZ};
 use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
@@ -237,9 +238,17 @@ pub fn drive_gain(drive: f32) -> f32 {
     60f32.powf(drive)
 }
 
+/// The bias in the overdrive's clipper: it makes the curve lopsided, so it adds even harmonics.
+pub const DRIVE_BIAS: f32 = 0.15;
+
 /// The overdrive's clipper: a slightly biased `tanh`, so it adds even harmonics.
 pub fn drive_curve(x: f32) -> f32 {
-    (x + 0.15).tanh() - 0.15f32.tanh()
+    (x + DRIVE_BIAS).tanh() - DRIVE_BIAS.tanh()
+}
+
+/// An antiderivative of `drive_curve` that is 0 at 0, for anti-aliasing (ADR 0025).
+pub fn drive_antiderivative(x: f32) -> f32 {
+    ln_cosh(x + DRIVE_BIAS) - ln_cosh(DRIVE_BIAS) - x * DRIVE_BIAS.tanh()
 }
 
 /// The highest cutoff the envelope filter reaches, in Hz (ADR 0015).
@@ -390,6 +399,8 @@ struct DriveChannel {
     pre: Biquad,
     cab: Biquad,
     tone: [Biquad; 4],
+    /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
+    adaa: Adaa,
 }
 
 struct Overdrive {
@@ -406,6 +417,7 @@ impl Overdrive {
             pre: Biquad::new(Coeffs::highpass(sr, 30.0, 0.707)),
             cab: Biquad::new(Coeffs::lowpass(sr, DRIVE_CAB_HZ, 0.707)),
             tone: [Biquad::new(Coeffs::PASS); 4],
+            adaa: Adaa::default(),
         };
         Self { fade: Fade::new(false, sr), channels: [c; MAX_CHANNELS], gain: 4.0, blend: 0.0, level: 1.0 }
     }
@@ -430,7 +442,8 @@ impl Overdrive {
         }
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             // The bias in the curve leaves DC; the high-pass removes it.
-            let hot = c.cab.process(c.pre.process(drive_curve(*x * self.gain)));
+            let clipped = c.adaa.process(*x * self.gain, drive_curve, drive_antiderivative);
+            let hot = c.cab.process(c.pre.process(clipped));
             let toned = c.tone.iter_mut().fold(hot, |v, b| b.process(v));
             let wet = toned * self.level + *x * self.blend;
             *x += (wet - *x) * fade;
@@ -441,6 +454,7 @@ impl Overdrive {
         for c in &mut self.channels {
             c.pre.reset();
             c.cab.reset();
+            c.adaa.reset();
             for b in &mut c.tone {
                 b.reset();
             }
@@ -534,6 +548,8 @@ struct Chorus {
     lines: [DelayLine; MAX_CHANNELS],
     /// Keeps the low end out of the chorus, so bass stays solid and mono.
     highpass: [Biquad; MAX_CHANNELS],
+    /// The bucket brigade's tone: the wet signal's top end rolls off (ADR 0025).
+    bbd_tone: [Biquad; MAX_CHANNELS],
     phase: f32,
     rate_hz: f32,
     depth_ms: f32,
@@ -547,11 +563,13 @@ impl Chorus {
     fn new(sr: f32) -> Self {
         let len = (0.04 * sr) as usize + 4;
         let hp = Biquad::new(Coeffs::highpass(sr, 180.0, 0.707));
+        let tone = Biquad::new(Coeffs::lowpass(sr, BBD_TONE_HZ, 0.707));
         Self {
             fade: Fade::new(false, sr),
             sr,
             lines: std::array::from_fn(|_| DelayLine::new(len)),
             highpass: [hp; MAX_CHANNELS],
+            bbd_tone: [tone; MAX_CHANNELS],
             phase: 0.0,
             rate_hz: 0.8,
             depth_ms: 3.0,
@@ -581,7 +599,7 @@ impl Chorus {
             let delay_ms = CHORUS_CENTRE_MS + self.depth_ms * (phase * TAU).sin();
             let line = &mut self.lines[c];
             line.push(*x);
-            let wet = self.highpass[c].process(line.read(delay_ms * 0.001 * self.sr));
+            let wet = self.bbd_tone[c].process(self.highpass[c].process(line.read(delay_ms * 0.001 * self.sr)));
             let out = *x + wet * self.mix;
             *x += (out - *x) * fade;
         }
@@ -591,7 +609,7 @@ impl Chorus {
         for l in &mut self.lines {
             l.reset();
         }
-        for h in &mut self.highpass {
+        for h in self.highpass.iter_mut().chain(&mut self.bbd_tone) {
             h.reset();
         }
     }
@@ -605,6 +623,8 @@ struct Delay {
     lines: [DelayLine; MAX_CHANNELS],
     /// Darkens each repeat.
     damping: [Biquad; MAX_CHANNELS],
+    /// The tape transport's wow and flutter on the delay time (ADR 0025).
+    wobble: TapeWobble,
     /// The delay in samples, gliding to its target so turning Time doesn't click.
     current: f32,
     target: f32,
@@ -623,6 +643,7 @@ impl Delay {
             sr,
             lines: std::array::from_fn(|_| DelayLine::new((MAX_DELAY_MS * 0.001 * sr) as usize + 4)),
             damping: [damp; MAX_CHANNELS],
+            wobble: TapeWobble::default(),
             current: 0.38 * sr,
             target: 0.38 * sr,
             glide: one_pole(sr, 0.05),
@@ -644,10 +665,13 @@ impl Delay {
             return;
         }
         self.current += (self.target - self.current) * self.glide;
+        // The transport wobbles once per sample, for both channels.
+        let delay = self.current * (1.0 + self.wobble.next(self.sr));
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let line = &mut self.lines[c];
-            let echo = line.read(self.current);
-            line.push(*x + self.damping[c].process(echo) * self.feedback);
+            let echo = line.read(delay);
+            // The tape loop rounds off the loud repeats; quiet ones pass at unity.
+            line.push(*x + tape_saturate(self.damping[c].process(echo) * self.feedback));
             let out = *x + echo * self.mix;
             *x += (out - *x) * fade;
         }
@@ -660,6 +684,7 @@ impl Delay {
         for d in &mut self.damping {
             d.reset();
         }
+        self.wobble.reset();
     }
 }
 
@@ -1604,7 +1629,183 @@ mod tests {
             out.push(x[0]);
         }
         let echo = out.iter().enumerate().skip(1).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
-        assert!((echo as i32 - 4_800).abs() <= 2, "{echo}");
+        // The tape wobble moves the time by up to 0.18 % (about 9 samples here, ADR 0025).
+        assert!((echo as i32 - 4_800).abs() <= 10, "{echo}");
+    }
+
+    #[test]
+    fn chorus_wet_signal_rolls_off_the_top_like_a_bucket_brigade() {
+        let mut ch = Chorus::new(SR);
+        ch.set(&ChorusSettings { on: true, rate_hz: 0.8, depth: 0.5, mix: 1.0, low_filter: 1.0 });
+        // The chorus's wet signal is the output minus the dry input.
+        let wet_level = |ch: &mut Chorus, hz: f32| {
+            ch.reset();
+            let wet: Vec<f32> = (0..48_000)
+                .map(|i| {
+                    let x = 0.3 * (TAU * hz * i as f32 / SR).sin();
+                    let mut f = [x, 0.0];
+                    ch.process(&mut f, 1);
+                    f[0] - x
+                })
+                .collect();
+            rms(&wet[24_000..])
+        };
+        let low = wet_level(&mut ch, 500.0);
+        let top = wet_level(&mut ch, 10_000.0);
+        let db = 20.0 * (top / low).log10();
+        eprintln!("chorus wet: 10 kHz is {db:.1} dB against 500 Hz");
+        // The bucket brigade's tone takes the top off the wet copy; the lows stay.
+        assert!(db < -6.0, "{db}");
+        assert!(wet_level(&mut ch, 120.0) > 0.5 * low, "the low end must stay in the chorus");
+    }
+
+    /// A board with `order` in its slots and `s` set.
+    fn board_of(order: [Pedal; 7], s: &Settings) -> Board {
+        let mut board = Board::new(SR);
+        board.set_block(s);
+        board.set_order(&Layout::from(order));
+        board
+    }
+
+    /// The CPU cost of the board, with its seven slots on, in three setups. Run with
+    /// `cargo test --release --lib cpu_with_every_effect_on -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cpu_with_every_effect_on() {
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.oct.on = true;
+        s.drive.on = true;
+        s.filter.on = true;
+        s.chorus.on = true;
+        s.delay.on = true;
+        s.eq.on = true;
+        s.fuzz.on = true;
+        s.gate.on = true;
+        s.phaser.on = true;
+        s.flanger.on = true;
+        s.tremolo.on = true;
+        s.reverb.on = true;
+        s.wah.on = true;
+        let setups: [(&str, [Pedal; 7]); 3] = [
+            ("the default seven", [Pedal::Comp, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq]),
+            ("with the fuzz", [Pedal::Comp, Pedal::Fuzz, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq, Pedal::Oct]),
+            ("the modulation and space", [Pedal::Gate, Pedal::Phaser, Pedal::Flanger, Pedal::Tremolo, Pedal::Reverb, Pedal::Wah, Pedal::Fuzz]),
+        ];
+        for (name, order) in setups {
+            let mut board = board_of(order, &s);
+            let seconds = 20usize;
+            let mut x = vec![[0.0f32; 2]; SR as usize];
+            let start = std::time::Instant::now();
+            for block in 0..seconds {
+                for (i, f) in x.iter_mut().enumerate() {
+                    f[0] = note(block * SR as usize + i, 55.0);
+                    f[1] = f[0];
+                }
+                for chunk in x.chunks_mut(CHUNK) {
+                    board.process_chunk(chunk, chunk.len());
+                }
+            }
+            let ms = 1000.0 * start.elapsed().as_secs_f64() / seconds as f64;
+            eprintln!("{name}: {ms:.2} ms of CPU per second of stereo audio ({:.2}% of real time)", ms / 10.0);
+        }
+    }
+
+    #[test]
+    fn the_analogue_pedals_add_no_latency() {
+        let mut s = Settings::default();
+        s.drive.on = true;
+        s.drive.drive = 1.0;
+        s.fuzz.on = true;
+        s.fuzz.fuzz = 1.0;
+        let mut board = board_of([Pedal::Drive, Pedal::Fuzz, Pedal::Comp, Pedal::Oct, Pedal::Filter, Pedal::Chorus, Pedal::Delay], &s);
+        let _ = run(&mut board, 0.2, 55.0);
+        assert_eq!(board.latency(), 0);
+    }
+
+    /// Writes a 32-bit float mono WAV, for listening. Run with
+    /// `RENDER_DIR=<folder> cargo test --release --lib render_wavs -- --ignored`.
+    fn write_wav(path: &std::path::Path, x: &[f32], sr: u32) {
+        let mut out = Vec::with_capacity(44 + x.len() * 4);
+        let data = (x.len() * 4) as u32;
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&(sr * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data.to_le_bytes());
+        for v in x {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// A short bass phrase: plucked notes from low E up, each decaying, for the renders.
+    fn phrase(seconds_per_note: f32) -> Vec<f32> {
+        let notes = [41.2f32, 55.0, 82.4, 110.0, 164.8, 110.0];
+        let n = (seconds_per_note * SR) as usize;
+        let mut out = Vec::with_capacity(n * notes.len());
+        for f in notes {
+            for i in 0..n {
+                out.push(0.35 * note(i, f));
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn render_wavs() {
+        let Ok(dir) = std::env::var("RENDER_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let input = phrase(0.9);
+        let default = [Pedal::Comp, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq];
+        let fuzz_order = [Pedal::Comp, Pedal::Fuzz, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq, Pedal::Oct];
+        let cases: [(&str, [Pedal; 7], fn(&mut Settings)); 4] = [
+            ("overdrive", default, |s| {
+                s.drive.on = true;
+                s.drive.drive = 0.9;
+                s.drive.blend = 0.2;
+            }),
+            ("fuzz", fuzz_order, |s| {
+                s.fuzz.on = true;
+                s.fuzz.fuzz = 0.9;
+                s.fuzz.blend = 0.3;
+            }),
+            ("chorus", default, |s| {
+                s.chorus.on = true;
+                s.chorus.mix = 0.6;
+                s.chorus.depth = 0.6;
+                s.chorus.low_filter = 1.0;
+            }),
+            ("delay", default, |s| {
+                s.delay.on = true;
+                s.delay.time_ms = 380.0;
+                s.delay.feedback = 0.6;
+                s.delay.mix = 0.5;
+            }),
+        ];
+        for (name, order, set) in cases {
+            let mut s = Settings::default();
+            set(&mut s);
+            let mut board = board_of(order, &s);
+            // Tail long enough to hear the delay repeats and the chorus.
+            let mut x = input.clone();
+            x.extend(std::iter::repeat(0.0).take(SR as usize * 3));
+            for v in &mut x {
+                let mut f = [*v, 0.0];
+                board.process(&mut f[..1]);
+                *v = f[0];
+            }
+            write_wav(&dir.join(format!("{name}.wav")), &x, SR as u32);
+        }
+        write_wav(&dir.join("dry.wav"), &input, SR as u32);
     }
 
     fn eq_gain_at(s: &Settings, freq: f32) -> f32 {

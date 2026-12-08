@@ -3,6 +3,7 @@
 //! in `pedals.rs`: a `set` once a block, a `process` on one frame, and a footswitch fade. All
 //! memory is allocated in `new`.
 
+use crate::analogue::{ln_cosh, Adaa};
 use crate::analyzer::Analyzer;
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use crate::pedals::{Frame, MAX_CHANNELS};
@@ -336,6 +337,22 @@ pub fn fuzz_curve(x: f32) -> f32 {
     }
 }
 
+/// An antiderivative of `fuzz_curve` that is 0 at 0, for anti-aliasing (ADR 0025). The negative
+/// side is linear, so past its clip (where `fuzz_curve` is flat) the antiderivative is a line.
+pub fn fuzz_antiderivative(x: f32) -> f32 {
+    if x > 0.0 {
+        ln_cosh(1.4 * x) / 1.4
+    } else {
+        // The negative side: 1.1 x, clipped flat at -0.75.
+        let knee = -0.75 / 1.1;
+        if x >= knee {
+            0.55 * x * x
+        } else {
+            0.55 * knee * knee - 0.75 * (x - knee)
+        }
+    }
+}
+
 /// The clean blend is low-passed here: fuzz above, clean fundamental below.
 pub const FUZZ_CLEAN_LOWS_HZ: f32 = 250.0;
 
@@ -349,6 +366,8 @@ pub struct Fuzz {
     dc: [Biquad; MAX_CHANNELS],
     tone: [Biquad; MAX_CHANNELS],
     lows: [[Biquad; 2]; MAX_CHANNELS],
+    /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
+    adaa: [Adaa; MAX_CHANNELS],
     gain: f32,
     blend: f32,
     level: f32,
@@ -363,6 +382,7 @@ impl Fuzz {
             dc: [Biquad::new(Coeffs::highpass(sr, 8.0, 0.707)); MAX_CHANNELS],
             tone: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
             lows: [[Biquad::new(Coeffs::lowpass(sr, FUZZ_CLEAN_LOWS_HZ, 0.707)); 2]; MAX_CHANNELS],
+            adaa: [Adaa::default(); MAX_CHANNELS],
             gain: 10.0,
             blend: 0.0,
             level: 1.0,
@@ -386,7 +406,8 @@ impl Fuzz {
             return;
         }
         for (c, x) in frame[..n].iter_mut().enumerate() {
-            let fuzzed = self.tone[c].process(self.dc[c].process(fuzz_curve(*x * self.gain)));
+            let clipped = self.adaa[c].process(*x * self.gain, fuzz_curve, fuzz_antiderivative);
+            let fuzzed = self.tone[c].process(self.dc[c].process(clipped));
             let first = self.lows[c][0].process(*x);
             let clean_lows = self.lows[c][1].process(first);
             let out = fuzzed * self.level + clean_lows * self.blend * 1.5;
@@ -397,6 +418,9 @@ impl Fuzz {
     pub fn reset(&mut self) {
         for b in self.dc.iter_mut().chain(&mut self.tone).chain(self.lows.iter_mut().flatten()) {
             b.reset();
+        }
+        for a in &mut self.adaa {
+            a.reset();
         }
     }
 }
