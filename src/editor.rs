@@ -10,7 +10,7 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
+use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, CompDetectParam, CompReleaseParam, DelayDivisionParam, DelayModeParam, FilterModeParam, MainsParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::cabinet;
 use crate::ir::response_frequency;
@@ -915,13 +915,60 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         chorus_display(ui, display, p, shared);
         }
         Kind::Delay => {
-        let display = pedal(ui, setter, r, &Pedal { number, name: "DELAY", color: DELAY, on: &p.delay.on, hover: "Echoes. Each repeat is a little darker" });
-        knobs(ui, setter, r, DELAY, &[
-            Knob::new(&p.delay.time, "TIME", "The time between echoes", 0.0),
-            Knob::new(&p.delay.feedback, "REPEATS", "How many times the echo repeats", 0.0),
-            Knob::new(&p.delay.mix, "MIX", "The level of the echoes", 0.0),
-        ]);
+        let display = pedal(ui, setter, r, &Pedal { number, name: "DELAY", color: DELAY, on: &p.delay.on, hover: "Echoes. Each repeat is a little darker. Click the echoes for the wobble, modulation, ducking and sync" });
+        // The echoes' screen flips the knob row between the time and the rest (ADR 0042).
+        let more = delay_more_toggle(ui, display);
+        if more {
+            knobs(ui, setter, r, DELAY, &[
+                Knob::new(&p.delay.wobble, "WOBBLE", "The tape wow and flutter on the repeats. 100 is the shipped depth, 0 none", 0.0).short("WOB"),
+                Knob::new(&p.delay.mod_depth, "MOD", "How far a slow sine wobbles the time of the repeats, from none to a warble", 0.0),
+                Knob::new(&p.delay.mod_rate, "MOD RATE", "The speed of the modulation", 0.0).short("RATE"),
+                Knob::new(&p.delay.duck_depth, "DUCK", "How far the repeats drop while you play, with Duck on", 0.0),
+            ]);
+        } else {
+            knobs(ui, setter, r, DELAY, &[
+                Knob::new(&p.delay.time, "TIME", "The time between echoes. With Sync on it follows the host's tempo", 0.0),
+                Knob::new(&p.delay.feedback, "REPEATS", "How many times the echo repeats", 0.0),
+                Knob::new(&p.delay.mix, "MIX", "The level of the echoes", 0.0),
+                Knob::new(&p.delay.low_cut, "LOW CUT", "Cuts the low end out of the repeats only, so they don't mud the bass. FLAT keeps them all. The dry bass is never cut", 0.0).short("LOW"),
+            ]);
+        }
         delay_display(ui, display, p);
+        if more {
+            let division = p.delay.division.value();
+            let next_division = DelayDivisionParam::ALL[(division as usize + 1) % DelayDivisionParam::ALL.len()];
+            let release = p.delay.duck_release.value();
+            let releases = [0.1f32, 0.3, 0.6, 1.0, 2.0];
+            let next_release = releases.iter().copied().find(|&v| v > release + 0.001).unwrap_or(releases[0]);
+            let labels = [
+                (format!("SYNC {}", DelayDivisionParam::variants()[division as usize]), p.delay.sync.value(), "Click for the next note length. It applies when Sync is on"),
+                (format!("REL {:.1} s", release), true, "How long the repeats take to come back after the bass stops. Click for the next setting"),
+            ];
+            let items: Vec<(&str, bool, &str)> = labels.iter().map(|(t, v, h)| (t.as_str(), *v, *h)).collect();
+            if let Some(i) = footer_row(ui, display, &items, p.delay.on.value()) {
+                if i == 0 {
+                    set(setter, &p.delay.division, next_division);
+                } else {
+                    set(setter, &p.delay.duck_release, next_release);
+                }
+            }
+        } else {
+            let bbd = p.delay.mode.value() == DelayModeParam::Bbd;
+            let duck = p.delay.duck.value();
+            let sync = p.delay.sync.value();
+            let items = [
+                (if bbd { "BBD" } else { "DIG" }, bbd, "DIG is the digital line. BBD darkens the repeats the way a bucket-brigade chip does, more on long delays. Click to switch"),
+                ("DUCK", duck, "Turns the repeats down while you play, so they don't crowd the note. Click to switch"),
+                ("SYNC", sync, "Takes the time from the host's tempo, as the note length on the next page. Click to switch"),
+            ];
+            if let Some(i) = footer_row(ui, display, &items, p.delay.on.value()) {
+                match i {
+                    0 => set(setter, &p.delay.mode, if bbd { DelayModeParam::Digital } else { DelayModeParam::Bbd }),
+                    1 => set(setter, &p.delay.duck, !duck),
+                    _ => set(setter, &p.delay.sync, !sync),
+                }
+            }
+        }
         }
         Kind::Eq => {
         pedal(ui, setter, r, &Pedal { number, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
@@ -1561,6 +1608,17 @@ fn chorus_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &
         let right = (phase + 0.25).fract();
         painter.circle_stroke(Pos2::new(plot.left() + right * plot.width(), y_of(right)), 4.5, Stroke::new(1.5, color));
     }
+}
+
+/// Whether the delay shows its second knob row, flipped by a click on the echoes' screen.
+fn delay_more_toggle(ui: &mut egui::Ui, display: Rect) -> bool {
+    let id = ui.scope_id().with("delay_more");
+    let more = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if ui.interact(display, id, Sense::click()).on_hover_text("Click to switch between the time and repeats, and the wobble, modulation and ducking").clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !more));
+        return !more;
+    }
+    more
 }
 
 /// The note and its echoes over time, each at its level.

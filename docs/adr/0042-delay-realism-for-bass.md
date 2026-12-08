@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Making the delay more realistic for bass: BBD and tape character, a low cut on the repeats, ducking, sync and modulation
@@ -140,4 +140,19 @@ The tests check the levels, the timing and the pitch, not how any of this sounds
 
 ## What was built
 
-Nothing. The prototypes are test-only in `src/delay_research.rs`, registered in `src/lib.rs` under `#[cfg(test)]`, and the pedal's code and sound are unchanged.
+All six recommendations are in the delay pedal, on `next` as the new delay (the old sound is the default of each new control, except where noted, and there is no switch back to the old loop).
+
+- **Low cut** (`delay_low_cut`, 20 to 150 Hz, default 40 Hz, 20 is flat): a second-order high-pass in the loop only. The default is 40 Hz as asked, so the repeats lose a little sub-bass out of the box; the dry bass is never cut.
+- **Mode** (`delay_mode`, Digital or BBD, default Digital): BBD is 4096 stages with the band limit tracking the delay, and a sample-and-hold on the loop. The compander's noise and clock feedthrough are not modelled.
+- **Wobble** (`delay_wobble`, 0 to 200 %, default 100 %): scales the tape wow and flutter. The shipped depth is unchanged.
+- **Duck** (`delay_duck` on/off, default off; `delay_duck_depth`, default 0.6; `delay_duck_release`, default 0.3 s): ducks the output, not the loop, on the loudest channel of the dry input. Off by default, so the default sound is unchanged; the depth and release are the ADR's values for when it's on.
+- **Sync** (`delay_sync` on/off, default off; `delay_division`, 1/16 to 1/2 with the two dotted notes, default 1/8 dotted): takes the time from the host's tempo, and falls back to the Time knob when the host sends none. `MAX_DELAY_MS` is 2000. The Time knob's skew is unchanged, so its middle now sits at a longer time; saved Time values still load in ms.
+- **Modulation** (`delay_mod_depth`, 0 to 2 ms, default 0; `delay_mod_rate`, 0.1 to 5 Hz, default 0.5 Hz): a sine on the time, off by default.
+
+The delay's time glide is in f64. At two seconds an f32 glide stalls about ten samples short, since its steps fall below the float's last bit; the test `the_delay_reaches_two_seconds` caught it.
+
+The pedal shows the echoes and a footer of MODE (DIG or BBD), DUCK and SYNC. Clicking the echoes flips the knob row to WOBBLE, MOD, MOD RATE and DUCK, and the footer to the sync note length and the duck release. No control was replaced, so no hidden parameter was needed.
+
+The prototype (`src/delay_research.rs`) is deleted; its useful checks are in `pedals::delay_tests`, which run on the real board. The one measurement that changed: the wet signal is the output minus the dry, since the board always adds the dry, so the tests subtract it. The default repeat step is measured as an average over eight laps.
+
+Listening is still to do: the low cut at 40 Hz on a real low E, the BBD on long delays, and the look of the second knob row at the minimum window size (900 x 600).
