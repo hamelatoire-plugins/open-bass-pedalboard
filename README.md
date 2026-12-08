@@ -39,7 +39,7 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 
 - **Compressor:** Input, Attack, Release, Output and a ratio of 4:1, 8:1, 12:1 or 20:1. A ladder of lights
   shows the gain reduction on its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md)).
-- **Noise gate:** Threshold and Release. It has 6 dB of hysteresis, so it doesn't chatter on a dying note
+- **Noise gate:** Threshold, Release, Range (how far a closed gate drops; all the way is silence), Hold (how long it stays open after a note falls away) and a Hum setting (Off, 50 Hz or 60 Hz) that filters mains hum out of the gate's detector only. Its detector looks back 25 ms and has 6 dB of hysteresis, so it doesn't chatter on a dying note
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
 ### Drive

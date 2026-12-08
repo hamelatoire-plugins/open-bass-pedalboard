@@ -62,6 +62,12 @@ impl Coeffs {
         Self::normalise(s, -2.0 * s, s, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
     }
 
+    /// A true notch: zero gain at `freq`, and the bass beside it untouched (ADR 0039).
+    pub fn notch(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let (c, _, alpha) = Self::parts(sample_rate, freq, q);
+        Self::normalise(1.0, -2.0 * c, 1.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+    }
+
     pub fn peaking(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
         let (c, _, alpha) = Self::parts(sample_rate, freq, q);
         let a = 10f64.powf(gain_db as f64 / 40.0);

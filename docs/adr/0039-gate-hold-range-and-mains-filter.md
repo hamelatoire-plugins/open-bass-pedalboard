@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted (built)
 ---
 
 # The noise gate needs hold, a range and a mains-blind detector
 
-The gate (`Gate` in `src/effects.rs`, ADR 0018) has two controls, Threshold and Release. It works on a plucked low E, but it fails in three ways that matter on bass: it chatters on a decaying note, it is held open by mains hum, and it cuts the closed signal to silence with no range. This ADR records the research, the measurements on a synthetic plucked E over hum and noise, and a recommended design. Nothing in `src/effects.rs` or the plugin changes in this ADR. The prototype is test-only in `src/gate_lab.rs`.
+The gate (`Gate` in `src/effects.rs`, ADR 0018) has two controls, Threshold and Release (the research prototype is in the section "How this was measured"; it was built as described under "What was built"). It works on a plucked low E, but it fails in three ways that matter on bass: it chatters on a decaying note, it is held open by mains hum, and it cuts the closed signal to silence with no range. This ADR records the research, the measurements on a synthetic plucked E over hum and noise, and a recommended design. Nothing in `src/effects.rs` or the plugin changes in this ADR. The prototype is test-only in `src/gate_lab.rs`.
 
 ## What the gate does now
 
@@ -90,3 +90,5 @@ Every new control gets a new `#[id]` and a default that matches today's behaviou
 ## How this was measured
 
 `src/gate_lab.rs` (test only, `cargo test --lib gate_lab -- --nocapture`) runs the current `Gate` and three variants over the same scenes. With `GATE_LAB_RENDER_DIR` set it writes 32-bit float WAV renders of the output for each variant and scene, plus the input. The renders are not committed. They are in the scratchpad of the research session.
+
+The prototype `src/gate_lab.rs` was deleted when the gate was built (see "What was built"). The measurements above are the record of it; the tests in `src/effects.rs` check the built gate on the same scenes.

@@ -10,7 +10,7 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
+use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
@@ -952,9 +952,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         let display = pedal(ui, setter, r, &Pedal { number, name: "NOISE GATE", color: GATE, on: &p.gate.on, hover: "Silences hum and noise between notes" });
         knobs(ui, setter, r, GATE, &[
             Knob::new(&p.gate.threshold, "THRESHOLD", "How loud a note has to be to open the gate. Set it just above the hum", 0.0).short("THRESH"),
-            Knob::new(&p.gate.release, "RELEASE", "How fast it closes after a note, so long notes can ring out", 0.0),
+            Knob::new(&p.gate.release, "RELEASE", "How fast it closes after a note, so long notes can ring out", 0.0).short("REL"),
+            Knob::new(&p.gate.range, "RANGE", "How far a closed gate drops. All the way down is silence; less lets some of the note's tail and noise through", 0.0),
+            Knob::new(&p.gate.hold, "HOLD", "How long it stays open after the note falls under the threshold, so a decaying note doesn't chatter", 0.0),
         ]);
         gate_display(ui, display, p, shared);
+        let mains = p.gate.mains.value();
+        if footer_switch(ui, display, &format!("HUM {}", p.gate.mains.to_string()), p.gate.on.value(), "Filters the mains hum out of the detector only, so hum doesn't hold the gate open. Click for the next setting") {
+            let next = MainsParam::from_index((mains as usize + 1) % MainsParam::variants().len());
+            set(setter, &p.gate.mains, next);
+        }
         }
         Kind::Phaser => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "PHASER", color: PHASER, on: &p.phaser.on, hover: "A sweeping phaser over everything above the low end" });
