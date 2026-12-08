@@ -31,6 +31,9 @@ mod compressor_research;
 mod envelope_research;
 pub mod filter;
 pub mod quantize;
+// Wah research prototype (ADR 0037): test-only, not part of the plugin.
+#[cfg(test)]
+mod wah_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
