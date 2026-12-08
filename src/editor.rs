@@ -1003,9 +1003,62 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.tremolo.depth, "DEPTH", "How far the volume dips", 0.0),
         ]);
         tremolo_display(ui, display, p);
-        let square = p.tremolo.square.value();
-        if footer_switch(ui, display, if square { "SQUARE" } else { "SINE" }, p.tremolo.on.value(), "SINE pulses smoothly, SQUARE chops. Click to switch") {
-            set(setter, &p.tremolo.square, !square);
+        // Each footer button cycles its own choice (ADR 0044).
+        let (shape, lows, stereo, sync) = (p.tremolo.shape.value(), p.tremolo.lows.value(), p.tremolo.stereo.value(), p.tremolo.sync.value());
+        let shape_label = match shape {
+            crate::TremoloShapeParam::Sine => "SINE",
+            crate::TremoloShapeParam::Square => "SQUARE",
+            crate::TremoloShapeParam::Optical => "OPTICAL",
+        };
+        let lows_label = match lows {
+            crate::TremoloLowsParam::Pulse => "PULSE",
+            crate::TremoloLowsParam::Steady => "STEADY",
+            crate::TremoloLowsParam::Opposite => "OPPOSITE",
+        };
+        let stereo_label = match stereo {
+            crate::TremoloStereoParam::Same => "SAME",
+            crate::TremoloStereoParam::Opposite => "OPPOSITE",
+        };
+        let sync_label = match sync {
+            crate::TremoloSyncParam::Free => "FREE",
+            crate::TremoloSyncParam::Bar => "1/1",
+            crate::TremoloSyncParam::Half => "1/2",
+            crate::TremoloSyncParam::Quarter => "1/4",
+            crate::TremoloSyncParam::DottedQuarter => "1/4.",
+            crate::TremoloSyncParam::Eighth => "1/8",
+            crate::TremoloSyncParam::TripletEighth => "1/8T",
+            crate::TremoloSyncParam::Sixteenth => "1/16",
+        };
+        let switches = [
+            (shape_label, "The LFO shape: SINE pulses smoothly, SQUARE chops, OPTICAL is an LED and an LDR, a quick dip and a slow swell. Click to change"),
+            (lows_label, "Which bands pulse: PULSE moves the whole sound, STEADY keeps the bass below 250 Hz level and pulses the top, OPPOSITE moves the bass against the top. Click to change"),
+            (stereo_label, "SAME pulses both channels together. OPPOSITE pulses them out of step, an auto-pan that keeps the mono sum steady. Click to change"),
+            (sync_label, "FREE runs at the RATE knob. The others run one pulse per division of the host's tempo. Click to change"),
+        ];
+        let items: Vec<(&str, bool, &str)> = switches.iter().map(|(t, h)| (*t, true, *h)).collect();
+        if let Some(i) = footer_row(ui, display, &items, p.tremolo.on.value()) {
+            match i {
+                0 => set(setter, &p.tremolo.shape, match shape {
+                    crate::TremoloShapeParam::Sine => crate::TremoloShapeParam::Square,
+                    crate::TremoloShapeParam::Square => crate::TremoloShapeParam::Optical,
+                    crate::TremoloShapeParam::Optical => crate::TremoloShapeParam::Sine,
+                }),
+                1 => set(setter, &p.tremolo.lows, match lows {
+                    crate::TremoloLowsParam::Pulse => crate::TremoloLowsParam::Steady,
+                    crate::TremoloLowsParam::Steady => crate::TremoloLowsParam::Opposite,
+                    crate::TremoloLowsParam::Opposite => crate::TremoloLowsParam::Pulse,
+                }),
+                2 => set(setter, &p.tremolo.stereo, match stereo {
+                    crate::TremoloStereoParam::Same => crate::TremoloStereoParam::Opposite,
+                    crate::TremoloStereoParam::Opposite => crate::TremoloStereoParam::Same,
+                }),
+                _ => {
+                    use crate::TremoloSyncParam as S;
+                    const ORDER: [S; 8] = [S::Free, S::Bar, S::Half, S::Quarter, S::DottedQuarter, S::Eighth, S::TripletEighth, S::Sixteenth];
+                    let at = ORDER.iter().position(|&v| v == sync).unwrap_or(0);
+                    set(setter, &p.tremolo.sync, ORDER[(at + 1) % ORDER.len()]);
+                }
+            }
         }
         }
         Kind::Reverb => {
@@ -1917,18 +1970,25 @@ fn tremolo_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let on = p.tremolo.on.value();
     let (painter, color) = screen(ui, rect, TREMOLO, on);
     caption(&painter, rect, "VOLUME");
-    value_text(&painter, rect, p.tremolo.rate.to_string(), color);
+    let synced = !matches!(p.tremolo.sync.value(), crate::TremoloSyncParam::Free);
+    value_text(&painter, rect, if synced { p.tremolo.sync.to_string() } else { p.tremolo.rate.to_string() }, color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 8.0));
-    let (depth, square) = (p.tremolo.depth.value(), p.tremolo.square.value());
+    let depth = p.tremolo.depth.value();
+    let shape = match p.tremolo.shape.value() {
+        crate::TremoloShapeParam::Sine => crate::effects::TremoloShape::Sine,
+        crate::TremoloShapeParam::Square => crate::effects::TremoloShape::Square,
+        crate::TremoloShapeParam::Optical => crate::effects::TremoloShape::Optical,
+    };
     let y_of = |gain: f32| plot.bottom() - gain * plot.height();
     let points: Vec<Pos2> = (0..=160).map(|i| {
         let t = i as f32 / 160.0;
-        Pos2::new(plot.left() + t * plot.width(), y_of(tremolo_gain((2.0 * t).fract(), depth, square)))
+        Pos2::new(plot.left() + t * plot.width(), y_of(tremolo_gain((2.0 * t).fract(), depth, shape)))
     }).collect();
     painter.add(Path::line(points, Stroke::new(2.0, color.gamma_multiply(0.7))));
+    // The dot runs at the knob's rate; when synced the real rate follows the host's tempo.
     let phase = if on { (ui.input(|i| i.time) as f32 * p.tremolo.rate.value() * 0.5).fract() } else { 0.0 };
     let x = plot.left() + phase * plot.width();
-    painter.circle_filled(Pos2::new(x, y_of(tremolo_gain((2.0 * phase).fract(), depth, square))), 4.5, color);
+    painter.circle_filled(Pos2::new(x, y_of(tremolo_gain((2.0 * phase).fract(), depth, shape))), 4.5, color);
 }
 
 /// The reverb's tail as it dies away, and where its low cut is.
