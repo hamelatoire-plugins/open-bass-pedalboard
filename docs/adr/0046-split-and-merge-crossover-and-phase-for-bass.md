@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Split and Merge: crossover, phase and bi-amping for bass
@@ -104,3 +104,11 @@ The first null is at 48000 / (2 × 127) = 189 Hz, and the nulls repeat at its od
 
 - None for the plugin. This ADR only records the measurements and the recommendation. If accepted, the code stays as it is, and the notch and the compensation become documented constraints.
 - If the FIR option is later built, its latency must be reported through `Board::latency` and the join must delay the other path, as ADR 0021 does for the NAM pedal.
+
+## What was built
+
+- The split stays the fourth-order Linkwitz-Riley crossover at 120 Hz. No FIR crossover was built, and no crossover, flat sum or latency changed.
+- The Merge's FLIP switch tooltip (`src/editor.rs`) now says that with the crossover on, the flip makes a notch at the crossover, about 120 Hz, and thins the bass around it.
+- `src/pedals.rs`: the latency test is now `a_latency_on_one_path_needs_the_other_delayed_to_match`. It checks the comb with the path A delay of 127 samples: nulls at 189 Hz and 567 Hz unaligned, and +6 dB at every tested frequency once the other path is delayed to match. The latency compensation in `join` is what it guards.
+- The prototypes (`src/split_research.rs`, test-only) are deleted and their `mod` line removed. Their measurements are the record above; the code is in git history from before this change.
+- Not done: a listening check on a real bass, as the Recommendation asks.

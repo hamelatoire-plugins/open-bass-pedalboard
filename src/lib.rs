@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
 #[cfg(test)]
-mod auto_gain_research;
 pub mod amp;
 pub mod analogue;
 pub mod analyzer;
@@ -31,7 +30,6 @@ pub mod stretch_fit;
 pub mod layout;
 pub mod pages;
 #[cfg(test)]
-mod split_research;
 pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
