@@ -25,6 +25,8 @@ pub mod preset_menu;
 pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
+#[cfg(test)]
+mod compressor_research;
 pub mod filter;
 pub mod quantize;
 
