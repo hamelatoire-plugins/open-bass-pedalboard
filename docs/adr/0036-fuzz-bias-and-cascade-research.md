@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Making the fuzz respond like a bass fuzz: bias drift, cascade and gating research
 
-`Fuzz` (ADR 0018, anti-aliased by ADR 0025) is a memoryless asymmetric clipper after a gain stage, with an 8 Hz DC block, a low-pass Tone and a Lows blend that brings back the clean bass below 250 Hz. It is static: the same input always gives the same output, whatever came before. The circuits it stands for are not. This ADR records what the classic fuzzes do on bass, what the current `Fuzz` lacks, and what three prototypes measure against it. Nothing is built into the plugin. The prototypes live in `src/fuzz_research.rs`, under `#[cfg(test)]`, and are not wired into the board.
+`Fuzz` (ADR 0018, anti-aliased by ADR 0025) is a memoryless asymmetric clipper after a gain stage, with an 8 Hz DC block, a low-pass Tone and a Lows blend that brings back the clean bass below 250 Hz. It is static: the same input always gives the same output, whatever came before. The circuits it stands for are not. This ADR records what the classic fuzzes do on bass, what the current `Fuzz` lacks, and what three prototypes measure against it. Option 1 below is built into the plugin, as the `fuzz_bias` control (see "What was built"). The prototypes were removed once their tests moved into `effects.rs`.
 
 The rules stay the same: allocation-free `process`, a bit-exact bypass with the pedal off, zero added latency, and no renamed or reused parameter ids. Any new control gets a new id.
 
@@ -145,3 +145,39 @@ Read through web search results and the article summaries they returned; I did n
 - Hagensen, Aalborg master's thesis on a fuzz emulation: <https://projekter.aau.dk/projekter/files/259990799/Analog_Emulation_of_the_Black_Arts_Toneworks_Pharaoh_Fuzz_Guitar_Effect_Pedal___Troels_Lunde_Hagensen.pdf>
 
 Related: [ADR 0018](0018-seventeen-effects-in-seven-slots.md) (the fuzz), [ADR 0025](0025-analogue-realism-audit.md) (its anti-aliasing), [ADR 0003](0003-a-fixed-chain-of-seven-pedals.md) (bit-exact bypass).
+
+## What was built
+
+Option 1, with the cap and the anti-alias filter the recommendation asks for. The user asked for the researched sound to be the default, so the bias defaults to full, which differs from the ADR's original default of 0.
+
+- **`fuzz_bias`** (new id, `Fuzz bias` in the host, `BIAS` on the pedal, 0 to 100 %). The clipper's input is `x·gain − bias_k·charge`, where `bias_k = FUZZ_BIAS_MAX · bias` with `FUZZ_BIAS_MAX = 0.15` (the ADR's small prototype value, the largest measured here). `charge` follows the clipper's rectified output with a 5 ms rise and a 250 ms fall, as in `FaceBias`. Default 1.0 (full). At 0 the clipper's input is exactly `x·gain`, so the curve is the static fuzz.
+- **Anti-alias low-pass** (`FUZZ_ANTIALIAS_HZ = 9 kHz`, 2nd order, after the clip and the 8 Hz DC block, before the tone's effect on the output). This is the ADR's alternative to a lower cap. It applies to the whole fuzz, so the static sound at default settings also loses a little top end above 9 kHz. Measured on the 7.3 kHz sine at fuzz 1: the folded 4th of the full bias is -104.5 dBc (-110.9 for the static fuzz with the filter). Without the filter it was -80.8 dBc for the full bias and -87.2 dBc for the static fuzz (`bias 0` before this change).
+- **Why not a lower cap.** At a cap that keeps the folded 4th within 1 dB of the static fuzz with no filter (about bias_k 0.02), the even share at the end of a plucked note is about 0.01, against 0.009 for the static fuzz. That is no sputter. The filter is what lets the bias reach a useful size.
+- **Not built.** Option 2 (the cascade) is a later voicing mode, and the ADR says it needs a mode enum first. Option 3 (Fuzz then Gate) needs no code and is for a patch. Option 4 is not recommended.
+
+### Measurements after the change
+
+From `cargo test --lib print_fuzz_bias -- --nocapture --ignored`:
+
+| bias | folded 3rd (26.1 kHz) | folded 4th (18.8 kHz) | folded 5th (11.5 kHz) | even share, late pluck |
+|---|---|---|---|---|
+| 0 | -94.4 | -110.9 | -38.1 | 0.009 |
+| 0.25 | -94.4 | -108.8 | -38.1 | 0.015 |
+| 0.5 | -94.4 | -107.1 | -38.1 | 0.023 |
+| 1 | -94.4 | -104.5 | -38.1 | 0.043 |
+
+The 4th-harmonic absolute level stays under the static fuzz's pre-change -87.2 dBc at every bias (test `fuzz_bias_does_not_alias_more_than_the_clean_fuzz`). The filter is part of the default sound, so it applies even at bias 0.
+
+### Tests
+
+- `fuzz_bias_stays_bounded_and_finite`
+- `fuzz_bias_does_not_alias_more_than_the_clean_fuzz`
+- `fuzz_bias_makes_a_decaying_note_break_up`
+- `print_fuzz_bias_measurements` (ignored; prints the table above)
+
+The WAV renders are not carried over; they were for listening, and a listening pass on a real bass is still open (see Before any of this is built above).
+
+### Not yet listened to
+
+The tests show the even-harmonic growth and the alias cost, not whether the sputter sounds like a fuzz. Listen on a bass before treating the default as settled.
+

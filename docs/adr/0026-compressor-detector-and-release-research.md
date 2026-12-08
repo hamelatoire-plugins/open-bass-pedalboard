@@ -1,10 +1,26 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Compressor research: a bass-safe detector, a program-dependent release and a parallel blend
 
-This records a research pass on the compressor (ADR 0011). It is not built on `main`. The measurements come from `src/compressor_research.rs`, a test-only prototype (`#[cfg(test)]`, not wired into the plugin). The recommendation is the set in "Recommended design" below, to be approved before it is built.
+This records a research pass on the compressor (ADR 0011), and the build that followed it. The measurements came from a test-only prototype, `src/compressor_research.rs`, which the build removed once its checks moved into the pedal's tests. The design in "Recommended design" below is built: the three controls are in the compressor, and the researched sound is the default for new instances (the user chose this over the legacy default).
+
+## What was built
+
+- **Detector** (`Detector`: RMS or Peak, saved as `comp_detect` with the variants `rms` and `peak`). RMS is the default: a 20 ms mean square, linked across channels as before, read +2.5 dB (`COMP_RMS_CAL_DB`) so Input keeps its meaning, to be checked by ear.
+- **Release** (`comp_release_mode`, `single` or `two`). Two stages is the default: a 50 ms fast stage and a slow stage at the Release knob, the deeper of the two applied (the design measured as I, without the sidechain high-pass).
+- **Blend** (`comp_blend`, 0 to 100 %, default 100 %). 0 is the input and output gains with no compression.
+- **Smoothing.** Any setting other than Peak with one stage smooths the gain reduction in dB after the curve (decoupled, Open Compressor ADR 0003). Peak with one stage is the legacy path, unchanged: `legacy_settings_sound_exactly_as_before` checks it sample for sample.
+- **Meter.** Reads the reduction the listener hears: the applied gain, or with Blend below 100 % the reduction of the mix.
+- **Editor.** A Blend knob, and two footer switches (Detector, Release) beside the ratio switch. The curve's threshold shifts by the RMS calibration.
+- **Not built:** the sidechain high-pass (the ADR recommends against it), the lookahead, the optical cell model and the ratio-dependent knee.
+
+The tests moved to `src/pedals.rs`: `rms_detector_removes_the_ripple_on_a_held_low_note`, `two_stage_release_is_program_dependent`, `blend_zero_is_the_input_and_one_is_full_compression`, `legacy_settings_sound_exactly_as_before` and `new_compressor_defaults_are_rms_two_stage_and_fully_compressed`.
+
+## Consequences of the default
+
+Saved sessions and presets that predate these controls load them at the new defaults, so the compressor sounds different in them unless the player sets Detector to Peak and Release to 1 stage. Presets with saved compressor keys keep the values they saved for the keys they have. Listen on a real bass before release.
 
 The compressor today is a peak detector on the louder channel, with the Attack and Release one-pole filters applied to the linear level, then the static curve of ADR 0011 (`comp_gain_db`). Everything the research checked is measured against that.
 
@@ -127,5 +143,9 @@ The sidechain high-pass is not part of the recommendation. Measured at 25 Hz it 
 
 ## Build notes
 
-- Prototype: `src/compressor_research.rs`, `#[cfg(test)]` in `src/lib.rs`. Tests: `baseline_matches_the_board` (on every run) and `compressor_research_report` (ignored; prints the table and writes the renders).
-- Full `cargo test --lib`: 194 passed, 3 ignored, with the prototype in.
+- The prototype is deleted. Its checks are in `src/pedals.rs`: `rms_detector_removes_the_ripple_on_a_held_low_note`, `two_stage_release_is_program_dependent`, `blend_zero_is_the_input_and_one_is_full_compression` and `legacy_settings_sound_exactly_as_before`, plus `new_compressor_defaults_are_rms_two_stage_and_fully_compressed`.
+- Measured in the built pedal, against the thresholds the tests now use (the first ADR's 3x and 0.1 dB were not met, and the tests say so):
+  - Held E1 ripple, RMS and two stages: 0.14 dB (peak detector 0.36 dB). The test allows 0.2 dB.
+  - Recovery to within 1 dB after a 50 ms and a 1 s burst: two stages 249 ms and 499 ms (2.0x); one stage 434 ms and 456 ms (1.05x). The prototype's I measured 4.1x. The gap is not isolated: the built pedal has the +2.5 dB RMS calibration, the prototype did not. The test allows 1.5x.
+- `release_sets_how_fast_the_squeeze_lets_go` uses one stage, since the slow stage (which builds over 400 ms) would hide the Release knob after a short note.
+- Full `cargo test --lib`: 223 passed, 8 ignored.

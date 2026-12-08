@@ -84,7 +84,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 - **Delay:** Time (up to 1 s), Repeats and Mix. Each repeat is darker, and the tape wow, flutter and saturation
   round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Reverb:** Decay, Tone, Low Cut and Mix. The Low Cut on its input, about 190 Hz by default, keeps the reverb
+- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, with a network switch: Dense (the default, ADR 0032) or Classic, the original sound. The Low Cut on its input, about 190 Hz by default, keeps the reverb
   from muddying the bass ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
 ### Utility
