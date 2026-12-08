@@ -5,22 +5,15 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
 pub mod amp;
-#[cfg(test)]
-mod fuzz_research;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
-#[cfg(test)]
-mod reverb_research;
 pub mod convolver;
 pub mod engine;
 #[cfg(test)]
 mod gate_lab;
 pub mod ir;
 pub mod loading;
-/// Research prototypes for the flanger (ADR 0038): test-only, not part of the plugin.
-#[cfg(test)]
-mod flanger_research;
 pub mod nam;
 pub mod resample;
 pub mod chain;
@@ -36,10 +29,6 @@ pub mod preset_menu;
 pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
-#[cfg(test)]
-mod compressor_research;
-#[cfg(test)]
-mod envelope_research;
 pub mod filter;
 pub mod quantize;
 // Wah research prototype (ADR 0037): test-only, not part of the plugin.
@@ -137,6 +126,17 @@ fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_unit(" dB")
 }
 
+/// The envelope filter's mode (ADR 0031). The variant ids are saved in sessions; add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterModeParam {
+    #[id = "band_pass"]
+    #[name = "Band-pass"]
+    BandPass,
+    #[id = "low_pass"]
+    #[name = "Low-pass"]
+    LowPass,
+}
+
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RatioParam {
     #[id = "4"]
@@ -178,6 +178,35 @@ pub struct CompParams {
     /// took its place (ADR 0011).
     #[id = "sustain"]
     pub legacy_sustain: FloatParam,
+    /// The detector: Peak is the legacy one (ADR 0026). The default is RMS.
+    #[id = "detect"]
+    pub detect: EnumParam<CompDetectParam>,
+    /// The release: 1 stage is the legacy one. The default is 2 stages (ADR 0026).
+    #[id = "release_mode"]
+    pub release_mode: EnumParam<CompReleaseParam>,
+    /// Blend: how much of the compressed signal is mixed with the input (ADR 0026).
+    #[id = "blend"]
+    pub blend: FloatParam,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompDetectParam {
+    #[id = "peak"]
+    #[name = "Peak"]
+    Peak,
+    #[id = "rms"]
+    #[name = "RMS"]
+    Rms,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompReleaseParam {
+    #[id = "single"]
+    #[name = "1 stage"]
+    Single,
+    #[id = "two"]
+    #[name = "2 stage"]
+    Two,
 }
 
 #[derive(Params)]
@@ -244,6 +273,9 @@ pub struct FilterParams {
     pub fx: FloatParam,
     #[id = "decay"]
     pub decay: FloatParam,
+    /// Band-pass with the clean low (the default) or the low-pass (ADR 0031). A new id.
+    #[id = "mode"]
+    pub mode: EnumParam<FilterModeParam>,
     /// v0.1.0's Range and Mix, kept so old sessions load. Hidden and unused (ADR 0015).
     #[id = "range"]
     pub legacy_range: FloatParam,
@@ -390,6 +422,8 @@ pub struct FuzzParams {
     pub blend: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    #[id = "bias"]
+    pub bias: FloatParam,
 }
 
 #[derive(Params)]
@@ -403,6 +437,27 @@ pub struct GateParams {
 }
 
 /// The parameters every sweeping modulation effect has.
+#[derive(Params)]
+pub struct FlangerParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    /// Added with ADR 0038; off keeps old sessions as they were.
+    #[id = "sweep"]
+    pub sweep: BoolParam,
+    #[id = "through_zero"]
+    pub through_zero: BoolParam,
+    #[id = "regen_invert"]
+    pub regen_invert: BoolParam,
+}
+
 #[derive(Params)]
 pub struct ModParams {
     #[id = "on"]
@@ -441,6 +496,10 @@ pub struct ReverbParams {
     pub low_cut: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
+    #[id = "engine"]
+    pub engine: EnumParam<effects::ReverbEngine>,
+    #[id = "duck"]
+    pub duck: FloatParam,
 }
 
 #[derive(Params)]
@@ -562,7 +621,7 @@ pub struct BassPedalboardParams {
     #[nested(id_prefix = "phaser", group = "Phaser")]
     pub phaser: ModParams,
     #[nested(id_prefix = "flanger", group = "Flanger")]
-    pub flanger: ModParams,
+    pub flanger: FlangerParams,
     #[nested(id_prefix = "trem", group = "Tremolo")]
     pub tremolo: TremoloParams,
     #[nested(id_prefix = "reverb", group = "Reverb")]
@@ -633,6 +692,9 @@ impl Default for BassPedalboardParams {
                 ratio: EnumParam::new("Ratio", RatioParam::Four),
                 output: db_param("Comp output", d.comp.output_db, -12.0, 24.0),
                 legacy_sustain: percent("Sustain (v0.1.0)", 0.5).hide(),
+                detect: EnumParam::new("Detector", if d.comp.rms { CompDetectParam::Rms } else { CompDetectParam::Peak }),
+                release_mode: EnumParam::new("Release mode", if d.comp.two_stage { CompReleaseParam::Two } else { CompReleaseParam::Single }),
+                blend: percent("Comp blend", d.comp.blend),
             },
             oct: OctParams {
                 on: BoolParam::new("Octaver", d.oct.on),
@@ -663,6 +725,7 @@ impl Default for BassPedalboardParams {
                 dry: percent("Filter dry", d.filter.dry),
                 fx: percent("Filter FX", d.filter.fx),
                 decay: time_param("Decay", d.filter.decay_ms, 20.0, 1_000.0),
+                mode: EnumParam::new("Filter mode", if d.filter.band_pass { FilterModeParam::BandPass } else { FilterModeParam::LowPass }),
                 legacy_range: percent("Range (v0.1.0)", 0.5).hide(),
                 legacy_mix: percent("Filter mix (v0.1.0)", 0.8).hide(),
             },
@@ -724,6 +787,7 @@ impl Default for BassPedalboardParams {
                 tone: percent("Fuzz tone", d.fuzz.tone),
                 blend: percent("Fuzz clean lows", d.fuzz.blend),
                 level: db_param("Fuzz level", d.fuzz.level_db, -18.0, 12.0),
+                bias: percent("Fuzz bias", d.fuzz.bias),
             },
             gate: GateParams {
                 on: BoolParam::new("Noise gate", d.gate.on),
@@ -739,7 +803,7 @@ impl Default for BassPedalboardParams {
                 feedback: percent("Phaser resonance", d.phaser.feedback),
                 mix: percent("Phaser mix", d.phaser.mix),
             },
-            flanger: ModParams {
+            flanger: FlangerParams {
                 on: BoolParam::new("Flanger", d.flanger.on),
                 rate: FloatParam::new("Flanger rate", d.flanger.rate_hz, FloatRange::Skewed { min: 0.05, max: 5.0, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
@@ -747,6 +811,9 @@ impl Default for BassPedalboardParams {
                 depth: percent("Flanger depth", d.flanger.depth),
                 feedback: percent("Flanger regen", d.flanger.feedback),
                 mix: percent("Flanger mix", d.flanger.mix),
+                sweep: BoolParam::new("Flanger log sweep", d.flanger.log_sweep),
+                through_zero: BoolParam::new("Flanger through zero", d.flanger.through_zero),
+                regen_invert: BoolParam::new("Flanger inverted regen", d.flanger.regen_invert),
             },
             tremolo: TremoloParams {
                 on: BoolParam::new("Tremolo", d.tremolo.on),
@@ -763,6 +830,8 @@ impl Default for BassPedalboardParams {
                 low_cut: FloatParam::new("Reverb low cut", d.reverb.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v)))),
                 mix: percent("Reverb mix", d.reverb.mix),
+                engine: EnumParam::new("Reverb network", d.reverb.engine),
+                duck: percent("Reverb duck", d.reverb.duck),
             },
             wah: WahParams {
                 on: BoolParam::new("Wah", d.wah.on),
@@ -879,6 +948,9 @@ impl BassPedalboardParams {
                 release_ms: self.comp.release.value(),
                 ratio: self.comp.ratio.value().ratio(),
                 output_db: self.comp.output.value(),
+                rms: self.comp.detect.value() == CompDetectParam::Rms,
+                two_stage: self.comp.release_mode.value() == CompReleaseParam::Two,
+                blend: self.comp.blend.value(),
             },
             oct: OctSettings {
                 on: self.oct.on.value(),
@@ -908,6 +980,7 @@ impl BassPedalboardParams {
                 dry: self.filter.dry.value(),
                 fx: self.filter.fx.value(),
                 decay_ms: self.filter.decay.value(),
+                band_pass: self.filter.mode.value() == FilterModeParam::BandPass,
             },
             chorus: ChorusSettings {
                 on: self.chorus.on.value(),
@@ -938,6 +1011,7 @@ impl BassPedalboardParams {
                 tone: self.fuzz.tone.value(),
                 blend: self.fuzz.blend.value(),
                 level_db: self.fuzz.level.value(),
+                bias: self.fuzz.bias.value(),
             },
             gate: GateSettings { on: self.gate.on.value(), threshold_db: self.gate.threshold.value(), release_ms: self.gate.release.value() },
             phaser: PhaserSettings {
@@ -953,6 +1027,9 @@ impl BassPedalboardParams {
                 depth: self.flanger.depth.value(),
                 feedback: self.flanger.feedback.value(),
                 mix: self.flanger.mix.value(),
+                log_sweep: self.flanger.sweep.value(),
+                through_zero: self.flanger.through_zero.value(),
+                regen_invert: self.flanger.regen_invert.value(),
             },
             tremolo: TremoloSettings {
                 on: self.tremolo.on.value(),
@@ -966,6 +1043,8 @@ impl BassPedalboardParams {
                 tone: self.reverb.tone.value(),
                 low_cut: self.reverb.low_cut.value(),
                 mix: self.reverb.mix.value(),
+                engine: self.reverb.engine.value(),
+                duck: self.reverb.duck.value(),
             },
             wah: WahSettings { on: self.wah.on.value(), position: self.wah.position.value(), q: self.wah.q.value(), mix: self.wah.mix.value() },
             freeze: FreezeSettings {

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A denser, clearer reverb for bass: an eight-line network with diffusers, and the plate as an option
@@ -137,3 +137,16 @@ Every engine is cheap. CPU does not decide between them.
 - Nothing changes in the plugin yet. The only code is `src/reverb_research.rs` (test-only), and `src/lib.rs` gains one `#[cfg(test)] mod reverb_research;` line.
 - The Dattorro values and tap table are as recalled; the plate stays an option until they are checked.
 - The measurements are for the prototypes' settings. The chosen values (8 lines, 40% damping, four diffusers) would be tuned by ear on a bass before release.
+
+## What was built
+
+Built into the Reverb pedal, with the research prototype removed:
+
+- **Network switch.** `reverb_engine` (Classic, Dense) on the pedal's footswitch, ids `classic` and `dense`. **Dense is the default**, as the user asked, so sessions that don't store the setting sound different from before. Classic is the old network, unchanged.
+- **Dense** is the eight-line Hadamard network with four input diffusers from the prototype, with T60 set by Decay (0.5 s at 0, 2 s at 0.5, 8 s at 1) and damping by Tone. Its loudness was matched to Classic within about 0.6 dB on a test burst. No allocation in `process`; no added latency.
+- **`reverb_duck`** (default 0, off): the wet dips while the bass plays, with a 10 ms attack, 250 ms release, full at -12 dBFS, on either network. It is shown as the fifth knob, DUCK.
+- **Not built, as the ADR says:** the Dattorro plate (its modulated allpasses wobble sustained low notes; left for a later ADR) and the spring.
+- **Open Reverb code** was not copied. The damping pole and Hadamard matrix are written from the prototype's formulas, so ADR 0002's licence check does not apply to them.
+- **Tests:** orthonormal matrix, measured T60 at the design value, echo density at 0.1 s, bounded and decaying output, loudness match, ducking, and the existing tail test on both networks.
+
+**Not verified:** the ADR asked for listening on a real bass before building. The chosen values (damping 0.4 at Tone 0.5, the diffuser gains) were not tuned by ear, so the sound needs a listen before release.

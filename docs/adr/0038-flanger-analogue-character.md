@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Making the flanger sound more like an analogue flanger, for bass
 
-The board's flanger (ADR 0018) is the simplest flanger that works: a sine-swept delay of 0.5 to 7.5 ms, read with linear interpolation, with a clean regen (0 to 90 %), the flanged copy high-passed at 150 Hz, and a dry/wet mix. This ADR researches what the analogue flangers do that it doesn't, measures the candidates in test-only prototypes, and recommends a design to approve. **Nothing here changes the plugin's sound.** The prototypes are in `src/flanger_research.rs` under `#[cfg(test)]`, the same way ADR 0025's changes were measured; they are not wired in.
+The board's flanger (ADR 0018) is the simplest flanger that works: a sine-swept delay of 0.5 to 7.5 ms, read with linear interpolation, with a clean regen (0 to 90 %), the flanged copy high-passed at 150 Hz, and a dry/wet mix. This ADR researches what the analogue flangers do that it doesn't, measures the candidates in test-only prototypes, and recommends a design to approve. The prototypes were test-only in `src/flanger_research.rs`; they are removed now that the pedal has the chosen changes (see "What was built").
 
 The rules stay the same: zero added latency, allocation-free `process`, a bit-exact bypass when off, no renamed or reused parameter ids, and every effect voiced for bass (keep the low end, track to 25 Hz).
 
@@ -152,6 +152,21 @@ Build options 1 and 2 first: they fix the two measured faults (a sterile loop, a
 - **CPU:** the loop filter and the soft clip are a few operations per sample; Hermite is about the cost of the linear read. The prototypes allocate nothing in their per-sample path, but the BBD prototype makes a new filter's coefficients every sample, which the real build would not do.
 - **Bass:** every option keeps the 150 Hz guard on the wet signal. Through-zero is the one that removes the most low end (gap 4); it stays off by default.
 - **Not decided here:** whether Hermite should change old sessions' sound, which is a call for the user (option 2). The default of a new switch is set so old sessions don't change, not because the new sound is worse.
+
+## What was built
+
+Accepted and built into the flanger (`src/effects.rs`), as the user asked for the researched sound to become the default:
+
+- **Option 1 (loop filter and saturation):** the regen loop goes through a 4.5 kHz one-pole and a `tanh` soft clip (`FLANGER_LOOP_LP_HZ`). This is on for every session with regen above zero. Built loop-only: the prototype's BBD sample-and-hold, anti-alias and reconstruction filter were not built (gap 7).
+- **Option 2 (Hermite interpolation):** the flanger's tap and the through-zero reference use `DelayLine::read_hermite` (new, in `src/dsp.rs`). `DelayLine::read` is unchanged for the other pedals.
+- **Option 3 (log-time sweep):** new `flanger_sweep` (a switch, LIN or LOG). Default off, which is the linear sweep old sessions had.
+- **Option 4 (through-zero):** new `flanger_through_zero`. Default off. When on: the swept tap against a fixed tap at the middle of the sweep, with the 150 Hz high-pass on the wet pair, and the output is `(1 - mix) × dry + mix × wet`.
+- **Option 5 (negative regen):** new `flanger_regen_invert`. Default off.
+- **Not built:** options 6 (clock modelling) and 7 (clock noise and compander), which the ADR says not to build.
+
+The new switches are in `Settings`, `FlangerParams` (the flanger's nested group, with the ids above, beside the old `flanger_*` ids), the editor (footer switches LIN/LOG, NO THRU/THRU 0, REGEN +/-) and `param_defaults_match_the_engine_defaults`. Old sessions load with the new switches off; their sound changes only through Hermite and the loop filter, which is what the user chose.
+
+Still to check: the listen on a real bass (ADR 0004), especially the through-zero low end at the low strings, which the tests only check at 40 Hz.
 
 ## Sources
 

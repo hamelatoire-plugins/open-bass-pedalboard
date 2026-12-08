@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Envelope filter research: a band-pass mode, a clean-low blend and a log Sens
 
-This records a research pass on the envelope filter (ADR 0015). It is not built on `main`. The measurements come from `src/envelope_research.rs`, a test-only prototype (`#[cfg(test)]`, not wired into the plugin). The recommendation is the set in "Recommended design" below, to be approved before it is built.
+This records a research pass on the envelope filter (ADR 0015) and the change built from it. The measurements come from `src/envelope_research.rs`, a test-only prototype that was removed when the change was built; its useful tests moved into `src/pedals.rs`. The built design is in "What was built" below.
 
 The filter today is a peak envelope follower (4 ms attack, Decay 20 ms to 1 s) driving a resonant state-variable low-pass from 90 Hz to 1.4 kHz on a log scale, with Sens as `sens = 2 + s * 40` and Q compensated by `1/sqrt(Q)`. Everything the research checked is measured against that.
 
@@ -127,6 +127,15 @@ Keep every current parameter id and add new ones beside them.
 - Adds `filter_mode`. Existing ids keep their meaning. Sessions without the new parameter load at Low-pass.
 - Changes the default sweep only if the Sens remap is not matched to today's default. Requires an A/B listen on a real bass before it is built.
 - Presets: the new parameter is saved with the board as usual; no preset key changes.
+
+## What was built
+
+The "Recommended design" is built, with these choices where the ADR left the question open:
+
+- **Mode (`filter_mode`, new id, enum Band-pass / Low-pass, shown as a BAND / LOW switch on the footer's left).** The default is Band-pass, the researched sound, which is a change from the ADR's first draft (Low-pass). Band-pass is the wet path's SVF band-pass, unity peak, plus the clean low: a 120 Hz second-order low-pass of the input at 0.5, added inside the wet path so FX scales it and FX off with Dry up is still the bass unchanged. Low-pass is the old path, with the same operations and no clean low.
+- **Sensitivity (`filter_sens`, same id, default 0.5).** Remapped to a log-in-level window: the envelope's level in dB maps linearly onto the sweep, over 30 dB, from -40 to -10 dBFS at the default. Higher Sensitivity moves the window to quieter levels. At -20 dBFS a normal pick is now mid-sweep, not at the top. This is a change to the default sweep, so old sessions (which load at the new default mode too) sound different. Not A/B-listened on a real bass yet.
+- **Not built:** the 1 ms attack option (small effect, low priority), the non-linear loop (not measured), and a Sens curve switch (the remap is one curve).
+- **Tests:** the window mapping, the band-pass keeping the low E's fundamental within 2 dB of the low-pass, FX off with Dry up unchanged in band-pass, the parameters' defaults, and the existing bypass and no-NaN tests. The prototype's baseline mapping test was dropped because the mapping it checked is replaced.
 
 ## Sources
 
