@@ -31,8 +31,7 @@ pub mod user_presets;
 pub mod crusher;
 pub mod filter;
 pub mod quantize;
-#[cfg(test)]
-mod cab_sim_research;
+pub mod cabinet;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
@@ -744,6 +743,51 @@ pub struct NamParams {
     pub normalize: BoolParam,
 }
 
+/// The built-in cabinet's speaker (ADR 0040). The variant ids are saved in sessions; add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabTypeParam {
+    #[id = "8x10"]
+    #[name = "8x10"]
+    EightTen,
+    #[id = "4x10"]
+    #[name = "4x10"]
+    FourTen,
+    #[id = "1x15"]
+    #[name = "1x15"]
+    OneFifteen,
+    #[id = "2x12"]
+    #[name = "2x12"]
+    TwoTwelve,
+}
+
+/// The built-in cabinet's enclosure (ADR 0040).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabEnclosureParam {
+    #[id = "ported"]
+    #[name = "Ported"]
+    Ported,
+    #[id = "sealed"]
+    #[name = "Sealed"]
+    Sealed,
+}
+
+/// The built-in cabinet's mic (ADR 0040): on or off the cone's axis, near or far from the grille.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabMicParam {
+    #[id = "on_near"]
+    #[name = "On-axis, near"]
+    OnNear,
+    #[id = "on_far"]
+    #[name = "On-axis, far"]
+    OnFar,
+    #[id = "off_near"]
+    #[name = "Off-axis, near"]
+    OffNear,
+    #[id = "off_far"]
+    #[name = "Off-axis, far"]
+    OffFar,
+}
+
 #[derive(Params)]
 pub struct CabParams {
     #[id = "on"]
@@ -756,6 +800,12 @@ pub struct CabParams {
     pub low_cut: FloatParam,
     #[id = "high_cut"]
     pub high_cut: FloatParam,
+    #[id = "type"]
+    pub cab_type: EnumParam<CabTypeParam>,
+    #[id = "enclosure"]
+    pub enclosure: EnumParam<CabEnclosureParam>,
+    #[id = "mic"]
+    pub mic: EnumParam<CabMicParam>,
 }
 
 impl Default for BassPedalboardParams {
@@ -995,6 +1045,9 @@ impl Default for BassPedalboardParams {
                     .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", amp::cab_low_cut_hz(v)))),
                 high_cut: FloatParam::new("Cab high cut", d.cab.high_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", amp::cab_high_cut_hz(v) / 1000.0))),
+                cab_type: EnumParam::new("Cab speaker", CabTypeParam::from_index(d.cab.cab_type)),
+                enclosure: EnumParam::new("Cab enclosure", CabEnclosureParam::from_index(d.cab.enclosure)),
+                mic: EnumParam::new("Cab mic", CabMicParam::from_index(d.cab.mic)),
             },
         }
     }
@@ -1200,6 +1253,9 @@ impl BassPedalboardParams {
                 level_db: self.cab.level.value(),
                 low_cut: self.cab.low_cut.value(),
                 high_cut: self.cab.high_cut.value(),
+                cab_type: self.cab.cab_type.value() as usize,
+                enclosure: self.cab.enclosure.value() as usize,
+                mic: self.cab.mic.value() as usize,
             },
         }
     }

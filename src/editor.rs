@@ -10,8 +10,9 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
+use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, CompDetectParam, CompReleaseParam, FilterModeParam, MainsParam, OctTrackParam, OpenBassPedalboard, PhaserCharacter, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
+use crate::cabinet;
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
 use crate::quantize::{quantize, QuantizeMode};
@@ -1090,6 +1091,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.cab.level, "LEVEL", "The level of the cabinet", p.cab.level.preview_normalized(0.0)),
         ]);
         cab_display(ui, display, p, files);
+        cab_selectors(ui, setter, display, p);
         }
         Kind::Merge => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "MERGE", color: MERGE, on: &p.merge.on, hover: "Joins the two paths back into one: a level and a pan for each, and a phase flip for B" });
@@ -2098,10 +2100,9 @@ fn cab_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     let status = files.loader.cab_status.lock().map(|s| s.clone()).unwrap_or_default();
     let rest = file_row(ui, &painter, rect, color, files, FileKind::Ir, &status.name, status.error.as_deref());
     let plot = rest.shrink2(Vec2::new(6.0, 6.0));
-    if status.response.is_empty() || plot.height() < 12.0 {
-        if status.name.is_empty() {
-            painter.text(rest.center(), Align2::CENTER_CENTER, "Load a cabinet IR (.wav)", FontId::proportional(10.0), DIM);
-        }
+    // With no IR response, the pedal plays the built-in cabinet (ADR 0040): its curve is drawn instead.
+    let built_in = status.response.is_empty();
+    if plot.height() < 12.0 {
         return;
     }
     let (lo, hi) = (20f32.ln(), 20_000f32.ln());
@@ -2110,14 +2111,55 @@ fn cab_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     let (low, high) = (cab_low_cut_hz(p.cab.low_cut.value()), cab_high_cut_hz(p.cab.high_cut.value()));
     painter.rect_filled(Rect::from_x_y_ranges(plot.left()..=x_of(low), plot.y_range()), 0.0, Color32::from_black_alpha(90));
     painter.rect_filled(Rect::from_x_y_ranges(x_of(high)..=plot.right(), plot.y_range()), 0.0, Color32::from_black_alpha(90));
-    let points: Vec<Pos2> = status
-        .response
-        .iter()
-        .enumerate()
-        .map(|(i, &db)| Pos2::new(x_of(response_frequency(i, RESPONSE_POINTS)), y_of(db)))
-        .collect();
+    let points: Vec<Pos2> = if built_in {
+        let (cab_type, enclosure, mic) = (p.cab.cab_type.value() as usize, p.cab.enclosure.value() as usize, p.cab.mic.value() as usize);
+        (0..RESPONSE_POINTS)
+            .map(|i| {
+                let f = response_frequency(i, RESPONSE_POINTS);
+                Pos2::new(x_of(f), y_of(cabinet::response_db(cab_type, enclosure, mic, f)))
+            })
+            .collect()
+    } else {
+        status.response.iter().enumerate().map(|(i, &db)| Pos2::new(x_of(response_frequency(i, RESPONSE_POINTS)), y_of(db))).collect()
+    };
     painter.add(Path::line(points, Stroke::new(2.0, color)));
-    painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, format!("{:.0} ms", status.seconds * 1000.0), FontId::proportional(9.0), DIM);
+    if built_in {
+        painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, "BUILT-IN", FontId::proportional(9.0), DIM);
+    } else {
+        painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, format!("{:.0} ms", status.seconds * 1000.0), FontId::proportional(9.0), DIM);
+    }
+}
+
+/// The built-in cabinet's speaker, enclosure and mic (ADR 0040), each clicked to the next one.
+/// They sit under the display, as the other pedals' footer switches do.
+fn cab_selectors(ui: &mut egui::Ui, setter: &ParamSetter, display: Rect, p: &BassPedalboardParams) {
+    const SPEAKERS: [&str; cabinet::TYPES] = ["8x10", "4x10", "1x15", "2x12"];
+    const ENCLOSURES: [&str; cabinet::ENCLOSURES] = ["PORTED", "SEALED"];
+    const MICS: [&str; cabinet::MICS] = ["ON NEAR", "ON FAR", "OFF NEAR", "OFF FAR"];
+    let on = p.cab.on.value();
+    let y = display.bottom() + 21.0;
+    let mut x = display.left();
+    let speaker = p.cab.cab_type.value() as usize;
+    let enclosure = p.cab.enclosure.value() as usize;
+    let mic = p.cab.mic.value() as usize;
+    let items = [
+        (SPEAKERS[speaker], "The built-in cabinet's speaker: a small one is brighter, a big one darker. Click for the next one"),
+        (ENCLOSURES[enclosure], "Ported: a vented box, tighter at the tuning with a bass bump. Sealed: a softer, tighter bottom. Click to switch"),
+        (MICS[mic], "The mic: on the cone's axis or off it, and near the grille (a bass lift) or far. Click for the next one"),
+    ];
+    for (i, (text, hover)) in items.into_iter().enumerate() {
+        let width = (text.chars().count() as f32 * 6.5 + 14.0).max(34.0);
+        let button = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 18.0));
+        let label = egui::RichText::new(text).size(9.5).color(if on { TEXT } else { LABEL });
+        if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(40))).on_hover_text(hover).clicked() {
+            match i {
+                0 => set(setter, &p.cab.cab_type, CabTypeParam::from_index((speaker + 1) % cabinet::TYPES)),
+                1 => set(setter, &p.cab.enclosure, CabEnclosureParam::from_index((enclosure + 1) % cabinet::ENCLOSURES)),
+                _ => set(setter, &p.cab.mic, CabMicParam::from_index((mic + 1) % cabinet::MICS)),
+            }
+        }
+        x += width + 4.0;
+    }
 }
 
 /// A knob with its name and value under it. Drag up and down to turn it (hold Shift for fine
