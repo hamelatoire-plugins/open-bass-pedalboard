@@ -7,10 +7,10 @@ use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
 use crate::preset_menu::BoardPresets;
 use crate::pedals::{
-    comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
+    comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
 };
-use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
+use crate::{BassPedalboardParams, CompDetectParam, CompReleaseParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
@@ -843,10 +843,26 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.comp.attack, "ATTACK", "How fast it clamps down. Slower lets the start of each note through for more punch", 0.0).short("ATK"),
             Knob::new(&p.comp.release, "RELEASE", "How fast it lets go after the note gets quieter", 0.0).short("REL"),
             Knob::new(&p.comp.output, "OUTPUT", "The level out of the compressor. Raise it to make up what the compression takes off", p.comp.output.preview_normalized(0.0)).short("OUT"),
+            Knob::new(&p.comp.blend, "BLEND", "How much compressed sound is mixed with the note. 100% is full compression; less keeps the attack", p.comp.blend.preview_normalized(0.0)).short("BLND"),
         ]);
         comp_display(ui, display, p, shared);
+        let on = p.comp.on.value();
+        // The detector and the release, on the left; the ratio on the right.
+        let detect = p.comp.detect.value();
+        let detect_text = p.comp.detect.to_string();
+        if footer_switch_at(ui, display, 6.0, &detect_text, on, "RMS follows the average level over 20 ms, so a held note stays steady. Peak follows every cycle, which ripples on low notes. Click to switch") {
+            let next = if detect == CompDetectParam::Rms { CompDetectParam::Peak } else { CompDetectParam::Rms };
+            set(setter, &p.comp.detect, next);
+        }
+        let release_mode = p.comp.release_mode.value();
+        let release_text = p.comp.release_mode.to_string();
+        let release_x = 6.0 + footer_width(&detect_text) + 4.0;
+        if footer_switch_at(ui, display, release_x, &release_text, on, "2 stage: a short release for a quick note, a longer one after a sustained note. 1 stage: one release. Click to switch") {
+            let next = if release_mode == CompReleaseParam::Two { CompReleaseParam::Single } else { CompReleaseParam::Two };
+            set(setter, &p.comp.release_mode, next);
+        }
         let ratio = p.comp.ratio.value();
-        if footer_switch(ui, display, &p.comp.ratio.to_string(), p.comp.on.value(), "Ratio: 4:1 is gentle, 20:1 is close to a limiter. Click for the next one") {
+        if footer_switch(ui, display, &p.comp.ratio.to_string(), on, "Ratio: 4:1 is gentle, 20:1 is close to a limiter. Click for the next one") {
             let next = RatioParam::from_index((ratio as usize + 1) % RatioParam::variants().len());
             set(setter, &p.comp.ratio, next);
         }
@@ -1281,6 +1297,8 @@ fn comp_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Sh
         return;
     }
     let (input, ratio) = (p.comp.input.value(), p.comp.ratio.value().ratio());
+    // The RMS detector reads COMP_RMS_CAL_DB above the level, so the curve shifts with it.
+    let cal = if p.comp.detect.value() == CompDetectParam::Rms { COMP_RMS_CAL_DB } else { 0.0 };
     let to_pos = |level: f32, out: f32| {
         Pos2::new(plot.left() + (level + 48.0) / 48.0 * plot.width(), plot.bottom() - ((out + 48.0) / 48.0).clamp(0.0, 1.0) * plot.height())
     };
@@ -1289,12 +1307,12 @@ fn comp_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Sh
     let curve: Vec<Pos2> = (0..=96)
         .map(|i| {
             let level = -48.0 + i as f32 * 0.5;
-            to_pos(level, level + comp_gain_db(level + input, ratio))
+            to_pos(level, level + comp_gain_db(level + input + cal, ratio))
         })
         .collect();
     painter.add(Path::line(curve, Stroke::new(2.0, color)));
     // Where the threshold falls for this Input setting.
-    let knee = COMP_THRESHOLD_DB - input;
+    let knee = COMP_THRESHOLD_DB - input - cal;
     if knee > -48.0 {
         painter.circle_filled(to_pos(knee, knee + comp_gain_db(COMP_THRESHOLD_DB, ratio)), 3.0, color);
     }
@@ -1421,9 +1439,23 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
 /// A small two-way switch in a pedal's footer, opposite its ON/OFF label, under `display`.
 /// Returns true when clicked.
 fn footer_switch(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
-    // 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
-    let width = (text.chars().count() as f32 * 7.0 + 18.0).max(42.0);
-    let button = Rect::from_min_size(Pos2::new(display.right() - width, display.bottom() + 21.0), Vec2::new(width, 18.0));
+    let width = footer_width(text);
+    footer_button(ui, Pos2::new(display.right() - width, display.bottom() + 21.0), width, text, on, hover)
+}
+
+/// A footer switch at `x` from the display's left edge, for a pedal with two on one side.
+fn footer_switch_at(ui: &mut egui::Ui, display: Rect, x: f32, text: &str, on: bool, hover: &str) -> bool {
+    let width = footer_width(text);
+    footer_button(ui, Pos2::new(display.left() + x, display.bottom() + 21.0), width, text, on, hover)
+}
+
+/// 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
+fn footer_width(text: &str) -> f32 {
+    (text.chars().count() as f32 * 7.0 + 18.0).max(42.0)
+}
+
+fn footer_button(ui: &mut egui::Ui, at: Pos2, width: f32, text: &str, on: bool, hover: &str) -> bool {
+    let button = Rect::from_min_size(at, Vec2::new(width, 18.0));
     let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
     ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
 }

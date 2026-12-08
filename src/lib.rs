@@ -34,8 +34,6 @@ pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
 #[cfg(test)]
-mod compressor_research;
-#[cfg(test)]
 mod envelope_research;
 pub mod filter;
 pub mod quantize;
@@ -175,6 +173,35 @@ pub struct CompParams {
     /// took its place (ADR 0011).
     #[id = "sustain"]
     pub legacy_sustain: FloatParam,
+    /// The detector: Peak is the legacy one (ADR 0026). The default is RMS.
+    #[id = "detect"]
+    pub detect: EnumParam<CompDetectParam>,
+    /// The release: 1 stage is the legacy one. The default is 2 stages (ADR 0026).
+    #[id = "release_mode"]
+    pub release_mode: EnumParam<CompReleaseParam>,
+    /// Blend: how much of the compressed signal is mixed with the input (ADR 0026).
+    #[id = "blend"]
+    pub blend: FloatParam,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompDetectParam {
+    #[id = "peak"]
+    #[name = "Peak"]
+    Peak,
+    #[id = "rms"]
+    #[name = "RMS"]
+    Rms,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompReleaseParam {
+    #[id = "single"]
+    #[name = "1 stage"]
+    Single,
+    #[id = "two"]
+    #[name = "2 stage"]
+    Two,
 }
 
 #[derive(Params)]
@@ -626,6 +653,9 @@ impl Default for BassPedalboardParams {
                 ratio: EnumParam::new("Ratio", RatioParam::Four),
                 output: db_param("Comp output", d.comp.output_db, -12.0, 24.0),
                 legacy_sustain: percent("Sustain (v0.1.0)", 0.5).hide(),
+                detect: EnumParam::new("Detector", if d.comp.rms { CompDetectParam::Rms } else { CompDetectParam::Peak }),
+                release_mode: EnumParam::new("Release mode", if d.comp.two_stage { CompReleaseParam::Two } else { CompReleaseParam::Single }),
+                blend: percent("Comp blend", d.comp.blend),
             },
             oct: OctParams {
                 on: BoolParam::new("Octaver", d.oct.on),
@@ -871,6 +901,9 @@ impl BassPedalboardParams {
                 release_ms: self.comp.release.value(),
                 ratio: self.comp.ratio.value().ratio(),
                 output_db: self.comp.output.value(),
+                rms: self.comp.detect.value() == CompDetectParam::Rms,
+                two_stage: self.comp.release_mode.value() == CompReleaseParam::Two,
+                blend: self.comp.blend.value(),
             },
             oct: OctSettings {
                 on: self.oct.on.value(),
