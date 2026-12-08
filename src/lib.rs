@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
 pub mod amp;
-#[cfg(test)]
-mod fuzz_research;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
@@ -410,6 +408,8 @@ pub struct FuzzParams {
     pub blend: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
+    #[id = "bias"]
+    pub bias: FloatParam,
 }
 
 #[derive(Params)]
@@ -423,6 +423,27 @@ pub struct GateParams {
 }
 
 /// The parameters every sweeping modulation effect has.
+#[derive(Params)]
+pub struct FlangerParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    /// Added with ADR 0038; off keeps old sessions as they were.
+    #[id = "sweep"]
+    pub sweep: BoolParam,
+    #[id = "through_zero"]
+    pub through_zero: BoolParam,
+    #[id = "regen_invert"]
+    pub regen_invert: BoolParam,
+}
+
 #[derive(Params)]
 pub struct ModParams {
     #[id = "on"]
@@ -582,7 +603,7 @@ pub struct BassPedalboardParams {
     #[nested(id_prefix = "phaser", group = "Phaser")]
     pub phaser: ModParams,
     #[nested(id_prefix = "flanger", group = "Flanger")]
-    pub flanger: ModParams,
+    pub flanger: FlangerParams,
     #[nested(id_prefix = "trem", group = "Tremolo")]
     pub tremolo: TremoloParams,
     #[nested(id_prefix = "reverb", group = "Reverb")]
@@ -746,6 +767,7 @@ impl Default for BassPedalboardParams {
                 tone: percent("Fuzz tone", d.fuzz.tone),
                 blend: percent("Fuzz clean lows", d.fuzz.blend),
                 level: db_param("Fuzz level", d.fuzz.level_db, -18.0, 12.0),
+                bias: percent("Fuzz bias", d.fuzz.bias),
             },
             gate: GateParams {
                 on: BoolParam::new("Noise gate", d.gate.on),
@@ -761,7 +783,7 @@ impl Default for BassPedalboardParams {
                 feedback: percent("Phaser resonance", d.phaser.feedback),
                 mix: percent("Phaser mix", d.phaser.mix),
             },
-            flanger: ModParams {
+            flanger: FlangerParams {
                 on: BoolParam::new("Flanger", d.flanger.on),
                 rate: FloatParam::new("Flanger rate", d.flanger.rate_hz, FloatRange::Skewed { min: 0.05, max: 5.0, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
@@ -769,6 +791,9 @@ impl Default for BassPedalboardParams {
                 depth: percent("Flanger depth", d.flanger.depth),
                 feedback: percent("Flanger regen", d.flanger.feedback),
                 mix: percent("Flanger mix", d.flanger.mix),
+                sweep: BoolParam::new("Flanger log sweep", d.flanger.log_sweep),
+                through_zero: BoolParam::new("Flanger through zero", d.flanger.through_zero),
+                regen_invert: BoolParam::new("Flanger inverted regen", d.flanger.regen_invert),
             },
             tremolo: TremoloParams {
                 on: BoolParam::new("Tremolo", d.tremolo.on),
@@ -962,6 +987,7 @@ impl BassPedalboardParams {
                 tone: self.fuzz.tone.value(),
                 blend: self.fuzz.blend.value(),
                 level_db: self.fuzz.level.value(),
+                bias: self.fuzz.bias.value(),
             },
             gate: GateSettings { on: self.gate.on.value(), threshold_db: self.gate.threshold.value(), release_ms: self.gate.release.value() },
             phaser: PhaserSettings {
@@ -977,6 +1003,9 @@ impl BassPedalboardParams {
                 depth: self.flanger.depth.value(),
                 feedback: self.flanger.feedback.value(),
                 mix: self.flanger.mix.value(),
+                log_sweep: self.flanger.sweep.value(),
+                through_zero: self.flanger.through_zero.value(),
+                regen_invert: self.flanger.regen_invert.value(),
             },
             tremolo: TremoloSettings {
                 on: self.tremolo.on.value(),

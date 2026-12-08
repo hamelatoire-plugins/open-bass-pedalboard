@@ -938,6 +938,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.fuzz.fuzz, "FUZZ", "How hard it's pushed, from grit to a square-wave buzz", 0.0),
             Knob::new(&p.fuzz.tone, "TONE", "Darker to brighter", 0.0),
             Knob::new(&p.fuzz.blend, "LOWS", "Clean bass under the fuzz, below about 250 Hz, so the fundamental stays solid", 0.0),
+            Knob::new(&p.fuzz.bias, "BIAS", "How much a loud note sags the clipper, so a decaying note breaks up and sputters. 0 is the static fuzz", 0.0),
             Knob::new(&p.fuzz.level, "LEVEL", "The level of the fuzz", p.fuzz.level.preview_normalized(0.0)),
         ]);
         fuzz_display(ui, display, p);
@@ -969,6 +970,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.flanger.mix, "MIX", "The level of the flanged copy", 0.0),
         ]);
         sweep_display(ui, display, FLANGER, p.flanger.on.value(), p.flanger.rate.value(), p.flanger.depth.value(), &p.flanger.rate.to_string());
+        let (sweep, thru, invert) = (p.flanger.sweep.value(), p.flanger.through_zero.value(), p.flanger.regen_invert.value());
+        let switches = [
+            (if sweep { "LOG" } else { "LIN" }, "LIN sweeps the delay evenly; LOG moves through octaves at the same rate, like a tape or BBD", sweep, &p.flanger.sweep),
+            (if thru { "THRU 0" } else { "NO THRU" }, "THRU 0 sweeps the wet through zero for the classic whoosh. The lows are kept out", thru, &p.flanger.through_zero),
+            (if invert { "REGEN -" } else { "REGEN +" }, "REGEN - inverts the feedback for a hollow, comb-like sound", invert, &p.flanger.regen_invert),
+        ];
+        let labels: Vec<(&str, bool, &str)> = switches.iter().map(|(t, h, v, _)| (*t, *v, *h)).collect();
+        if let Some(i) = footer_row(ui, display, &labels, p.flanger.on.value()) {
+            set(setter, switches[i].3, !switches[i].2);
+        }
         }
         Kind::Tremolo => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "TREMOLO", color: TREMOLO, on: &p.tremolo.on, hover: "The volume pulses up and down" });
@@ -1438,6 +1449,23 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
 
 /// A small two-way switch in a pedal's footer, opposite its ON/OFF label, under `display`.
 /// Returns true when clicked.
+/// Several footer switches in a row under the display, right-aligned. Returns the one clicked, if any.
+fn footer_row(ui: &mut egui::Ui, display: Rect, items: &[(&str, bool, &str)], on: bool) -> Option<usize> {
+    let mut right = display.right();
+    let mut clicked = None;
+    for (i, (text, value, hover)) in items.iter().enumerate().rev() {
+        let width = (text.chars().count() as f32 * 7.0 + 18.0).max(42.0);
+        let button = Rect::from_min_size(Pos2::new(right - width, display.bottom() + 21.0), Vec2::new(width, 18.0));
+        let color = if on && *value { TEXT } else { LABEL };
+        let text = egui::RichText::new(*text).size(10.0).color(color);
+        if ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(*hover).clicked() {
+            clicked = Some(i);
+        }
+        right = button.left() - 4.0;
+    }
+    clicked
+}
+
 fn footer_switch(ui: &mut egui::Ui, display: Rect, text: &str, on: bool, hover: &str) -> bool {
     let width = footer_width(text);
     footer_button(ui, Pos2::new(display.right() - width, display.bottom() + 21.0), width, text, on, hover)
