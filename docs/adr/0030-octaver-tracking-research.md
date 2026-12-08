@@ -1,12 +1,12 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Better octave tracking for the octaver: lock-out, a level gate, and a chord rule
 
-The octaver (ADR 0004, ADR 0012) is an analogue-style flip-flop: it flips a square wave on every upward zero crossing of the note, after a 260 Hz low-pass. It's accurate on a single pluck, but it breaks on a two-note chord and smears the note's decay. This ADR records the research, the prototypes and their measurements, and recommends a change. Nothing in `pedals.rs` changes until this ADR is accepted.
+The octaver (ADR 0004, ADR 0012) is an analogue-style flip-flop: it flips a square wave on every upward zero crossing of the note, after a 260 Hz low-pass. It's accurate on a single pluck, but it breaks on a two-note chord and smears the note's decay. This ADR records the research, the prototypes and their measurements, and recommends a change. The tracked mode is built now; the prototype file is gone and its useful tests are in `pedals.rs`.
 
-The prototypes are test-only (`src/octaver_research.rs`, behind `#[cfg(test)]`) and not wired into the plugin. Run `cargo test --lib octaver_research -- --nocapture` to reproduce the table below.
+The prototypes were test-only (`src/octaver_research.rs`, since deleted) and are not in the plugin's build. The table below is from that file, run before it was deleted.
 
 ## How real octavers work
 
@@ -103,3 +103,24 @@ Implementation sketch for when this is accepted: `Settings` gets the new field, 
 - Nothing in the plugin changes until this is accepted. The prototypes are test-only and not wired in.
 - Once accepted, the `Tracked` mode becomes a new user choice, and `Classic` remains the default.
 - The measurements are on synthetic signals. They say the dead time and the gate work mechanically. They don't say the sound is better; that needs a listen on a real bass.
+
+## Decision and what was built
+
+Accepted, with two changes to the recommendation and the fast-passage question answered:
+
+- **Default is Tracked, not Classic.** The recommendation kept `Classic` as the default so old sessions sound the same. The owner asked for the researched sound to be the default, so a new session and any session or preset that doesn't save the tracking parameter now get `Tracked`. Sessions saved before this change will sound different, by design. `Classic` stays selectable and is bit-exact with the octaver before this change (`classic_octaver_is_bit_exact_with_the_flip_before_tracking`).
+- **Sub2 is gated too.** The ADR only mentions the sub; the -2 octave takes the same tracker and gate, so both octaves down follow the note. +1 octave is not gated, as it is unchanged by tracking.
+- The sine-shaped sub and polyphonic octaves stay out, as the ADR says.
+
+**Built** in `src/pedals.rs` (`Octaver`, `OctaveChannel`, `OctSettings::tracked`):
+- `oct_track`, a new enum parameter (`classic` / `tracked`, shown as a CLASSIC / TRACKED switch in the octaver's footer), beside the existing octaver ids, which don't change.
+- Tracked: the flip is set only on accepted crossings. A crossing within 0.6 of the tracked period of the last seen one is ignored; the period is the average of accepted intervals (0.8/0.2), reset after a gap of more than two periods. Sub and -2 octave are multiplied by a gate: 1 while the level is above 1% of a slow peak (-40 dB), smoothed by a 20 Hz low-pass.
+- Zero latency; no allocation in `process`; `Octaver::latency` is unchanged.
+
+**Fast-passage question (answered):** the 30% of "off" cycles is one cycle per note change, not a tracking failure. A flip-flop sub cycle spans two note cycles, so the cycle that crosses a change of pitch sounds at neither note. Diagnosis: every off cycle in both variants starts within one note of a boundary (at 126–149 ms into each 150 ms note); the lock-out doesn't change them. The lock-out can't fix this without a different design, so it stays as a known limit of the flip. Not a re-lock problem; the 40 ms skip is not the cause.
+
+**Prototype constant:** the prototype's `PEAK_DECAY` is 0.999999, which is about 21 s to 1/e at 48 kHz; its comment said about 2 s. The measurements used 0.999999, so it is kept. A shorter decay would gate quieter notes sooner after a loud one; that's a listening question.
+
+**Tests moved into `pedals.rs`:** the chord test (sub stays at E1/2 on 90% of cycles) and the gate test (the classic flip rings on at 1.5 s after a 0.3 s pluck; Tracked is silent). The plucks test (0% off cycles) is in the measurements above, not in the code.
+
+**Not done:** the listening test on a real bass (DI and amped, low B and E, a chord, a decay). The sound claim is still unjudged by ear.

@@ -10,7 +10,7 @@ use crate::pedals::{
     comp_gain_db, eq_band, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ,
 };
-use crate::{BassPedalboardParams, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
+use crate::{BassPedalboardParams, OctTrackParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
@@ -860,6 +860,10 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.oct.sub2, "-2 OCT", "The level of the note two octaves below, for synth-like depth", 0.0).short("-2"),
         ]);
         octave_display(ui, display, p);
+        let tracked = p.oct.track.value() == OctTrackParam::Tracked;
+        if footer_switch(ui, display, if tracked { "TRACKED" } else { "CLASSIC" }, p.oct.on.value(), "TRACKED locks out a double crossing, gates the octaves when the note stops and follows the lowest note of a chord. CLASSIC is the flip as before. Click to switch") {
+            set(setter, &p.oct.track, if tracked { OctTrackParam::Classic } else { OctTrackParam::Tracked });
+        }
         }
         Kind::Drive => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "AMP DRIVE", color: DRIVE, on: &p.drive.on, hover: "An amp-style drive and tone stack, from clean warmth to grit" });
