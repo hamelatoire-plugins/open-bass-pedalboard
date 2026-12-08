@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Tuner for bass: stiff strings read sharp, and a stretch fit fixes it
@@ -128,6 +128,18 @@ Before any of this is built, option S needs a release timing, and a noise test a
 
 ## Build notes
 
-- The prototype is test-only: `src/tuner_research.rs`, registered as `#[cfg(test)] mod tuner_research;` directly after `pub mod crusher;` in `src/lib.rs`. It is not built into the plugin.
+- The prototype was test-only and is removed in the build (see What was built).
 - Tests: `variant_zero_matches_the_shipped_analyzer` (the harness is the shipped tracker), `research_numbers_are_sane` (the shipped tracker holds each steady bass note with no dropouts and within 5 cents), and `tuner_research_report` (prints every table above).
-- `cargo test --lib` passes: 238 passed, 5 ignored.
+- `cargo test --lib` passed on the prototype: 238 passed, 5 ignored. The prototype is removed; its tests are now in `src/pedals.rs` and `src/stretch_fit.rs`.
+
+## What was built
+
+- **Fast needle, unchanged:** `src/pitch.rs` and `src/analyzer.rs` are untouched. The needle still moves from the shipped tracker (ADR 0026).
+- **Stretch fit (option S):** `src/stretch_fit.rs`, beside them. It takes the last 0.4 s, Hann-windowed and zero-padded four times, and fits the stretched partials by least squares. All buffers and the FFT plan are made in `new`, so `push` and `estimate` allocate nothing. It runs only after the fast note has held 24 analyses in a row (0.4 s), then twice a second (`src/effects.rs`, `Tuner`). It clears on a note change or when the tuner turns off.
+- **Release cost:** `cargo test --release --lib stretch_fit_release_timing -- --ignored` gives 678 µs per estimate on the build machine: about 0.14 % of one core at two estimates a second.
+- **Readout:** a number to 0.1 cent in the top corner of the screen, from the fit, shown as `-- c` until the lock. The needle is still the fast reading.
+- **Colour bands:** green within ±0.5 cent, amber within ±5, red beyond. These replace the old bands (3 and 15 cents) on both the needle and the number. The fit's number colours the display once it is shown.
+- **A4 reference:** a new parameter `tuner_reference`, 430 to 450 Hz, default 440, under the MUTE switch. It is a display setting only: the detector doesn't use it. It also sits in `TunerSettings::reference_hz`, `Readout`, and `Shared`.
+- **Replaced controls:** none. The old bands were fixed constants, not parameters, so no hidden parameter was needed.
+- **Tests:** moved from the prototype into `src/pedals.rs` (`builtin_tuner_tests`) and `src/stretch_fit.rs`. They cover the stiffness sweep (B = 0 to 5e-4, all five frequencies, within 0.1 cent), a quiet note at a tenth of the level with the same noise (within 0.5 cent), the fit waiting for a full window, the fit clearing when the tuner turns off, and the reference changing only the cents.
+- **Not measured:** the stiffness values are still assumed (see Caveats). The editor layout has not been checked in a host or the standalone.

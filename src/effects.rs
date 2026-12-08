@@ -8,8 +8,9 @@ use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
 use crate::pedals::{Frame, MAX_CHANNELS};
+use crate::stretch_fit::StretchFit;
 use nice_plug::prelude::Enum;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn mono(frame: &Frame, n: usize) -> f32 {
     frame[..n].iter().sum::<f32>() / n.max(1) as f32
@@ -27,24 +28,56 @@ pub struct TunerSettings {
     pub on: bool,
     /// Silence the output while the tuner is on, as a tuner pedal does.
     pub mute: bool,
+    /// The A4 the readout is measured against, in Hz (ADR 0049): 430 to 450, 440 by default.
+    pub reference_hz: f32,
 }
+
+/// Analyses in a row on one note before the stretch fit runs: 0.4 s at 60 analyses a second.
+const FIT_AFTER: usize = 24;
+/// Then the stretch fit runs every this many analyses: twice a second.
+const FIT_EVERY: usize = 30;
 
 pub struct Tuner {
     pub(crate) fade: Fade,
+    /// The fast needle (ADR 0026), from `analyzer.rs` and `pitch.rs`, unchanged.
     analyzer: Analyzer,
+    /// The stretch fit's cents readout (ADR 0049), beside the needle.
+    fit: StretchFit,
     mute: bool,
     on: bool,
+    reference_hz: f32,
+    /// Analyses in a row that read the same note, and that note's last reading (0 for none).
+    steady: usize,
+    last_hz: f32,
+    /// The stretch fit's note in Hz, or 0 before the lock or with none.
+    fit_hz: f32,
 }
 
 impl Tuner {
     pub fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), analyzer: Analyzer::new(sr), mute: true, on: false }
+        Self {
+            fade: Fade::new(false, sr),
+            analyzer: Analyzer::new(sr),
+            fit: StretchFit::new(sr),
+            mute: true,
+            on: false,
+            reference_hz: 440.0,
+            steady: 0,
+            last_hz: 0.0,
+            fit_hz: 0.0,
+        }
     }
 
     pub fn set(&mut self, s: &TunerSettings) {
         self.fade.set(s.on);
+        if s.on != self.on {
+            // A change of state starts the readout afresh, so no window from before is used.
+            self.clear_fit();
+            self.fit.reset();
+        }
         self.mute = s.mute;
         self.on = s.on;
+        self.reference_hz = s.reference_hz;
     }
 
     /// The note being played, in Hz, or 0 with no clear note or the tuner off.
@@ -56,13 +89,32 @@ impl Tuner {
         }
     }
 
+    /// The stretch fit's note in Hz, or 0 until a note has been steady for 0.4 s, or with the
+    /// tuner off.
+    pub fn fit_hz(&self) -> f32 {
+        if self.on {
+            self.fit_hz
+        } else {
+            0.0
+        }
+    }
+
+    /// The A4 the readout is measured against, in Hz.
+    pub fn reference_hz(&self) -> f32 {
+        self.reference_hz
+    }
+
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
         if fade == 0.0 {
             return;
         }
         // It listens to what comes into it, and passes it on unless muted.
-        self.analyzer.push(mono(frame, n));
+        let x = mono(frame, n);
+        self.fit.push(x);
+        if self.analyzer.push(x) {
+            self.after_analysis();
+        }
         if self.mute {
             for x in &mut frame[..n] {
                 *x -= *x * fade;
@@ -70,8 +122,33 @@ impl Tuner {
         }
     }
 
+    /// Runs after each fast analysis: counts how long the note has held, and once it has held
+    /// for a full window, runs the stretch fit now and then.
+    fn after_analysis(&mut self) {
+        let Some(hz) = self.analyzer.freq() else {
+            self.clear_fit();
+            return;
+        };
+        let same = self.last_hz > 0.0 && (hz / self.last_hz).log2().abs() < 1.0 / 12.0;
+        self.steady = if same { self.steady + 1 } else { 1 };
+        self.last_hz = hz;
+        if self.steady < FIT_AFTER {
+            self.fit_hz = 0.0;
+        } else if (self.steady - FIT_AFTER) % FIT_EVERY == 0 {
+            self.fit_hz = self.fit.estimate(hz).unwrap_or(0.0);
+        }
+    }
+
+    fn clear_fit(&mut self) {
+        self.steady = 0;
+        self.last_hz = 0.0;
+        self.fit_hz = 0.0;
+    }
+
     pub fn reset(&mut self) {
         self.analyzer.reset();
+        self.fit.reset();
+        self.clear_fit();
     }
 }
 
@@ -868,8 +945,6 @@ pub struct PhaserSettings {
     pub depth: f32,
     pub feedback: f32,
     pub mix: f32,
-    /// The mild JFET stage (ADR 0033) rather than the ideal all-pass.
-    pub jfet: bool,
 }
 
 const PHASER_STAGES: usize = 4;
@@ -920,7 +995,7 @@ impl Phaser {
             lows: [[Biquad::new(Coeffs::lowpass(sr, PHASER_CROSSOVER_HZ, 0.707)); 2]; MAX_CHANNELS],
             highs: [[Biquad::new(Coeffs::highpass(sr, PHASER_CROSSOVER_HZ, 0.707)); 2]; MAX_CHANNELS],
             phase: 0.0,
-            s: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.5, feedback: 0.3, mix: 1.0, jfet: true },
+            s: PhaserSettings { on: false, rate_hz: 0.5, depth: 0.5, feedback: 0.3, mix: 1.0 },
         }
     }
 
@@ -942,7 +1017,6 @@ impl Phaser {
         // The JFET's saturation constants, once per frame (they depend on nothing per sample).
         let k_tb = (PHASER_JFET_DRIVE * PHASER_JFET_BIAS).tanh();
         let k_den = PHASER_JFET_DRIVE * (1.0 - k_tb * k_tb);
-        let jfet = self.s.jfet;
         for (c, x) in frame[..n].iter_mut().enumerate() {
             // The right channel's sweep runs a quarter cycle ahead.
             let lfo = 0.5 + 0.5 * ((self.phase + 0.25 * c as f32) * TAU).sin();
@@ -953,16 +1027,15 @@ impl Phaser {
             let lows = self.lows[c][1].process(first);
             let first = self.highs[c][0].process(*x);
             let highs = self.highs[c][1].process(first);
-            // With the JFET stage the feedback is saturated too, which keeps the resonance bounded
-            // (ADR 0033): a loud note in the loop would otherwise run the stages out of their
-            // linear range and the peak would climb.
-            let fb = if jfet { (PHASER_JFET_FB * self.last[c]).tanh() / PHASER_JFET_FB } else { self.last[c] };
+            // The JFET stage saturates the feedback too, which keeps the resonance bounded (ADR
+            // 0033): a loud note in the loop would otherwise run the stages out of their linear
+            // range and the peak would climb.
+            let fb = (PHASER_JFET_FB * self.last[c]).tanh() / PHASER_JFET_FB;
             let mut y = highs + fb * self.s.feedback.clamp(0.0, 0.9);
             for z in &mut self.state[c] {
-                // A first-order all-pass as a trapezoidal integrator. Its response is the same
-                // as the bilinear all-pass y = a*x + z, and with the JFET stage the input to the
-                // integrator is saturated.
-                let input = if jfet { jfet_sat(y - *z, k_tb, k_den) } else { y - *z };
+                // A first-order all-pass as a trapezoidal integrator, with the JFET stage's
+                // saturated input (ADR 0033).
+                let input = jfet_sat(y - *z, k_tb, k_den);
                 let v = gg * input;
                 let lp = v + *z;
                 *z = flush(lp + v);
@@ -1108,32 +1181,153 @@ impl Flanger {
 
 // --------------------------------------------------------------------- tremolo
 
+/// The tremolo's LFO shape (ADR 0044). Saved by number: add new shapes at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloShape {
+    Sine,
+    /// A choppy square wave instead of a smooth sine.
+    Square,
+    /// An LED and a photoresistor: the light rises fast and falls back slowly, so the dip is
+    /// quick and the swell slow.
+    Optical,
+}
+
+/// Which bands the tremolo moves (ADR 0044). Pulse moves the full band; Steady keeps the lows
+/// below the crossover level and pulses only the top, as a bass amp's tremolo does; Opposite
+/// moves the lows against the top, the harmonic tremolo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloLows {
+    Pulse,
+    Steady,
+    Opposite,
+}
+
+/// The right channel's phase against the left (ADR 0044): Same is mono, Opposite is auto-pan,
+/// and its mono sum doesn't move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloStereo {
+    Same,
+    Opposite,
+}
+
+/// Tempo sync (ADR 0044): Free runs at the rate knob, and each other choice runs one LFO cycle
+/// per division of the host's tempo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremoloSync {
+    Free,
+    Bar,
+    Half,
+    Quarter,
+    DottedQuarter,
+    Eighth,
+    TripletEighth,
+    Sixteenth,
+}
+
+impl TremoloSync {
+    /// The beats in one LFO cycle, or None when the rate is free.
+    pub fn beats_per_cycle(self) -> Option<f64> {
+        match self {
+            TremoloSync::Free => None,
+            TremoloSync::Bar => Some(4.0),
+            TremoloSync::Half => Some(2.0),
+            TremoloSync::Quarter => Some(1.0),
+            TremoloSync::DottedQuarter => Some(1.5),
+            TremoloSync::Eighth => Some(0.5),
+            TremoloSync::TripletEighth => Some(1.0 / 3.0),
+            TremoloSync::Sixteenth => Some(0.25),
+        }
+    }
+}
+
+/// The crossover between the lows and the top, and the Q of each Linkwitz-Riley section (ADR 0044).
+pub const TREMOLO_CROSSOVER_HZ: f32 = 250.0;
+const TREMOLO_LR4_Q: f32 = 0.7071;
+/// The tremolo's rate range in Hz, which a synced rate is held to.
+pub const TREMOLO_RATE_HZ: (f32, f32) = (0.25, 16.0);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TremoloSettings {
     pub on: bool,
     pub rate_hz: f32,
     pub depth: f32,
-    /// A choppy square wave instead of a smooth sine.
-    pub square: bool,
+    pub shape: TremoloShape,
+    pub lows: TremoloLows,
+    pub stereo: TremoloStereo,
+    pub sync: TremoloSync,
 }
 
-/// The tremolo's gain at LFO phase `phase` (0 to 1).
-pub fn tremolo_gain(phase: f32, depth: f32, square: bool) -> f32 {
+/// The tremolo's gain at LFO phase `phase` (0 to 1). The engine runs the optical shape's LDR
+/// model; here it's a sketch of the same lopsided dip, for the display.
+pub fn tremolo_gain(phase: f32, depth: f32, shape: TremoloShape) -> f32 {
     let s = (phase * TAU).sin();
-    let shape = if square { (6.0 * s).tanh() } else { s };
-    1.0 - depth * (0.5 + 0.5 * shape)
+    let dip = match shape {
+        TremoloShape::Sine => 0.5 + 0.5 * s,
+        TremoloShape::Square => 0.5 + 0.5 * (6.0 * s).tanh(),
+        TremoloShape::Optical => (0.5 + 0.5 * s).powi(2),
+    };
+    1.0 - depth * dip
 }
 
+/// The tremolo (ADR 0018, reworked in ADR 0044). The LFO runs in f64, so a synced rate stays on
+/// the beat over a long session. Its split and optical state is per channel and allocated in `new`.
 pub struct Tremolo {
     pub(crate) fade: Fade,
     sr: f32,
-    phase: f32,
+    /// LFO phase in cycles, 0 to 1.
+    phase: f64,
     s: TremoloSettings,
+    /// The host's tempo in beats per minute, when it reports one.
+    tempo: Option<f64>,
+    /// Optical shape: the LED light per channel, and the light's lowest and highest in the last
+    /// half cycle and the current one (a window that starts at the sine's trough).
+    light: [f32; MAX_CHANNELS],
+    window_phase: [f64; MAX_CHANNELS],
+    lo: [f32; MAX_CHANNELS],
+    hi: [f32; MAX_CHANNELS],
+    cur_lo: [f32; MAX_CHANNELS],
+    cur_hi: [f32; MAX_CHANNELS],
+    attack: f32,
+    release: f32,
+    /// The Linkwitz-Riley 4th-order crossover per channel: two low-pass and two high-pass sections.
+    low: [[Biquad; 2]; MAX_CHANNELS],
+    high: [[Biquad; 2]; MAX_CHANNELS],
 }
+
+/// The optical shape's LED: how fast the light rises and falls back (ADR 0044). These are a model;
+/// check them by ear on a real bass.
+const OPTICAL_ATTACK_S: f32 = 0.010;
+const OPTICAL_RELEASE_S: f32 = 0.150;
 
 impl Tremolo {
     pub fn new(sr: f32) -> Self {
-        Self { fade: Fade::new(false, sr), sr, phase: 0.0, s: TremoloSettings { on: false, rate_hz: 4.0, depth: 0.5, square: false } }
+        let lp = Biquad::new(Coeffs::lowpass(sr, TREMOLO_CROSSOVER_HZ, TREMOLO_LR4_Q));
+        let hp = Biquad::new(Coeffs::highpass(sr, TREMOLO_CROSSOVER_HZ, TREMOLO_LR4_Q));
+        Self {
+            fade: Fade::new(false, sr),
+            sr,
+            phase: 0.0,
+            s: TremoloSettings {
+                on: false,
+                rate_hz: 4.0,
+                depth: 0.5,
+                shape: TremoloShape::Sine,
+                lows: TremoloLows::Steady,
+                stereo: TremoloStereo::Same,
+                sync: TremoloSync::Free,
+            },
+            tempo: None,
+            light: [0.5; MAX_CHANNELS],
+            window_phase: [0.0; MAX_CHANNELS],
+            lo: [0.0; MAX_CHANNELS],
+            hi: [1.0; MAX_CHANNELS],
+            cur_lo: [0.5; MAX_CHANNELS],
+            cur_hi: [0.5; MAX_CHANNELS],
+            attack: one_pole(sr, OPTICAL_ATTACK_S),
+            release: one_pole(sr, OPTICAL_RELEASE_S),
+            low: [[lp; 2]; MAX_CHANNELS],
+            high: [[hp; 2]; MAX_CHANNELS],
+        }
     }
 
     pub fn set(&mut self, s: &TremoloSettings) {
@@ -1141,23 +1335,113 @@ impl Tremolo {
         self.s = *s;
     }
 
+    /// The host's tempo for the next block, or None when it reports none (a synced rate then
+    /// falls back to the rate knob).
+    pub fn set_tempo(&mut self, bpm: Option<f64>) {
+        self.tempo = bpm;
+    }
+
     pub fn phase(&self) -> f32 {
-        self.phase
+        self.phase as f32
+    }
+
+    /// The LFO rate in Hz: the rate knob when free, or one cycle per division of the host's tempo.
+    fn rate(&self) -> f64 {
+        match (self.s.sync.beats_per_cycle(), self.tempo) {
+            (Some(beats), Some(bpm)) if bpm > 0.0 => {
+                (bpm / 60.0 / beats).clamp(TREMOLO_RATE_HZ.0 as f64, TREMOLO_RATE_HZ.1 as f64)
+            }
+            _ => self.s.rate_hz as f64,
+        }
+    }
+
+    /// One channel's dip for this sample, 0 (no dip) to 1 (the full depth). `offset` is the
+    /// channel's phase against the LFO, in cycles.
+    fn dip(&mut self, c: usize, offset: f64) -> f32 {
+        let p = (self.phase + offset).fract();
+        let drive = (p as f32 * TAU).sin();
+        match self.s.shape {
+            TremoloShape::Sine => 0.5 + 0.5 * drive,
+            TremoloShape::Square => 0.5 + 0.5 * (6.0 * drive).tanh(),
+            TremoloShape::Optical => self.optical(c, p, drive),
+        }
+    }
+
+    /// The LDR model. The light follows the LED with a fast rise and a slow fall. The dip is
+    /// recalibrated to the light's own swing over the last half cycle, so the full depth is
+    /// reached at slow rates and the dip shrinks at fast ones, as an LDR's does.
+    fn optical(&mut self, c: usize, p: f64, drive: f32) -> f32 {
+        let target = 0.5 + 0.5 * drive;
+        let k = if target > self.light[c] { self.attack } else { self.release };
+        self.light[c] += k * (target - self.light[c]);
+        let light = self.light[c];
+        let w = (p + 0.5).fract();
+        if w < self.window_phase[c] {
+            self.lo[c] = self.cur_lo[c];
+            self.hi[c] = self.cur_hi[c];
+            self.cur_lo[c] = light;
+            self.cur_hi[c] = light;
+        }
+        self.window_phase[c] = w;
+        self.cur_lo[c] = self.cur_lo[c].min(light);
+        self.cur_hi[c] = self.cur_hi[c].max(light);
+        let range = (self.hi[c] - self.lo[c]).max(0.25);
+        ((light - self.lo[c]) / range).clamp(0.0, 1.0)
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
         if fade == 0.0 {
+            // Off: keep the crossover's state at rest, so turning it on doesn't start from a stale one.
+            self.reset_filters();
             return;
         }
-        advance(&mut self.phase, self.s.rate_hz, self.sr);
-        let gain = tremolo_gain(self.phase, self.s.depth, self.s.square);
-        for x in &mut frame[..n] {
-            *x += (*x * gain - *x) * fade;
+        let rate = self.rate();
+        self.phase = (self.phase + rate / self.sr as f64).fract();
+        let depth = self.s.depth;
+        let split = self.s.lows != TremoloLows::Pulse;
+        for c in 0..n.min(MAX_CHANNELS) {
+            let offset = if c == 1 && self.s.stereo == TremoloStereo::Opposite { 0.5 } else { 0.0 };
+            let m = self.dip(c, offset);
+            let g_high = 1.0 - depth * m;
+            let x = frame[c];
+            let y = if split {
+                let (mut low, mut high) = (x, x);
+                for st in &mut self.low[c] {
+                    low = st.process(low);
+                }
+                for st in &mut self.high[c] {
+                    high = st.process(high);
+                }
+                let g_low = match self.s.lows {
+                    TremoloLows::Steady => 1.0,
+                    _ => 1.0 - depth * (1.0 - m),
+                };
+                low * g_low + high * g_high
+            } else {
+                x * g_high
+            };
+            frame[c] = x + (y - x) * fade;
         }
     }
 
-    pub fn reset(&mut self) {}
+    fn reset_filters(&mut self) {
+        for ch in self.low.iter_mut().chain(self.high.iter_mut()) {
+            for st in ch.iter_mut() {
+                st.reset();
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.reset_filters();
+        self.light = [0.5; MAX_CHANNELS];
+        self.window_phase = [0.0; MAX_CHANNELS];
+        self.lo = [0.0; MAX_CHANNELS];
+        self.hi = [1.0; MAX_CHANNELS];
+        self.cur_lo = [0.5; MAX_CHANNELS];
+        self.cur_hi = [0.5; MAX_CHANNELS];
+    }
 }
 
 // ---------------------------------------------------------------------- reverb
@@ -1172,16 +1456,16 @@ pub struct ReverbSettings {
     /// How much low end goes into the reverb: 0 is flat (20 Hz), 1 cuts below 500 Hz.
     pub low_cut: f32,
     pub mix: f32,
-    /// The network that makes the tail (ADR 0032).
-    pub engine: ReverbEngine,
     /// How far the wet level dips while the bass plays, 0 to 1. 0 is off (ADR 0032).
     pub duck: f32,
 }
 
-/// The reverb's networks. The variant ids are saved in sessions and presets: add new ones at the end.
+/// The reverb's network. The variant ids are saved in sessions and presets, so the old id stays
+/// readable; Dense is the only network (ADR 0032), and the Classic one was removed in the next
+/// major version.
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReverbEngine {
-    /// The Schroeder-Moorer network the board has always had: a metallic, unevenly dense tail.
+    /// Removed. Its id is kept only so old sessions load; the value is ignored.
     #[id = "classic"]
     #[name = "Classic"]
     Classic,
@@ -1199,55 +1483,6 @@ pub fn reverb_low_cut_hz(low_cut: f32) -> f32 {
 /// The time for the Dense tail to fall 60 dB at 1 kHz: 0.5 s at decay 0, 2 s at 0.5, 8 s at 1.
 pub fn dense_t60(decay: f32) -> f32 {
     0.5 * 16f32.powf(decay.clamp(0.0, 1.0))
-}
-
-/// How long the tail of `engine` at `decay` takes to fall 60 dB, for the editor's display.
-pub fn reverb_tail_seconds(engine: ReverbEngine, decay: f32) -> f32 {
-    match engine {
-        ReverbEngine::Dense => dense_t60(decay),
-        ReverbEngine::Classic => {
-            let feedback = 0.7 + decay.clamp(0.0, 1.0) * 0.28;
-            // Each pass round the longest comb (about 31 ms) loses this much: the time to -60 dB.
-            0.031 * (-60.0 / (20.0 * feedback.log10()))
-        }
-    }
-}
-
-/// The comb and allpass lengths of the classic Schroeder-Moorer reverb at 44.1 kHz.
-const COMBS: [usize; 4] = [1116, 1188, 1277, 1356];
-const ALLPASSES: [usize; 2] = [556, 441];
-/// The right channel's lines are this much longer, for a wide tail.
-const SPREAD: usize = 23;
-
-struct Comb {
-    buf: Vec<f32>,
-    pos: usize,
-    store: f32,
-}
-
-impl Comb {
-    fn process(&mut self, x: f32, feedback: f32, damp: f32) -> f32 {
-        let out = self.buf[self.pos];
-        self.store = flush(out * (1.0 - damp) + self.store * damp);
-        self.buf[self.pos] = flush(x + self.store * feedback);
-        self.pos = (self.pos + 1) % self.buf.len();
-        out
-    }
-}
-
-struct Allpass {
-    buf: Vec<f32>,
-    pos: usize,
-}
-
-impl Allpass {
-    fn process(&mut self, x: f32) -> f32 {
-        let delayed = self.buf[self.pos];
-        let out = delayed - x;
-        self.buf[self.pos] = flush(x + delayed * 0.5);
-        self.pos = (self.pos + 1) % self.buf.len();
-        out
-    }
 }
 
 /// The eight line lengths of the Dense network at 44.1 kHz (ADR 0032), 25 to 50 ms.
@@ -1388,13 +1623,8 @@ impl Dense {
 pub struct Reverb {
     pub(crate) fade: Fade,
     sr: f32,
-    combs: [Vec<Comb>; MAX_CHANNELS],
-    allpasses: [Vec<Allpass>; MAX_CHANNELS],
     dense: Dense,
-    engine: ReverbEngine,
     low_cut: Biquad,
-    feedback: f32,
-    damp: f32,
     mix: f32,
     /// Ducking: how far the wet dips with the bass, its envelope and the ballistics.
     duck: f32,
@@ -1405,18 +1635,11 @@ pub struct Reverb {
 
 impl Reverb {
     pub fn new(sr: f32) -> Self {
-        let scale = sr / 44_100.0;
-        let len = |l: usize, c: usize| (((l + SPREAD * c) as f32 * scale) as usize).max(4);
         Self {
             fade: Fade::new(false, sr),
             sr,
-            combs: std::array::from_fn(|c| COMBS.iter().map(|&l| Comb { buf: vec![0.0; len(l, c)], pos: 0, store: 0.0 }).collect()),
-            allpasses: std::array::from_fn(|c| ALLPASSES.iter().map(|&l| Allpass { buf: vec![0.0; len(l, c)], pos: 0 }).collect()),
-            low_cut: Biquad::new(Coeffs::PASS),
             dense: Dense::new(sr),
-            engine: ReverbEngine::Dense,
-            feedback: 0.84,
-            damp: 0.3,
+            low_cut: Biquad::new(Coeffs::PASS),
             mix: 0.3,
             duck: 0.0,
             duck_env: 0.0,
@@ -1427,9 +1650,6 @@ impl Reverb {
 
     pub fn set(&mut self, s: &ReverbSettings) {
         self.fade.set(s.on);
-        self.engine = s.engine;
-        self.feedback = 0.7 + s.decay.clamp(0.0, 1.0) * 0.28;
-        self.damp = 0.05 + (1.0 - s.tone.clamp(0.0, 1.0)) * 0.6;
         self.dense.set(dense_t60(s.decay), (1.0 - s.tone.clamp(0.0, 1.0)) * 0.8);
         self.mix = s.mix;
         self.duck = s.duck.clamp(0.0, 1.0);
@@ -1456,40 +1676,15 @@ impl Reverb {
         let dry = mono(frame, n);
         let duck = self.duck_gain(dry);
         let input = self.low_cut.process(dry);
-        let mut wet = [0f32; MAX_CHANNELS];
-        let gain = match self.engine {
-            ReverbEngine::Classic => {
-                for c in 0..n {
-                    let mut w: f32 = self.combs[c].iter_mut().map(|comb| comb.process(input * 0.03, self.feedback, self.damp)).sum();
-                    for ap in &mut self.allpasses[c] {
-                        w = ap.process(w);
-                    }
-                    wet[c] = w;
-                }
-                3.0
-            }
-            ReverbEngine::Dense => {
-                wet = self.dense.frame(input);
-                DENSE_OUT
-            }
-        };
+        let wet = self.dense.frame(input);
         for c in 0..n {
             let x = &mut frame[c];
-            let out = *x + wet[c] * self.mix * gain * duck;
+            let out = *x + wet[c] * self.mix * DENSE_OUT * duck;
             *x += (out - *x) * fade;
         }
     }
 
     pub fn reset(&mut self) {
-        for c in 0..MAX_CHANNELS {
-            for comb in &mut self.combs[c] {
-                comb.buf.fill(0.0);
-                comb.store = 0.0;
-            }
-            for ap in &mut self.allpasses[c] {
-                ap.buf.fill(0.0);
-            }
-        }
         self.dense.reset();
         self.duck_env = 0.0;
         self.low_cut.reset();
@@ -1602,20 +1797,140 @@ pub struct FreezeSettings {
     pub dry: f32,
     /// How long the held sound takes to swell in, in ms.
     pub swell_ms: f32,
+    /// The level of the octave layer, 0 to 1: the held loop read an octave down or up (ADR 0045).
+    pub octave: f32,
+    /// The octave layer reads up (2x) rather than down (0.5x).
+    pub octave_up: bool,
 }
 
-/// How much of the sound is held, in seconds.
+/// The length of the loop the freeze holds, in seconds (about a quarter-second, ADR 0045).
 pub const FREEZE_SECONDS: f32 = 0.25;
+/// How much recent sound is listened to: the note's period is found in it, and the loop fits in it.
+const LISTEN_SECONDS: f32 = 0.5;
+/// The seam: the loop's first 10 ms are crossfaded into the samples that follow them.
+const SEAM_SECONDS: f32 = 0.01;
+/// The period search covers 25 to 400 Hz, in samples of the decimated signal (about 12 kHz).
+const LAG_MIN: usize = 30;
+const LAG_MAX: usize = 480;
+/// The decimated signal's rate, so the search costs the same at any sample rate.
+const SEARCH_RATE: f32 = 12_000.0;
 
-/// Holds the last quarter-second when switched on and loops it seamlessly: two read heads half
-/// a loop apart, each under a sine-squared window, so their gains always add up to 1.
+/// Finds a bass note's period, in samples, by autocorrelation (ADR 0045). Its buffers are made
+/// once, when the pedal is, so a search allocates nothing.
+pub struct PeriodFinder {
+    /// The most recent `LISTEN_SECONDS` of the first channel, oldest first.
+    pub(crate) window: Vec<f32>,
+    /// The window averaged down to the search rate.
+    dec: Vec<f32>,
+    /// The normalised autocorrelation of `dec` at each lag.
+    nsdf: Vec<f32>,
+    factor: usize,
+}
+
+/// The normalised autocorrelation of `buf` at `lag`, from its mean.
+fn nsdf(buf: &[f32], mean: f32, lag: usize) -> f32 {
+    let n = buf.len() - lag;
+    // Four lanes, so the sums can run in parallel and vectorise.
+    let (mut num, mut e1, mut e2) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+    let (head, tail) = (&buf[..n], &buf[lag..]);
+    let (ha, ta) = (head.chunks_exact(4), tail.chunks_exact(4));
+    let rest = ha.remainder().iter().zip(ta.remainder());
+    for (a4, b4) in ha.zip(ta) {
+        for k in 0..4 {
+            let a = a4[k] - mean;
+            let b = b4[k] - mean;
+            num[k] += a * b;
+            e1[k] += a * a;
+            e2[k] += b * b;
+        }
+    }
+    let (mut num, mut e1, mut e2) = (num.iter().sum::<f32>(), e1.iter().sum::<f32>(), e2.iter().sum::<f32>());
+    for (&a, &b) in rest {
+        let (a, b) = (a - mean, b - mean);
+        num += a * b;
+        e1 += a * a;
+        e2 += b * b;
+    }
+    2.0 * num / (e1 + e2 + 1e-12)
+}
+
+impl PeriodFinder {
+    pub fn new(sr: f32) -> Self {
+        let window = (LISTEN_SECONDS * sr).round() as usize;
+        let factor = ((sr / SEARCH_RATE).round() as usize).max(1);
+        Self { window: vec![0.0; window], dec: vec![0.0; window / factor], nsdf: vec![0.0; LAG_MAX + 1], factor }
+    }
+
+    /// The period of the window's note, in samples: the first peak of the decimated
+    /// autocorrelation that is at least 90 % of the highest (so a period is not taken for twice
+    /// its length), refined at full rate by a parabola through its neighbours.
+    pub fn estimate(&mut self) -> f32 {
+        let f = self.factor;
+        for (d, c) in self.dec.iter_mut().zip(self.window.chunks_exact(f)) {
+            *d = c.iter().sum::<f32>() / f as f32;
+        }
+        let mean = self.dec.iter().sum::<f32>() / self.dec.len() as f32;
+        for lag in LAG_MIN..=LAG_MAX {
+            self.nsdf[lag] = nsdf(&self.dec, mean, lag);
+        }
+        let top = self.nsdf[LAG_MIN..=LAG_MAX].iter().cloned().fold(0.0f32, f32::max);
+        let mut best = LAG_MIN;
+        for lag in LAG_MIN + 1..LAG_MAX {
+            let v = self.nsdf[lag];
+            if v >= 0.9 * top && v >= self.nsdf[lag - 1] && v >= self.nsdf[lag + 1] {
+                best = lag;
+                break;
+            }
+        }
+        let full_mean = self.window.iter().sum::<f32>() / self.window.len() as f32;
+        let centre = f * best;
+        let full = |lag: usize| nsdf(&self.window, full_mean, lag);
+        let (mut peak, mut peak_v) = (centre - f, full(centre - f));
+        for lag in centre - f + 1..=centre + f {
+            let v = full(lag);
+            if v > peak_v {
+                (peak, peak_v) = (lag, v);
+            }
+        }
+        let (a, c) = (full(peak - 1), full(peak + 1));
+        let denominator = a - 2.0 * peak_v + c;
+        let delta = if denominator.abs() > 1e-12 { (0.5 * (a - c) / denominator).clamp(-0.5, 0.5) } else { 0.0 };
+        (peak as f32 + delta).clamp((LAG_MIN * f) as f32, (LAG_MAX * f) as f32)
+    }
+}
+
+/// Reads a loop at a fractional position, wrapping at its end.
+fn read_loop(buf: &[f32], pos: f32) -> f32 {
+    let n = buf.len();
+    let p = pos.rem_euclid(n as f32);
+    let i = p.floor() as usize % n;
+    let frac = p - p.floor();
+    buf[i] * (1.0 - frac) + buf[(i + 1) % n] * frac
+}
+
+/// Holds about a quarter-second of the note when switched on and loops it (ADR 0045). The loop is
+/// a whole number of the note's periods, found by `PeriodFinder` at the switch, so the loop closes
+/// on the same point of the wave every time. Its first 10 ms are crossfaded into the samples that
+/// follow (sum-to-one weights, so a periodic loop doesn't swell at the seam). An octave layer reads
+/// the same loop at 0.5x or 2x with a second head.
 pub struct Freeze {
     pub(crate) fade: Fade,
     sr: f32,
+    /// The last `LISTEN_SECONDS` of each channel, as a ring.
     history: [Vec<f32>; MAX_CHANNELS],
     write: usize,
-    held: [Vec<f32>; MAX_CHANNELS],
-    read: usize,
+    /// Each channel's loop, copied at the switch: the last `need` samples, oldest first.
+    cycle: [Vec<f32>; MAX_CHANNELS],
+    need: usize,
+    /// The loop's length in samples: a whole number of periods, about a quarter-second.
+    m: f32,
+    seam: usize,
+    /// Where the loop's first sample sits in `cycle`, so the loop ends on the most recent sample.
+    base: f32,
+    /// The read heads: the held loop at 1x, and the octave layer at 0.5x or 2x.
+    pos: f32,
+    octave_pos: f32,
+    finder: PeriodFinder,
     was_on: bool,
     swell: f32,
     swell_step: f32,
@@ -1624,31 +1939,34 @@ pub struct Freeze {
 
 impl Freeze {
     pub fn new(sr: f32) -> Self {
-        let len = (FREEZE_SECONDS * sr) as usize;
+        let listen = (LISTEN_SECONDS * sr).round() as usize;
         Self {
             fade: Fade::new(false, sr),
             sr,
-            history: std::array::from_fn(|_| vec![0.0; len]),
+            history: std::array::from_fn(|_| vec![0.0; listen]),
             write: 0,
-            held: std::array::from_fn(|_| vec![0.0; len]),
-            read: 0,
+            cycle: std::array::from_fn(|_| vec![0.0; listen]),
+            need: 0,
+            m: 0.0,
+            seam: (SEAM_SECONDS * sr).round() as usize,
+            base: 0.0,
+            pos: 0.0,
+            octave_pos: 0.0,
+            finder: PeriodFinder::new(sr),
             was_on: false,
             swell: 0.0,
             swell_step: 1.0,
-            s: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
+            s: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
         }
     }
 
     pub fn set(&mut self, s: &FreezeSettings) {
         self.fade.set(s.on);
         if s.on && !self.was_on {
-            // Switching on takes the last quarter-second and starts holding it.
-            for (held, history) in self.held.iter_mut().zip(&self.history) {
-                let (newer, older) = history.split_at(self.write);
-                held[..older.len()].copy_from_slice(older);
-                held[older.len()..].copy_from_slice(newer);
-            }
-            self.read = 0;
+            // Switching on finds the note's period and takes its loop from the last sound heard.
+            self.lock();
+            self.pos = 0.0;
+            self.octave_pos = 0.0;
             self.swell = 0.0;
         }
         self.was_on = s.on;
@@ -1656,35 +1974,79 @@ impl Freeze {
         self.s = *s;
     }
 
+    /// Finds the period of the recent sound (from its first channel) and copies a whole number of
+    /// periods, about a quarter-second, as the loop.
+    fn lock(&mut self) {
+        let len = self.history[0].len();
+        for (i, w) in self.finder.window.iter_mut().enumerate() {
+            *w = self.history[0][(self.write + i) % len];
+        }
+        let period = self.finder.estimate();
+        let k = (FREEZE_SECONDS * self.sr / period).ceil().max(1.0);
+        self.m = k * period;
+        let need = ((self.m.ceil() as usize) + self.seam + 2).min(len);
+        self.need = need;
+        // The seam reads the loop's head `m` samples on, so the copy runs a seam past the loop.
+        self.base = (need - 1) as f32 - (self.m + self.seam as f32);
+        for (cycle, history) in self.cycle.iter_mut().zip(&self.history) {
+            for (i, c) in cycle[..need].iter_mut().enumerate() {
+                *c = history[(self.write + len - need + i) % len];
+            }
+        }
+    }
+
     pub fn holding(&self) -> bool {
         self.was_on
     }
 
+    /// The held loop at a read position, with the seam crossfaded in its first samples.
+    fn sample_at(&self, channel: usize, pos: f32) -> f32 {
+        let cycle = &self.cycle[channel][..self.need];
+        let head = read_loop(cycle, self.base + pos);
+        let seam = self.seam as f32;
+        if pos >= seam {
+            return head;
+        }
+        let tail = read_loop(cycle, self.base + pos + self.m);
+        // Sum-to-one weights: the loop is periodic, so its tail and head are the same sound, and
+        // equal-power weights would swell the seam by up to 3 dB.
+        let th = FRAC_PI_2 * pos / seam;
+        th.cos().powi(2) * tail + th.sin().powi(2) * head
+    }
+
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         // It always listens, so there's something to hold the moment it's switched on.
+        let len = self.history[0].len();
         for (c, history) in self.history.iter_mut().enumerate() {
             history[self.write] = if c < n { frame[c] } else { 0.0 };
         }
-        let len = self.history[0].len();
         self.write = (self.write + 1) % len;
         let fade = self.fade.next();
-        if fade == 0.0 {
+        if fade == 0.0 || self.need == 0 {
             return;
         }
         self.swell = (self.swell + self.swell_step).min(1.0);
-        let other = (self.read + len / 2) % len;
-        let window = |i: usize| (PI * i as f32 / len as f32).sin().powi(2);
-        let (wa, wb) = (window(self.read), window(other));
-        for (c, x) in frame[..n].iter_mut().enumerate() {
-            let held = self.held[c][self.read] * wa + self.held[c][other] * wb;
-            let out = *x * self.s.dry + held * self.s.level * self.swell;
-            *x += (out - *x) * fade;
+        let octave = self.s.octave;
+        let octave_rate = if self.s.octave_up { 2.0 } else { 0.5 };
+        for c in 0..n {
+            let x = frame[c];
+            let held = self.sample_at(c, self.pos);
+            let below = if octave > 0.0 { self.sample_at(c, self.octave_pos) } else { 0.0 };
+            let out = x * self.s.dry + (held * self.s.level + below * octave) * self.swell;
+            frame[c] = x + (out - x) * fade;
         }
-        self.read = (self.read + 1) % len;
+        self.pos += 1.0;
+        if self.pos >= self.m {
+            self.pos -= self.m;
+        }
+        self.octave_pos += octave_rate;
+        if self.octave_pos >= self.m {
+            self.octave_pos -= self.m;
+        }
     }
 
     pub fn reset(&mut self) {
-        for b in self.history.iter_mut().chain(&mut self.held) {
+        for b in self.history.iter_mut().chain(&mut self.cycle) {
             b.fill(0.0);
         }
         self.swell = 0.0;
@@ -1707,10 +2069,19 @@ pub struct BitcrusherSettings {
     /// at 0 the crush takes the whole bass.
     pub lows: f32,
     pub level_db: f32,
+    /// An extra 8th-order anti-alias ahead of the crusher's own 4th (ADR 0048). Off by default: it
+    /// cuts the alias about 40 dB more at the same cutoff, and darkens the top above about 2.7 kHz.
+    pub alias: bool,
 }
 
 /// Below this the bass comes through clean when Lows is up, so the fundamental stays solid.
 pub const CRUSH_LOWS_HZ: f32 = 200.0;
+
+/// The Butterworth Qs of the optional 8th-order anti-alias's four sections (ADR 0048).
+const CRUSH_ALIAS_Q: [f32; 4] = [0.509_796, 0.601_345, 0.899_976, 2.562_916];
+
+/// The anti-alias sits at this fraction of the held rate (ADR 0048), as the crusher's own does.
+const CRUSH_ALIAS_AT: f32 = 0.45;
 
 /// The crusher's settings for the pedal's controls. The pedal does its own mix and level, so
 /// the crusher runs fully wet at unit gain. The anti-alias filter is on, so the held samples don't
@@ -1735,8 +2106,15 @@ pub struct Bitcrusher {
     sample_rate: f32,
     crusher: Crusher,
     crush: CrusherSettings,
-    /// The bass's low band, below `CRUSH_LOWS_HZ`, for the Lows setting.
-    low: [Biquad; MAX_CHANNELS],
+    /// The 4th-order Linkwitz-Riley-style split at `CRUSH_LOWS_HZ` (ADR 0048), per channel: two
+    /// Butterworth sections for the low band and two for the high band. The low band is the clean
+    /// bass for Lows; the high band is what the crusher takes.
+    low: [[Biquad; 2]; MAX_CHANNELS],
+    high: [[Biquad; 2]; MAX_CHANNELS],
+    /// The optional 8th-order anti-alias ahead of the crusher's own (ADR 0048), per channel. Its
+    /// sections are always run, so switching it on doesn't start from stale state.
+    alias: [[Biquad; 4]; MAX_CHANNELS],
+    alias_on: bool,
     mix: f32,
     lows: f32,
     level: f32,
@@ -1745,12 +2123,18 @@ pub struct Bitcrusher {
 impl Bitcrusher {
     pub fn new(sample_rate: f32) -> Self {
         let crush = CrusherSettings::default();
+        let lo = Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_LOWS_HZ, 0.707));
+        let hi = Biquad::new(Coeffs::highpass(sample_rate, CRUSH_LOWS_HZ, 0.707));
+        let aa = Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_ALIAS_AT * 6_000.0, CRUSH_ALIAS_Q[0]));
         Self {
             fade: Fade::new(false, sample_rate),
             sample_rate,
             crusher: Crusher::new(sample_rate, &crush),
             crush,
-            low: [Biquad::new(Coeffs::lowpass(sample_rate, CRUSH_LOWS_HZ, 0.707)); MAX_CHANNELS],
+            low: [[lo; 2]; MAX_CHANNELS],
+            high: [[hi; 2]; MAX_CHANNELS],
+            alias: [[aa; 4]; MAX_CHANNELS],
+            alias_on: false,
             mix: 1.0,
             lows: 0.0,
             level: 1.0,
@@ -1763,6 +2147,15 @@ impl Bitcrusher {
         self.mix = s.mix.clamp(0.0, 1.0);
         self.lows = s.lows.clamp(0.0, 1.0);
         self.level = db_to_gain(s.level_db);
+        self.alias_on = s.alias;
+        // The anti-alias follows the held rate, as the crusher's own filter does (ADR 0048).
+        let at = CRUSH_ALIAS_AT * s.rate_hz;
+        for (section, &q) in CRUSH_ALIAS_Q.iter().enumerate() {
+            let c = Coeffs::lowpass(self.sample_rate, at, q);
+            for channel in &mut self.alias {
+                channel[section].set(c);
+            }
+        }
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -1771,27 +2164,49 @@ impl Bitcrusher {
             return;
         }
         let dry = *frame;
-        // The crusher gets the bass above the low band, and the low band only as far as Lows
-        // leaves it crushable. The low band itself is added back clean by Lows, so the
-        // fundamental stays solid however far the rest is crushed.
+        // The bass splits at CRUSH_LOWS_HZ into a low band and a high band (ADR 0048). The high
+        // band is crushed, and the low band is added back clean by Lows, so the fundamental stays
+        // solid however far the rest is crushed. The low and high bands sum to an allpass of the
+        // input, so the dry signal for the Mix is that sum: its phase matches the wet's, and a Mix
+        // below 100 % doesn't comb the fundamental.
         let mut feed = [0.0f32; MAX_CHANNELS];
         let mut low = [0.0f32; MAX_CHANNELS];
+        let mut allpass = [0.0f32; MAX_CHANNELS];
         for c in 0..n {
-            low[c] = self.low[c].process(dry[c]);
-            feed[c] = dry[c] - low[c] + (1.0 - self.lows) * low[c];
+            let [l0, l1] = &mut self.low[c];
+            let lo = l1.process(l0.process(dry[c]));
+            let [h0, h1] = &mut self.high[c];
+            let hi = h1.process(h0.process(dry[c]));
+            low[c] = lo;
+            allpass[c] = lo + hi;
+            let high = hi + (1.0 - self.lows) * lo;
+            let filtered = self.alias[c].iter_mut().fold(high, |v, s| s.process(v));
+            feed[c] = if self.alias_on { filtered } else { high };
         }
         self.crusher.process(&self.crush, &mut feed[..n]);
         for c in 0..n {
             let crushed = feed[c] + self.lows * low[c];
-            let wet = dry[c] * (1.0 - self.mix) + crushed * self.mix;
+            let wet = allpass[c] * (1.0 - self.mix) + crushed * self.mix;
             frame[c] += (wet * self.level - frame[c]) * fade;
         }
     }
 
     pub fn reset(&mut self) {
         self.crusher.reset(&self.crush);
-        for b in &mut self.low {
-            b.reset();
+        for channel in &mut self.low {
+            for b in channel {
+                b.reset();
+            }
+        }
+        for channel in &mut self.high {
+            for b in channel {
+                b.reset();
+            }
+        }
+        for channel in &mut self.alias {
+            for b in channel {
+                b.reset();
+            }
         }
     }
 }
@@ -1823,11 +2238,11 @@ mod tests {
     #[test]
     fn tuner_finds_a_low_e_and_mutes() {
         let mut t = Tuner::new(SR);
-        t.set(&TunerSettings { on: true, mute: true });
+        t.set(&TunerSettings { on: true, mute: true, reference_hz: 440.0 });
         let out = run(48_000, |i| sine(i, 41.2, 0.3) + sine(i, 82.4, 0.15), |f| t.process(f, 1));
         assert!((t.freq() - 41.2).abs() < 0.3, "{}", t.freq());
         assert!(rms(&out[24_000..]) < 1e-6);
-        t.set(&TunerSettings { on: true, mute: false });
+        t.set(&TunerSettings { on: true, mute: false, reference_hz: 440.0 });
         let out = run(4_800, |i| sine(i, 41.2, 0.3), |f| t.process(f, 1));
         assert!(rms(&out) > 0.15);
     }
@@ -1979,9 +2394,9 @@ mod tests {
     }
 
     /// The steady-state gain in dB at `hz` with the LFO held at its middle (rate 0).
-    fn phaser_gain_db(hz: f32, jfet: bool, depth: f32, amp: f32) -> f32 {
+    fn phaser_gain_db(hz: f32, depth: f32, amp: f32) -> f32 {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth, feedback: 0.0, mix: 1.0, jfet });
+        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth, feedback: 0.0, mix: 1.0 });
         let out = run(38_400, |i| sine(i, hz, amp), |f| ph.process(f, 1));
         20.0 * (tone(&out[14_400..], hz) / amp).max(1e-9).log10()
     }
@@ -2076,46 +2491,32 @@ mod tests {
 
     #[test]
     fn phaser_leaves_the_low_end_alone() {
-        for jfet in [false, true] {
-            let mut ph = Phaser::new(SR);
-            ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet });
-            let out = run(48_000, |i| sine(i, 41.2, 0.3), |f| ph.process(f, 1));
-            let level: Vec<f32> = out[4_800..].chunks(4_800).map(rms).collect();
-            let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
-            // A low E barely moves as the phaser sweeps.
-            assert!(hi < lo * 1.15, "jfet {jfet}: {lo} {hi}");
-        }
+        let mut ph = Phaser::new(SR);
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
+        let out = run(48_000, |i| sine(i, 41.2, 0.3), |f| ph.process(f, 1));
+        let level: Vec<f32> = out[4_800..].chunks(4_800).map(rms).collect();
+        let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+        // A low E barely moves as the phaser sweeps.
+        assert!(hi < lo * 1.15, "{lo} {hi}");
     }
 
     #[test]
-    fn ideal_phaser_notches_at_the_validated_frequencies() {
-        // At the LFO's middle, with Depth 0.5 and mix 1, the four stages notch at 187.6 and
-        // 1049.5 Hz (ADR 0033's measured positions; the ideal stage is the same all-pass).
-        for hz in [187.6, 1_049.5] {
-            let gain = phaser_gain_db(hz, false, 0.5, 0.1);
-            assert!(gain < -15.0, "{hz} Hz: {gain} dB");
-        }
-    }
-
-    #[test]
-    fn phaser_keeps_the_bass_fundamentals_with_either_stage() {
+    fn phaser_keeps_the_bass_fundamentals() {
         // The E and its octave pass at about unity (ADR 0033: within a couple of dB at every
         // LFO position); the crossover at 120 Hz keeps the lows out of the sweep.
-        for jfet in [false, true] {
-            for hz in [41.2, 82.4] {
-                let gain = phaser_gain_db(hz, jfet, 0.5, 0.1);
-                assert!(gain.abs() < 2.0, "jfet {jfet} at {hz} Hz: {gain} dB");
-            }
+        for hz in [41.2, 82.4] {
+            let gain = phaser_gain_db(hz, 0.5, 0.1);
+            assert!(gain.abs() < 2.0, "{hz} Hz: {gain} dB");
         }
     }
 
     #[test]
-    fn jfet_stage_adds_mild_odd_harmonics_at_bass_levels() {
+    fn phaser_stage_adds_mild_odd_harmonics_at_bass_levels() {
         // A 165 Hz note at -12 dBFS. ADR 0033 measured H2 near -25 dBc and H3 near -47 dBc,
         // where the ideal stage adds almost nothing.
         let (amp, hz) = (0.25, 165.0);
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth: 0.5, feedback: 0.0, mix: 1.0, jfet: true });
+        ph.set(&PhaserSettings { on: true, rate_hz: 0.0, depth: 0.5, feedback: 0.0, mix: 1.0 });
         let out = run(38_400, |i| sine(i, hz, amp), |f| ph.process(f, 1));
         let body = &out[14_400..];
         let fund = tone(body, hz);
@@ -2126,9 +2527,9 @@ mod tests {
     }
 
     #[test]
-    fn jfet_stage_stays_bounded_at_full_resonance() {
+    fn phaser_stays_bounded_at_full_resonance() {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet: true });
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
         let out = run(48_000, |i| sine(i, 165.0, 0.3), |f| ph.process(f, 1));
         // Without the saturated feedback this peaked near 8 (a 0.3 note in, a 9 dB jump out).
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 1.5), "{}", out.iter().fold(0.0f32, |a, v| a.max(v.abs())));
@@ -2259,7 +2660,7 @@ mod tests {
     #[test]
     fn phaser_and_flanger_change_the_sound_and_stay_bounded() {
         let mut ph = Phaser::new(SR);
-        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0, jfet: false });
+        ph.set(&PhaserSettings { on: true, rate_hz: 1.0, depth: 1.0, feedback: 0.9, mix: 1.0 });
         let out = run(48_000, |i| sine(i, 440.0, 0.3), |f| ph.process(f, 1));
         let level: Vec<f32> = out.chunks(2_400).map(rms).collect();
         let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
@@ -2354,23 +2755,191 @@ mod tests {
 
     #[test]
     fn tremolo_dips_by_its_depth() {
-        assert_eq!(tremolo_gain(0.25, 1.0, false), 0.0);
-        assert_eq!(tremolo_gain(0.75, 1.0, false), 1.0);
-        assert!((tremolo_gain(0.25, 0.5, false) - 0.5).abs() < 1e-6);
-        assert!(tremolo_gain(0.1, 1.0, true) < 0.05);
+        assert_eq!(tremolo_gain(0.25, 1.0, TremoloShape::Sine), 0.0);
+        assert_eq!(tremolo_gain(0.75, 1.0, TremoloShape::Sine), 1.0);
+        assert!((tremolo_gain(0.25, 0.5, TremoloShape::Sine) - 0.5).abs() < 1e-6);
+        assert!(tremolo_gain(0.1, 1.0, TremoloShape::Square) < 0.05);
+    }
+
+    /// The tremolo's channel-0 output for `secs` of a tone at `f`, with the settings given.
+    fn tremolo_run(s: TremoloSettings, tempo: Option<f64>, f: f32, secs: f32) -> Vec<f32> {
+        let sr = 48_000.0;
+        let mut t = Tremolo::new(sr);
+        t.set(&s);
+        t.set_tempo(tempo);
+        let n = (secs * sr) as usize;
+        (0..n)
+            .map(|i| {
+                let x = 0.5 * (TAU as f64 * f as f64 * i as f64 / sr as f64).sin() as f32;
+                let mut frame = [x, x];
+                t.process(&mut frame, 2);
+                frame[0]
+            })
+            .collect()
+    }
+
+    /// The tremolo's test settings: on, 4 Hz, the default depth.
+    fn on_at_4hz() -> TremoloSettings {
+        TremoloSettings {
+            on: true,
+            rate_hz: 4.0,
+            depth: 0.6,
+            shape: TremoloShape::Sine,
+            lows: TremoloLows::Pulse,
+            stereo: TremoloStereo::Same,
+            sync: TremoloSync::Free,
+        }
+    }
+
+    /// The amplitude envelope of the tone at `f` in `y`: a sliding quadrature sum over one tone
+    /// cycle, so it follows the amplitude and not the phase.
+    fn envelope(y: &[f32], f: f32) -> Vec<f32> {
+        let sr = 48_000.0f64;
+        let n = ((sr / f as f64).round() as usize).max(2);
+        let w = TAU as f64 * f as f64 / sr;
+        let (mut c, mut s) = (0.0f64, 0.0f64);
+        let mut out = vec![0.0f32; y.len()];
+        for i in 0..y.len() {
+            c += y[i] as f64 * (w * i as f64).cos();
+            s += y[i] as f64 * (w * i as f64).sin();
+            if i >= n {
+                let j = i - n;
+                c -= y[j] as f64 * (w * j as f64).cos();
+                s -= y[j] as f64 * (w * j as f64).sin();
+            }
+            out[i] = (2.0 / n as f64 * (c * c + s * s).sqrt()) as f32;
+        }
+        out
+    }
+
+    /// The envelope's swing in dB after 2 s of warm-up: 0 is steady, -8 is the 0.6 depth.
+    fn swing_db(y: &[f32], f: f32) -> f32 {
+        let env = envelope(y, f);
+        let s = &env[96_000..];
+        let lo = s.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = s.iter().cloned().fold(f32::MIN, f32::max);
+        20.0 * (lo / hi).log10()
+    }
+
+    #[test]
+    fn steady_lows_keep_the_bass_and_pulse_the_top() {
+        let s = TremoloSettings { lows: TremoloLows::Steady, ..on_at_4hz() };
+        let bass = swing_db(&tremolo_run(s, None, 41.2, 6.0), 41.2);
+        let top = swing_db(&tremolo_run(s, None, 1000.0, 6.0), 1000.0);
+        assert!(bass.abs() < 0.5, "bass swing {bass} dB");
+        assert!((top + 7.96).abs() < 0.3, "top swing {top} dB");
+    }
+
+    #[test]
+    fn pulse_moves_the_whole_band_as_the_old_tremolo_did() {
+        let s = on_at_4hz();
+        for f in [41.2f32, 1000.0] {
+            let db = swing_db(&tremolo_run(s, None, f, 6.0), f);
+            assert!((db + 7.96).abs() < 0.3, "{f} Hz swing {db} dB");
+        }
+    }
+
+    #[test]
+    fn opposite_lows_move_against_the_top() {
+        let s = TremoloSettings { lows: TremoloLows::Opposite, ..on_at_4hz() };
+        let bass = envelope(&tremolo_run(s, None, 41.2, 6.0), 41.2);
+        let top = envelope(&tremolo_run(s, None, 1000.0, 6.0), 1000.0);
+        let (b, t) = (&bass[96_000..], &top[96_000..]);
+        let mb = b.iter().sum::<f32>() / b.len() as f32;
+        let mt = t.iter().sum::<f32>() / t.len() as f32;
+        let (mut sbt, mut sbb, mut stt) = (0.0f32, 0.0f32, 0.0f32);
+        for (x, y) in b.iter().zip(t) {
+            sbt += (x - mb) * (y - mt);
+            sbb += (x - mb) * (x - mb);
+            stt += (y - mt) * (y - mt);
+        }
+        let r = sbt / (sbb * stt).sqrt();
+        assert!(r < -0.9, "bass and top envelopes correlate at {r}");
+    }
+
+    #[test]
+    fn stereo_opposite_keeps_the_mono_sum_steady() {
+        let s = TremoloSettings { stereo: TremoloStereo::Opposite, ..on_at_4hz() };
+        let sr = 48_000.0;
+        let mut t = Tremolo::new(sr);
+        t.set(&s);
+        let n = (6.0 * sr) as usize;
+        let mut mono = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = 0.5 * (TAU as f64 * 1000.0 * i as f64 / sr as f64).sin() as f32;
+            let mut frame = [x, x];
+            t.process(&mut frame, 2);
+            mono.push((frame[0] + frame[1]) * 0.5);
+        }
+        let db = swing_db(&mono, 1000.0);
+        assert!(db.abs() < 0.3, "mono sum swing {db} dB");
+    }
+
+    #[test]
+    fn tempo_sync_runs_one_cycle_per_division() {
+        let mut t = Tremolo::new(48_000.0);
+        t.set(&TremoloSettings { sync: TremoloSync::Quarter, ..on_at_4hz() });
+        t.set_tempo(Some(120.0));
+        assert!((t.rate() - 2.0).abs() < 1e-9);
+        t.set(&TremoloSettings { sync: TremoloSync::DottedQuarter, ..on_at_4hz() });
+        assert!((t.rate() - 120.0 / 60.0 / 1.5).abs() < 1e-9);
+        t.set(&TremoloSettings { sync: TremoloSync::TripletEighth, ..on_at_4hz() });
+        assert!((t.rate() - 6.0).abs() < 1e-9);
+        // Held to the rate range, and the knob is used when the host reports no tempo.
+        t.set(&TremoloSettings { sync: TremoloSync::Sixteenth, ..on_at_4hz() });
+        t.set_tempo(Some(600.0));
+        assert_eq!(t.rate(), TREMOLO_RATE_HZ.1 as f64);
+        t.set_tempo(None);
+        assert_eq!(t.rate(), 4.0);
+        t.set(&TremoloSettings { sync: TremoloSync::Free, ..on_at_4hz() });
+        t.set_tempo(Some(120.0));
+        assert_eq!(t.rate(), 4.0);
+    }
+
+    #[test]
+    fn the_f64_phase_stays_on_the_beat_for_ten_minutes() {
+        // Accumulating in f64 matches the exact phase to well under a sample at 15 Hz.
+        let (rate, sr) = (15.0f64, 48_000.0f64);
+        let mut phase = 0.0f64;
+        for _ in 0..(600.0 * sr) as usize {
+            phase = (phase + rate / sr).fract();
+        }
+        let exact = (rate * 600.0).fract();
+        let drift = (phase - exact).abs().min(1.0 - (phase - exact).abs());
+        assert!(drift < 1e-6, "drift {drift} of a cycle");
+    }
+
+    #[test]
+    fn the_optical_dip_reaches_its_depth_at_the_default_rate() {
+        let s = TremoloSettings { shape: TremoloShape::Optical, depth: 1.0, ..on_at_4hz() };
+        let y = tremolo_run(s, None, 1000.0, 6.0);
+        let env = envelope(&y, 1000.0);
+        let steady = &env[96_000..];
+        let lo = steady.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = steady.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(lo / hi < 0.2, "optical dips only to {}", lo / hi);
+    }
+
+    #[test]
+    fn the_steady_split_is_flat_at_zero_depth() {
+        // The Linkwitz-Riley sum has a flat magnitude, so at zero depth the bass and the top
+        // pass at their own level.
+        let s = TremoloSettings { depth: 0.0, lows: TremoloLows::Steady, ..on_at_4hz() };
+        for f in [41.2f32, 1000.0] {
+            let db = swing_db(&tremolo_run(s, None, f, 6.0), f);
+            assert!(db.abs() < 0.1, "{f} Hz at zero depth: {db} dB");
+        }
     }
 
     #[test]
     fn reverb_has_a_tail_that_dies_away() {
-        for engine in [ReverbEngine::Classic, ReverbEngine::Dense] {
-            let mut rv = Reverb::new(SR);
-            rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, engine, duck: 0.0 });
-            let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
-            let tail = rms(&out[9_600..19_200]);
-            assert!(tail > 1e-3, "{engine:?} {tail}");
-            assert!(rms(&out[86_000..]) < tail * 0.1, "{engine:?}");
-            assert!(out.iter().all(|v| v.is_finite()));
-        }
+        let mut rv = Reverb::new(SR);
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, duck: 0.0 });
+        let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
+        let tail = rms(&out[9_600..19_200]);
+        assert!(tail > 1e-3, "{tail}");
+        assert!(rms(&out[86_000..]) < tail * 0.1);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -2438,30 +3007,16 @@ mod tests {
     #[test]
     fn dense_stays_bounded_and_decays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 0.0 });
+        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, duck: 0.0 });
         let out = run(6 * 44_100, |i| if i < 4_800 { sine(i, 41.2, 0.9) } else { 0.0 }, |f| rv.process(f, 2));
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 10.0));
         assert!(rms(&out[5 * 44_100..]) < 1e-2);
     }
 
-    /// Wet energy of each network for the same burst, at a full mix.
-    fn wet_energy(engine: ReverbEngine) -> f32 {
-        let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine, duck: 0.0 });
-        let out = run(4 * SR as usize, |i| if i < 24_000 { sine(i, 110.0, 0.3) } else { 0.0 }, |f| rv.process(f, 1));
-        out.iter().map(|v| v * v).sum()
-    }
-
-    #[test]
-    fn dense_is_about_as_loud_as_classic() {
-        let ratio = (wet_energy(ReverbEngine::Dense) / wet_energy(ReverbEngine::Classic)).sqrt();
-        assert!((0.5..=2.0).contains(&ratio), "{ratio}");
-    }
-
     #[test]
     fn ducking_pulls_the_wet_down_while_the_bass_plays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 1.0 });
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, duck: 1.0 });
         for _ in 0..4_800 {
             rv.duck_gain(0.5);
         }
@@ -2541,12 +3096,108 @@ mod tests {
         }
     }
 
+    /// A sustained bass note: harmonics 1/k^1.3 for k = 1..8, as the freeze research used (ADR 0045).
+    fn bass_note(i: usize, f0: f32) -> f32 {
+        let t = i as f32 / SR;
+        let (mut sum, mut norm) = (0.0f32, 0.0f32);
+        for k in 1..=8 {
+            let a = (k as f32).powf(-1.3);
+            sum += a * (TAU * k as f32 * f0 * t).sin();
+            norm += a;
+        }
+        0.3 * sum / norm
+    }
+
+    fn samples_of(seconds: f32) -> usize {
+        (seconds * SR) as usize
+    }
+
+    fn freeze_settings(on: bool, level: f32, dry: f32, octave: f32, octave_up: bool) -> FreezeSettings {
+        FreezeSettings { on, level, dry, swell_ms: 300.0, octave, octave_up }
+    }
+
+    #[test]
+    fn the_period_finder_finds_each_bass_note() {
+        let mut finder = PeriodFinder::new(SR);
+        for f0 in [30.0, 41.2, 55.0, 110.0] {
+            for (i, w) in finder.window.iter_mut().enumerate() {
+                *w = bass_note(i, f0);
+            }
+            let est = finder.estimate();
+            assert!((est - SR / f0).abs() < 0.5, "{f0} Hz: {est} vs {}", SR / f0);
+        }
+    }
+
+    #[test]
+    fn the_held_loop_does_not_ripple_at_any_bass_note() {
+        // The loop is a whole number of periods, so the one-cycle level stays flat at every note
+        // (the old fixed quarter-second loop rippled 3.8 dB at 30 Hz, ADR 0045).
+        for f0 in [30.0, 41.2, 55.0, 110.0] {
+            let mut fr = Freeze::new(SR);
+            fr.set(&freeze_settings(false, 1.0, 0.0, 0.0, false));
+            run(samples_of(1.0), |i| bass_note(i, f0), |f| fr.process(f, 1));
+            fr.set(&freeze_settings(true, 1.0, 0.0, 0.0, false));
+            let out = run(samples_of(1.5), |_| 0.0, |f| fr.process(f, 1));
+            let window = (SR / f0).round() as usize;
+            let cycles: Vec<f32> = out[samples_of(0.5)..].chunks(window).filter(|c| c.len() == window).map(rms).collect();
+            let (lo, hi) = cycles.iter().fold((f32::MAX, 0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let ripple = 20.0 * (hi / lo).log10();
+            assert!(ripple < 0.5, "{f0} Hz: {ripple} dB");
+        }
+    }
+
+    #[test]
+    fn the_octave_layer_plays_an_octave_down_and_up() {
+        for (up, expect_hz) in [(false, 27.5), (true, 110.0)] {
+            let mut fr = Freeze::new(SR);
+            fr.set(&freeze_settings(false, 0.0, 0.0, 1.0, up));
+            run(samples_of(1.0), |i| bass_note(i, 55.0), |f| fr.process(f, 1));
+            fr.set(&freeze_settings(true, 0.0, 0.0, 1.0, up));
+            let out = run(samples_of(1.5), |_| 0.0, |f| fr.process(f, 1));
+            let mut finder = PeriodFinder::new(SR);
+            for (w, &x) in finder.window.iter_mut().zip(&out[samples_of(0.5)..]) {
+                *w = x;
+            }
+            let est = finder.estimate();
+            let expect = SR / expect_hz;
+            assert!((est - expect).abs() < 2.0, "up {up}: {est} vs {expect}");
+        }
+    }
+
+    #[test]
+    fn the_octave_layer_has_no_clicks_at_the_seam() {
+        for up in [false, true] {
+            let mut fr = Freeze::new(SR);
+            fr.set(&freeze_settings(false, 0.0, 0.0, 1.0, up));
+            run(samples_of(1.0), |i| bass_note(i, 55.0), |f| fr.process(f, 1));
+            fr.set(&freeze_settings(true, 0.0, 0.0, 1.0, up));
+            let out = run(samples_of(2.0), |_| 0.0, |f| fr.process(f, 1));
+            let worst = out[samples_of(0.5)..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 0.05, "up {up}: {worst}");
+        }
+    }
+
+    #[test]
+    fn the_period_finder_timing() {
+        // Run with --ignored --nocapture: the switch-on cost is one search over the window.
+        let mut finder = PeriodFinder::new(SR);
+        for (i, w) in finder.window.iter_mut().enumerate() {
+            *w = bass_note(i, 41.2);
+        }
+        let t = std::time::Instant::now();
+        let mut acc = 0.0;
+        for _ in 0..100 {
+            acc += finder.estimate();
+        }
+        println!("estimate: {:.3} ms per call ({acc:.1})", t.elapsed().as_secs_f64() * 1e3 / 100.0);
+    }
+
     #[test]
     fn freeze_holds_the_note_after_it_stops() {
         let mut fr = Freeze::new(SR);
-        fr.set(&FreezeSettings { on: false, level: 1.0, dry: 1.0, swell_ms: 10.0 });
+        fr.set(&freeze_settings(false, 1.0, 1.0, 0.0, false));
         run(24_000, |i| sine(i, 110.0, 0.3), |f| fr.process(f, 1));
-        fr.set(&FreezeSettings { on: true, level: 1.0, dry: 1.0, swell_ms: 10.0 });
+        fr.set(&freeze_settings(true, 1.0, 1.0, 0.0, false));
         // The note stops, and the held sound carries on.
         let out = run(48_000, |_| 0.0, |f| fr.process(f, 1));
         assert!(rms(&out[24_000..]) > 0.1, "{}", rms(&out[24_000..]));
@@ -2556,7 +3207,66 @@ mod tests {
     }
 
     fn crush_settings(bits: f32, rate_hz: f32, lows: f32, mix: f32) -> BitcrusherSettings {
-        BitcrusherSettings { on: true, bits, rate_hz, mix, lows, level_db: 0.0 }
+        BitcrusherSettings { on: true, bits, rate_hz, mix, lows, level_db: 0.0, alias: false }
+    }
+
+    /// The amplitude of the sine at `hz` in `out[from..]`, and the RMS of what a sine at `hz`
+    /// doesn't explain (distortion, aliasing, leakage), both as a best fit with its phase free.
+    fn fit(out: &[f32], from: usize, hz: f32) -> (f32, f32) {
+        let (mut sc, mut ss) = (0.0f64, 0.0f64);
+        let n = (out.len() - from) as f64;
+        for (j, &v) in out.iter().enumerate().skip(from) {
+            let p = TAU as f64 * hz as f64 * j as f64 / SR as f64;
+            sc += v as f64 * p.cos();
+            ss += v as f64 * p.sin();
+        }
+        let (a, b) = (2.0 * sc / n, 2.0 * ss / n);
+        let mut e2 = 0.0f64;
+        for (j, &v) in out.iter().enumerate().skip(from) {
+            let p = TAU as f64 * hz as f64 * j as f64 / SR as f64;
+            let r = v as f64 - (a * p.cos() + b * p.sin());
+            e2 += r * r;
+        }
+        ((a * a + b * b).sqrt() as f32, (e2 / n).sqrt() as f32)
+    }
+
+    #[test]
+    fn the_bass_below_the_split_is_clean_at_full_lows() {
+        // A low E crushed to 2 bits at 1 kHz with Lows and Mix at 1. The bass is all in the clean
+        // low band, so the crush leaves no error on it (the old 2nd-order split leaked about -31 dB).
+        let mut bc = Bitcrusher::new(SR);
+        bc.set(&crush_settings(2.0, 1_000.0, 1.0, 1.0));
+        let out = run(96_000, |i| sine(i, 41.0, 0.5), |f| bc.process(f, 1));
+        let (amp, residual) = fit(&out, 48_000, 41.0);
+        assert!((amp - 0.5).abs() < 0.005, "{amp}");
+        assert!(residual < 1e-3, "{residual}");
+    }
+
+    #[test]
+    fn the_dry_at_half_mix_keeps_the_fundamental_level() {
+        // At Lows 1 and Mix 50 %, the dry is the split's allpass sum, so its phase matches the
+        // wet's and a 100 Hz tone isn't combed. A plain dry would cancel part of it.
+        let mut bc = Bitcrusher::new(SR);
+        bc.set(&crush_settings(16.0, 22_000.0, 1.0, 0.5));
+        let out = run(96_000, |i| sine(i, 100.0, 0.5), |f| bc.process(f, 1));
+        let (amp, _) = fit(&out, 48_000, 100.0);
+        assert!((amp - 0.5).abs() < 0.01, "{amp}");
+    }
+
+    #[test]
+    fn the_extra_anti_alias_cuts_the_alias() {
+        // A 4.7 kHz tone held at 6 kHz folds down to 1.3 kHz. At 16 bits the quantizer doesn't
+        // mask it. The 8th-order filter cuts it about 40 dB more than the crusher's own 4th.
+        let alias_at_1_3_khz = |alias: bool| {
+            let mut bc = Bitcrusher::new(SR);
+            bc.set(&BitcrusherSettings { alias, ..crush_settings(16.0, 6_000.0, 0.0, 1.0) });
+            let out = run(96_000, |i| sine(i, 4_700.0, 0.5), |f| bc.process(f, 1));
+            fit(&out, 48_000, 1_300.0).0
+        };
+        let fourth = alias_at_1_3_khz(false);
+        let eighth = alias_at_1_3_khz(true);
+        assert!(fourth > 0.01, "{fourth}");
+        assert!(eighth < fourth / 10.0, "4th {fourth}, 8th {eighth}");
     }
 
     #[test]
@@ -2619,14 +3329,18 @@ mod tests {
             let out = run(96_000, |i| sine(i, e, 0.5), |f| bc.process(f, 1));
             // The reference is the clean note through the pedal's own crossover, and both sides
             // then go through a low pass at 100 Hz, so only what the crush leaves in the low end counts.
-            let mut crossover = Biquad::new(Coeffs::lowpass(SR, CRUSH_LOWS_HZ, 0.707));
+            // The crossover is the pedal's own 4th-order split (ADR 0048), so the clean low band
+            // has the same phase on both sides.
+            let mut crossover = [Biquad::new(Coeffs::lowpass(SR, CRUSH_LOWS_HZ, 0.707)); 2];
             let lowpass = || [Biquad::new(Coeffs::lowpass(SR, 100.0, 0.707)); 2];
             let (mut wet_lp, mut dry_lp) = (lowpass(), lowpass());
             let mut sum = 0.0;
             for (i, &y) in out.iter().enumerate().skip(24_000) {
                 let mut wet_now = wet_lp[0].process(y);
                 wet_now = wet_lp[1].process(wet_now);
-                let mut dry_now = dry_lp[0].process(crossover.process(sine(i, e, 0.5)));
+                let [c0, c1] = &mut crossover;
+                let mut dry_now = c1.process(c0.process(sine(i, e, 0.5)));
+                dry_now = dry_lp[0].process(dry_now);
                 dry_now = dry_lp[1].process(dry_now);
                 sum += (wet_now - dry_now).powi(2);
             }
@@ -2659,7 +3373,7 @@ mod tests {
             (6.0, 1_000.0, 1.0, 1.0, 0.0),
         ] {
             let mut bc = Bitcrusher::new(SR);
-            bc.set(&crush_settings(bits, rate, lows, mix));
+            bc.set(&BitcrusherSettings { alias: true, ..crush_settings(bits, rate, lows, mix) });
             bc.level = db_to_gain(level);
             let out = run(20_000, |i| (if i % 97 < 48 { 1.0 } else { -1.0 }) * (i as f32 * 0.01).sin(), |f| bc.process(f, 1));
             assert!(out.iter().all(|v| v.is_finite()), "{bits} {rate} {lows} {mix} {level}");

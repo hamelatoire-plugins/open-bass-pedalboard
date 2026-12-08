@@ -44,14 +44,15 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 
 ### Drive
 
-- **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. Tracked (the default) locks out double crossings, gates the octaves when the note stops and follows the lowest note of a chord; Classic is the flip as before
+- **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. The octaver locks out double crossings, gates the octaves when the note stops and follows the lowest note of a chord
   ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md), [ADR 0030](docs/adr/0030-octaver-tracking-research.md)).
 - **Amp drive:** Level, Blend, Presence and Drive, and a Bass, Mid and Treble tone stack. The BASS switch
   picks 80 or 40 Hz and the MID switch picks 500 Hz or 1 kHz ([ADR 0016](docs/adr/0016-amp-drive-with-a-tone-stack.md)).
 - **Fuzz:** Fuzz, Tone, Lows and Level. The Lows control keeps the bass clean under the fuzz
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
-- **Bitcrusher:** Bits, Rate, Lows, Mix and Level. Bit depth and sample rate, with the clean lows kept under the
-  crush so the fundamental stays solid ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md)).
+- **Bitcrusher:** Bits, Rate, Lows, Mix, Level and an AA 4TH / AA 8TH anti-alias switch. Bit depth and sample rate, with
+  the clean lows kept under the crush so the fundamental stays solid. The split is 4th order, and the 8th-order
+  anti-alias cuts the alias harder, off by default ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md), [ADR 0048](docs/adr/0048-bitcrusher-for-bass.md)).
 
 The amp drive and fuzz clippers use anti-aliasing with no added latency
 ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
@@ -74,7 +75,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 - **Chorus:** E.Level, Low Filter, Rate and Depth. Low Filter sets how much low end goes into the chorus, so the
   bass stays tight. The wet signal has a bucket-brigade roll-off ([ADR 0017](docs/adr/0017-chorus-low-filter.md),
   [ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Phaser:** Rate, Depth, Res, Mix and Character (a mild JFET stage, the default, or the ideal all-pass). Everything under 120 Hz passes untouched
+- **Phaser:** Rate, Depth, Res and Mix, through a mild JFET stage. Everything under 120 Hz passes untouched
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 - **Flanger:** Rate, Depth, Regen and Mix. The flanged copy is high-passed at 150 Hz, so the lows stay out of it
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
@@ -83,7 +84,7 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 ### Time
 
 - **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)).
-- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, with a network switch: Dense (the default, ADR 0032) or Classic, the original sound. The Low Cut on its input, about 190 Hz by default, keeps the reverb
+- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, on the Dense network (ADR 0032). The Low Cut on its input, about 190 Hz by default, keeps the reverb
   from muddying the bass ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
 ### Utility
@@ -93,8 +94,8 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Amp and cab
 
-- **NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp. Input, Output and **Clean**
-  (dry bass under the capture, like a DI beside the amp). NORM brings every capture to the same loudness;
+- **NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp. Input, Output and **XOVER**
+  (the bass below it skips the capture, like a DI beside the amp; ADR 0047). NORM brings every capture to the same loudness;
   RAW plays it as captured ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
 - **Cab IR** plays a speaker cabinet from an impulse response (.wav). Mix blends the cabinet with the direct bass,
   and Low Cut, High Cut and Level shape it ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
@@ -107,7 +108,10 @@ Click **LOAD** to choose a file, or the arrows to step through the folder. Files
 
 The tuner isn't a slot effect. It's built into the Input column and always hears the bass first, before any
 pedal ([ADR 0026](docs/adr/0026-the-tuner-is-built-in-first.md)). It shows the note, octave and a needle from −50
-to +50 cents, and reads down to 25 Hz, below a five-string's low B. TUNE turns it on. MUTE silences the board
+to +50 cents, and reads down to 25 Hz, below a five-string's low B. After the note has held for 0.4 s, a number
+to 0.1 cent sits in the corner. It reads a stiff string true, not sharp ([ADR 0049](docs/adr/0049-tuner-stiffness-and-tracking.md)).
+The number and the needle are green within ±0.5 cent, amber within 5 and red beyond. The A4 reference is 440 Hz
+by default and sets from 430 to 450 Hz under MUTE. TUNE turns it on. MUTE silences the board
 while you tune, so delay and reverb tails still ring out. THRU lets the bass through.
 
 A board saved with the old Tuner pedal in a slot loads with that slot empty.

@@ -73,25 +73,40 @@ impl<T> Slot<T> {
 
 // ------------------------------------------------------------------------- NAM
 
+/// The crossover's range: below it the bass skips the capture (ADR 0047).
+pub const NAM_MIN_HZ: f32 = 80.0;
+pub const NAM_MAX_HZ: f32 = 200.0;
+/// Where the crossover starts unless the player moves it (ADR 0047).
+pub const NAM_DEFAULT_HZ: f32 = 150.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NamSettings {
     pub on: bool,
     pub input_db: f32,
     pub output_db: f32,
-    /// Clean bass beside the model, 0 to 1: a DI under the amp.
-    pub blend: f32,
+    /// The clean-low crossover (ADR 0047): the lows below it skip the capture, as a DI under the
+    /// amp, and the capture plays the rest. It replaces the full-band Clean blend.
+    pub crossover_hz: f32,
     /// Bring every capture to the same loudness, from the file's metadata.
     pub normalize: bool,
 }
 
 pub struct NamPedal {
     pub(crate) fade: Fade,
+    sr: f32,
     slot: Slot<ModelEngine>,
     crossfade: usize,
-    /// The clean signal, delayed by the model's latency so the blend lines up.
+    /// The clean bass below the crossover: a fourth-order low-pass, run on the mono input.
+    low: [Biquad; 2],
+    /// The clean lows, delayed by the model's latency so they line up with the capture.
+    low_line: DelayLine,
+    /// The clean signal per channel, delayed by the model's latency: the fade's dry side.
     dry: [DelayLine; MAX_CHANNELS],
     s: NamSettings,
+    /// The input above the crossover, which goes through the capture.
     xs: [f32; CHUNK],
+    /// The input below the crossover, which skips it.
+    lows: [f32; CHUNK],
     ys: [f32; CHUNK],
     olds: [f32; CHUNK],
 }
@@ -100,11 +115,15 @@ impl NamPedal {
     pub fn new(sr: f32) -> Self {
         Self {
             fade: Fade::new(false, sr),
+            sr,
             slot: Slot::default(),
             crossfade: ((CROSSFADE_SECONDS * sr) as usize).max(1),
+            low: [Biquad::new(Coeffs::PASS); 2],
+            low_line: DelayLine::new(MAX_LATENCY + 4),
             dry: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
-            s: NamSettings { on: false, input_db: 0.0, output_db: 0.0, blend: 0.0, normalize: true },
+            s: NamSettings { on: false, input_db: 0.0, output_db: 0.0, crossover_hz: NAM_DEFAULT_HZ, normalize: true },
             xs: [0.0; CHUNK],
+            lows: [0.0; CHUNK],
             ys: [0.0; CHUNK],
             olds: [0.0; CHUNK],
         }
@@ -112,6 +131,9 @@ impl NamPedal {
 
     pub fn set(&mut self, s: &NamSettings) {
         self.fade.set(s.on);
+        let lo = Coeffs::lowpass(self.sr, s.crossover_hz.clamp(NAM_MIN_HZ, NAM_MAX_HZ), 0.707);
+        self.low[0].set(lo);
+        self.low[1].set(lo);
         self.s = *s;
     }
 
@@ -162,9 +184,13 @@ impl NamPedal {
         }
         let input = db_to_gain(self.s.input_db);
         let output = db_to_gain(self.s.output_db);
-        for (x, frame) in self.xs[..len].iter_mut().zip(frames.iter()) {
-            // The model is mono: it plays the channels' average.
-            *x = frame[..n].iter().sum::<f32>() / n.max(1) as f32 * input;
+        for (t, frame) in frames[..len].iter().enumerate() {
+            // The model is mono: it plays the channels' average. The clean lows skip it (ADR 0047).
+            let x = frame[..n].iter().sum::<f32>() / n.max(1) as f32 * input;
+            let first = self.low[0].process(x);
+            let low = self.low[1].process(first);
+            self.lows[t] = low;
+            self.xs[t] = x - low;
         }
         let Some(model) = self.slot.current.as_mut() else { return };
         model.process_block(&self.xs[..len], &mut self.ys[..len]);
@@ -178,16 +204,20 @@ impl NamPedal {
         }
         for t in 0..len {
             let mut y = self.ys[t] * new_level;
+            // The lows follow the capture's level, so they keep their balance with the model.
+            let mut lows_level = new_level;
             if fading {
                 let share = self.slot.fade(&engines.models, self.crossfade);
                 let o = self.olds[t] * old_level;
                 y = o + (y - o) * share;
+                lows_level = old_level + (new_level - old_level) * share;
             }
+            let low = Self::delayed(&mut self.low_line, self.lows[t] * lows_level, latency);
             let fade = self.fade.next();
             let frame = &mut frames[t];
             for (x, line) in frame[..n].iter_mut().zip(&mut self.dry) {
                 let dry = Self::delayed(line, *x, latency);
-                let wet = flush(y * output + dry * self.s.blend);
+                let wet = flush((y + low) * output);
                 *x = dry + (wet - dry) * fade;
             }
         }
@@ -197,6 +227,10 @@ impl NamPedal {
         if let Some(m) = self.slot.current.as_mut() {
             m.reset();
         }
+        for b in &mut self.low {
+            b.reset();
+        }
+        self.low_line.reset();
         for l in &mut self.dry {
             l.reset();
         }
@@ -430,28 +464,56 @@ mod tests {
     }
 
     #[test]
-    fn nam_plays_the_model_with_the_clean_blend_lined_up() {
+    fn nam_plays_the_model_above_the_crossover() {
         let mut s = Settings::default();
         s.nam.on = true;
-        s.nam.blend = 0.0;
         let mut board = Board::new(SR);
         board.set_block(&s);
         board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
         post_model(&board, gain_model(0.5, SR));
-        let out = run(&mut board, 4_800, CHUNK, |i| sine(i, 110.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i, 1_000.0));
         assert!(board.has_model());
         assert_eq!(board.latency(), 0, "the same rate needs no resampling");
-        // Past the footswitch's fade, the model halves the level.
+        // Past the footswitch's fade, the model halves a tone well above the crossover.
         for i in 2_000..4_800 {
-            assert!((out[i] - 0.5 * sine(i, 110.0)).abs() < 1e-5, "{i}: {}", out[i]);
+            assert!((out[i] - 0.5 * sine(i, 1_000.0)).abs() < 1e-3, "{i}: {}", out[i]);
         }
-        // Clean blend adds the dry bass back in step with the model.
-        s.nam.blend = 1.0;
+    }
+
+    #[test]
+    fn the_clean_lows_skip_the_capture_and_keep_the_fundamental() {
+        // A silent capture: what comes out below the crossover is the clean bass alone.
+        let mut s = Settings::default();
+        s.nam.on = true;
+        s.nam.crossover_hz = 150.0;
+        let mut board = Board::new(SR);
         board.set_block(&s);
-        let out = run(&mut board, 2_400, CHUNK, |i| sine(i + 4_800, 110.0));
-        for i in 0..2_400 {
-            assert!((out[i] - 1.5 * sine(i + 4_800, 110.0)).abs() < 1e-4, "{i}");
-        }
+        board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        post_model(&board, gain_model(0.0, SR));
+        run(&mut board, 2_400, CHUNK, |i| sine(i, 40.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i + 2_400, 40.0));
+        let peak = out[2_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((0.28..0.31).contains(&peak), "40 Hz came out at {peak}");
+    }
+
+    #[test]
+    fn a_thin_capture_keeps_the_fundamental_through_the_crossover() {
+        // A two-tap difference loses the lows the way a thin capture does (ADR 0047).
+        let mut s = Settings::default();
+        s.nam.on = true;
+        let mut board = Board::new(SR);
+        board.set_block(&s);
+        board.set_order(&Layout::from([P::Nam, P::Oct, P::Drive, P::Filter, P::Chorus, P::Delay, P::Eq]));
+        let thin = NamFile::from_json(&json!({
+            "version": "0.5.4", "architecture": "Linear", "sample_rate": SR,
+            "config": {"receptive_field": 2, "bias": false}, "weights": [1.0, -1.0]
+        }))
+        .expect("a Linear model");
+        post_model(&board, thin);
+        run(&mut board, 2_400, CHUNK, |i| sine(i, 40.0));
+        let out = run(&mut board, 4_800, CHUNK, |i| sine(i + 2_400, 40.0));
+        let peak = out[2_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.27, "the fundamental came out at {peak}");
     }
 
     #[test]
@@ -623,6 +685,12 @@ mod tests {
         assert!(status.error.is_some());
         assert!(engines.models.take().is_none(), "nothing new was posted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_heavy_model_is_warned_about_and_a_light_one_is_not() {
+        assert!(crate::loading::heavy_warning(4_880).is_none(), "8 channels, 10 layers");
+        assert!(crate::loading::heavy_warning(18_720).is_some(), "16 channels, 10 layers");
     }
 
     #[test]

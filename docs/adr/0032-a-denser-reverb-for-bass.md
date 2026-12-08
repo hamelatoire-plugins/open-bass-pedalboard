@@ -140,6 +140,8 @@ Every engine is cheap. CPU does not decide between them.
 
 ## What was built
 
+**Removed in the next major version.** The Classic network is gone, with its footswitch and the Schroeder-Moorer code. Dense is the only network. `reverb_engine` stays as a hidden, unused parameter (id `engine`), so old sessions still load.
+
 Built into the Reverb pedal, with the research prototype removed:
 
 - **Network switch.** `reverb_engine` (Classic, Dense) on the pedal's footswitch, ids `classic` and `dense`. **Dense is the default**, as the user asked, so sessions that don't store the setting sound different from before. Classic is the old network, unchanged.

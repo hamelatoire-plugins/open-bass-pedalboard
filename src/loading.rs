@@ -7,6 +7,7 @@ use crate::engine::{block_for, CabEngine, Mailbox, ModelEngine};
 use crate::ir::{self, Ir};
 use crate::nam::{Metadata, NamFile};
 use nice_plug::prelude::AtomicF32;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,9 @@ pub const MAX_IR_MS: f32 = 500.0;
 pub const RESPONSE_POINTS: usize = 160;
 /// The largest .nam file read. Big captures are a few megabytes.
 const MAX_MODEL_BYTES: u64 = 64 << 20;
+/// Models with more weights than this are heavy (ADR 0047): a 16-channel, 10-layer WaveNet has
+/// about 18,700, and the 8-channel, 10-layer one about 4,900, which still runs at over 20x realtime.
+pub const HEAVY_WEIGHTS: usize = 10_000;
 
 /// The mailboxes the loader posts engines into and the board takes them from. Shared by both.
 #[derive(Default)]
@@ -44,6 +48,8 @@ pub struct ModelStatus {
     pub metadata: Metadata,
     /// The delay resampling adds, in samples at the session's rate.
     pub latency: usize,
+    /// A warning when the model is heavy for a bass rig's CPU (ADR 0047), or none.
+    pub warning: Option<String>,
 }
 
 /// What the editor shows about the loaded cabinet IR.
@@ -103,7 +109,7 @@ pub struct Loader {
     pub cab_status: Mutex<CabStatus>,
     pub sample_rate: AtomicF32,
     pub bus_channels: AtomicUsize,
-    model_cache: Mutex<Option<(PathBuf, NamFile)>>,
+    model_cache: Mutex<Option<(PathBuf, NamFile, usize)>>,
     cab_cache: Mutex<Option<CachedCab>>,
     model_requests: Requests,
     cab_requests: Requests,
@@ -182,9 +188,9 @@ impl Loader {
             return;
         }
         let file_path = PathBuf::from(&path);
-        if cache.as_ref().is_none_or(|(p, _)| *p != file_path) {
+        if cache.as_ref().is_none_or(|(p, _, _)| *p != file_path) {
             match read_model(&file_path) {
-                Ok(file) => *cache = Some((file_path.clone(), file)),
+                Ok((file, weights)) => *cache = Some((file_path.clone(), file, weights)),
                 Err(error) => {
                     // Keep playing what's loaded, and say why the new file isn't.
                     let mut status = lock(&self.model_status);
@@ -194,7 +200,7 @@ impl Loader {
                 }
             }
         }
-        let Some((_, file)) = cache.as_ref() else { return };
+        let Some((_, file, weights)) = cache.as_ref() else { return };
         let engine = ModelEngine::new(file.model.clone(), file.sample_rate, host_rate, file.metadata.loudness);
         let status = ModelStatus {
             name: file_name(&path),
@@ -203,6 +209,7 @@ impl Loader {
             sample_rate: file.sample_rate,
             metadata: file.metadata.clone(),
             latency: engine.latency(),
+            warning: heavy_warning(*weights),
         };
         self.engines.models.post(Box::new(engine));
         *lock(&self.model_status) = status;
@@ -247,13 +254,31 @@ impl Loader {
     }
 }
 
-fn read_model(path: &Path) -> Result<NamFile, String> {
+/// The file and the weights of the model that plays (for a slimmable container, its largest size).
+fn read_model(path: &Path) -> Result<(NamFile, usize), String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_MODEL_BYTES {
         return Err("the file is too big to be a model".to_owned());
     }
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    NamFile::parse(&text)
+    let json: Value = serde_json::from_str(&text).map_err(|e| format!("not a .nam file ({e})"))?;
+    let file = NamFile::from_json(&json)?;
+    Ok((file, weight_count(&json)))
+}
+
+fn weight_count(json: &Value) -> usize {
+    if json.get("architecture").and_then(Value::as_str) == Some("SlimmableContainer") {
+        let largest = json.get("config").and_then(|c| c.get("submodels")).and_then(Value::as_array).and_then(|s| s.last()).and_then(|s| s.get("model"));
+        if let Some(largest) = largest {
+            return weight_count(largest);
+        }
+    }
+    json.get("weights").and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+/// The warning for a heavy model, shown when it loads (ADR 0047).
+pub fn heavy_warning(weights: usize) -> Option<String> {
+    (weights > HEAVY_WEIGHTS).then(|| format!("Heavy model ({weights} weights): it can use much of a core"))
 }
 
 fn read_cab(path: &Path, sample_rate: f32) -> Result<CachedCab, String> {

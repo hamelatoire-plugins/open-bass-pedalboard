@@ -106,6 +106,8 @@ Implementation sketch for when this is accepted: `Settings` gets the new field, 
 
 ## Decision and what was built
 
+**Removed in the next major version.** The Classic flip is gone, with its footer switch, its bit-exact test and the old octaver code. Tracked is the only octaver. `oct_track` stays as a hidden, unused parameter (id `track`), so old sessions still load.
+
 Accepted, with two changes to the recommendation and the fast-passage question answered:
 
 - **Default is Tracked, not Classic.** The recommendation kept `Classic` as the default so old sessions sound the same. The owner asked for the researched sound to be the default, so a new session and any session or preset that doesn't save the tracking parameter now get `Tracked`. Sessions saved before this change will sound different, by design. `Classic` stays selectable and is bit-exact with the octaver before this change (`classic_octaver_is_bit_exact_with_the_flip_before_tracking`).
