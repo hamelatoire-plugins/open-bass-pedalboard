@@ -18,9 +18,6 @@ pub mod engine;
 mod gate_lab;
 pub mod ir;
 pub mod loading;
-/// Research prototypes for the flanger (ADR 0038): test-only, not part of the plugin.
-#[cfg(test)]
-mod flanger_research;
 pub mod nam;
 pub mod resample;
 pub mod chain;
@@ -400,6 +397,27 @@ pub struct GateParams {
 
 /// The parameters every sweeping modulation effect has.
 #[derive(Params)]
+pub struct FlangerParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "rate"]
+    pub rate: FloatParam,
+    #[id = "depth"]
+    pub depth: FloatParam,
+    #[id = "feedback"]
+    pub feedback: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    /// Added with ADR 0038; off keeps old sessions as they were.
+    #[id = "sweep"]
+    pub sweep: BoolParam,
+    #[id = "through_zero"]
+    pub through_zero: BoolParam,
+    #[id = "regen_invert"]
+    pub regen_invert: BoolParam,
+}
+
+#[derive(Params)]
 pub struct ModParams {
     #[id = "on"]
     pub on: BoolParam,
@@ -558,7 +576,7 @@ pub struct BassPedalboardParams {
     #[nested(id_prefix = "phaser", group = "Phaser")]
     pub phaser: ModParams,
     #[nested(id_prefix = "flanger", group = "Flanger")]
-    pub flanger: ModParams,
+    pub flanger: FlangerParams,
     #[nested(id_prefix = "trem", group = "Tremolo")]
     pub tremolo: TremoloParams,
     #[nested(id_prefix = "reverb", group = "Reverb")]
@@ -734,7 +752,7 @@ impl Default for BassPedalboardParams {
                 feedback: percent("Phaser resonance", d.phaser.feedback),
                 mix: percent("Phaser mix", d.phaser.mix),
             },
-            flanger: ModParams {
+            flanger: FlangerParams {
                 on: BoolParam::new("Flanger", d.flanger.on),
                 rate: FloatParam::new("Flanger rate", d.flanger.rate_hz, FloatRange::Skewed { min: 0.05, max: 5.0, factor: FloatRange::skew_factor(-1.0) })
                     .with_unit(" Hz")
@@ -742,6 +760,9 @@ impl Default for BassPedalboardParams {
                 depth: percent("Flanger depth", d.flanger.depth),
                 feedback: percent("Flanger regen", d.flanger.feedback),
                 mix: percent("Flanger mix", d.flanger.mix),
+                sweep: BoolParam::new("Flanger log sweep", d.flanger.log_sweep),
+                through_zero: BoolParam::new("Flanger through zero", d.flanger.through_zero),
+                regen_invert: BoolParam::new("Flanger inverted regen", d.flanger.regen_invert),
             },
             tremolo: TremoloParams {
                 on: BoolParam::new("Tremolo", d.tremolo.on),
@@ -947,6 +968,9 @@ impl BassPedalboardParams {
                 depth: self.flanger.depth.value(),
                 feedback: self.flanger.feedback.value(),
                 mix: self.flanger.mix.value(),
+                log_sweep: self.flanger.sweep.value(),
+                through_zero: self.flanger.through_zero.value(),
+                regen_invert: self.flanger.regen_invert.value(),
             },
             tremolo: TremoloSettings {
                 on: self.tremolo.on.value(),

@@ -219,6 +219,21 @@ impl DelayLine {
         let at = |n: usize| self.buffer[(self.write + len - n) % len];
         at(whole) * (1.0 - frac) + at(whole + 1) * frac
     }
+
+    /// Like `read`, with 4-point Hermite interpolation: the top end stays steady as the delay moves (ADR 0038).
+    #[inline]
+    pub fn read_hermite(&self, delay: f32) -> f32 {
+        let len = self.buffer.len();
+        let delay = delay.clamp(2.0, self.max_delay() - 1.0);
+        let whole = delay as usize;
+        let t = delay - whole as f32;
+        let at = |n: usize| self.buffer[(self.write + len - n) % len];
+        let (xm1, x0, x1, x2) = (at(whole - 1), at(whole), at(whole + 1), at(whole + 2));
+        let c1 = 0.5 * (x1 - xm1);
+        let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
+        let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+        ((c3 * t + c2) * t + c1) * t + x0
+    }
 }
 
 /// A 0 to 1 fade that follows a pedal's footswitch, so switching never clicks.

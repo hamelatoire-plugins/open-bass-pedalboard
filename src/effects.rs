@@ -797,18 +797,39 @@ pub struct FlangerSettings {
     pub depth: f32,
     pub feedback: f32,
     pub mix: f32,
+    /// A log-time sweep (equal steps in octaves) instead of the linear one. Off keeps old sessions as they were.
+    pub log_sweep: bool,
+    /// The swept tap against a fixed tap at the middle of the sweep, so the wet signal passes through zero.
+    pub through_zero: bool,
+    /// Negative regen: the comb's peaks and notches swap, for a hollow sound.
+    pub regen_invert: bool,
 }
 
 pub const FLANGER_MIN_MS: f32 = 0.5;
 pub const FLANGER_MAX_DEPTH_MS: f32 = 7.0;
 /// The flanged copy is high-passed here, so the lows stay solid.
 pub const FLANGER_LOW_CUT_HZ: f32 = 150.0;
+/// The regen loop's low-pass: each lap through the loop darkens the repeats a little (ADR 0038).
+pub const FLANGER_LOOP_LP_HZ: f32 = 4_500.0;
+
+/// The delay in ms at LFO position `lfo` (0 to 1) for a sweep of `depth` (0 to 1).
+pub fn flanger_delay_ms(depth: f32, lfo: f32, log_sweep: bool) -> f32 {
+    let min = FLANGER_MIN_MS;
+    let max = FLANGER_MIN_MS + depth * FLANGER_MAX_DEPTH_MS;
+    if log_sweep {
+        min * (max / min).powf(lfo)
+    } else {
+        min + (max - min) * lfo
+    }
+}
 
 pub struct Flanger {
     pub(crate) fade: Fade,
     sr: f32,
     lines: [DelayLine; MAX_CHANNELS],
     low_cut: [Biquad; MAX_CHANNELS],
+    loop_lp: [f32; MAX_CHANNELS],
+    loop_coef: f32,
     last: [f32; MAX_CHANNELS],
     phase: f32,
     s: FlangerSettings,
@@ -822,9 +843,20 @@ impl Flanger {
             sr,
             lines: std::array::from_fn(|_| DelayLine::new(len)),
             low_cut: [Biquad::new(Coeffs::highpass(sr, FLANGER_LOW_CUT_HZ, 0.707)); MAX_CHANNELS],
+            loop_lp: [0.0; MAX_CHANNELS],
+            loop_coef: 1.0 - (-TAU * FLANGER_LOOP_LP_HZ / sr).exp(),
             last: [0.0; MAX_CHANNELS],
             phase: 0.0,
-            s: FlangerSettings { on: false, rate_hz: 0.3, depth: 0.6, feedback: 0.5, mix: 0.5 },
+            s: FlangerSettings {
+                on: false,
+                rate_hz: 0.3,
+                depth: 0.6,
+                feedback: 0.5,
+                mix: 0.5,
+                log_sweep: false,
+                through_zero: false,
+                regen_invert: false,
+            },
         }
     }
 
@@ -843,16 +875,28 @@ impl Flanger {
             return;
         }
         advance(&mut self.phase, self.s.rate_hz, self.sr);
+        let mid_ms = FLANGER_MIN_MS + self.s.depth * FLANGER_MAX_DEPTH_MS * 0.5;
+        let regen = self.s.feedback.clamp(0.0, 0.9) * if self.s.regen_invert { -1.0 } else { 1.0 };
         for (c, x) in frame[..n].iter_mut().enumerate() {
             let lfo = 0.5 + 0.5 * ((self.phase + 0.25 * c as f32) * TAU).sin();
-            let ms = FLANGER_MIN_MS + self.s.depth * FLANGER_MAX_DEPTH_MS * lfo;
+            let ms = flanger_delay_ms(self.s.depth, lfo, self.s.log_sweep);
             let line = &mut self.lines[c];
-            let delayed = line.read(ms * 0.001 * self.sr);
-            line.push(*x + delayed * self.s.feedback.clamp(0.0, 0.9));
-            let wet = self.low_cut[c].process(delayed);
-            let out = *x + wet * self.s.mix;
+            // Both taps are read before the sample goes in, so the newest sample counts as one back.
+            let tap = line.read_hermite(ms * 0.001 * self.sr);
+            let reference = if self.s.through_zero { line.read_hermite(mid_ms * 0.001 * self.sr) } else { 0.0 };
+            // The loop is low-passed and softly clipped, so the repeats darken and round off.
+            self.loop_lp[c] += self.loop_coef * (tap - self.loop_lp[c]);
+            let fed = (1.5 * self.loop_lp[c]).tanh() / 1.5;
+            line.push(*x + regen * fed);
+            let out = if self.s.through_zero {
+                // The dry signal is not delayed, so this adds no latency: the wet is the difference of two taps.
+                let wet = self.low_cut[c].process(0.5 * (reference - tap));
+                (1.0 - self.s.mix) * *x + self.s.mix * wet
+            } else {
+                *x + self.low_cut[c].process(tap) * self.s.mix
+            };
             *x += (out - *x) * fade;
-            self.last[c] = delayed;
+            self.last[c] = tap;
         }
     }
 
@@ -863,6 +907,7 @@ impl Flanger {
         for b in &mut self.low_cut {
             b.reset();
         }
+        self.loop_lp = [0.0; MAX_CHANNELS];
     }
 }
 
@@ -1521,7 +1566,7 @@ mod tests {
         let (lo, hi) = level.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
         assert!(hi > lo * 1.5, "{lo} {hi}");
         let mut fl = Flanger::new(SR);
-        fl.set(&FlangerSettings { on: true, rate_hz: 0.5, depth: 1.0, feedback: 0.9, mix: 1.0 });
+        fl.set(&FlangerSettings { on: true, rate_hz: 0.5, depth: 1.0, feedback: 0.9, mix: 1.0, ..FL_OFF });
         let out = run(48_000, |i| sine(i, 1_000.0, 0.3), |f| fl.process(f, 1));
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 5.0));
     }
@@ -1529,10 +1574,83 @@ mod tests {
     #[test]
     fn flanger_keeps_the_lows_out_of_the_flanged_copy() {
         let mut fl = Flanger::new(SR);
-        fl.set(&FlangerSettings { on: true, rate_hz: 0.2, depth: 0.0, feedback: 0.0, mix: 1.0 });
+        fl.set(&FlangerSettings { on: true, rate_hz: 0.2, depth: 0.0, feedback: 0.0, mix: 1.0, ..FL_OFF });
         let out = run(48_000, |i| sine(i, 40.0, 0.3), |f| fl.process(f, 1));
         // At 40 Hz the 0.5 ms copy is in phase, but the low cut takes most of it away.
         assert!(rms(&out[24_000..]) < 0.3 / 2f32.sqrt() * 1.3);
+    }
+
+    /// The flanger's switches off, for tests that set only the knobs they need.
+    const FL_OFF: FlangerSettings = FlangerSettings {
+        on: true,
+        rate_hz: 0.25,
+        depth: 0.6,
+        feedback: 0.5,
+        mix: 0.6,
+        log_sweep: false,
+        through_zero: false,
+        regen_invert: false,
+    };
+
+    /// The fractional-delay error of a read, against the ideal sine at 8 kHz (sum of squares).
+    fn read_error(hermite: bool, delay: f32) -> f32 {
+        let mut line = DelayLine::new(512);
+        let w = TAU * 8_000.0 / SR;
+        let mut err = 0.0f32;
+        for n in 0..2_000usize {
+            line.push((w * n as f32).sin());
+            if n >= 200 {
+                let y = if hermite { line.read_hermite(delay) } else { line.read(delay) };
+                let want = (w * (n as f32 + 1.0 - delay)).sin();
+                err += (y - want) * (y - want);
+            }
+        }
+        err
+    }
+
+    #[test]
+    fn hermite_read_tracks_the_top_end_better_than_linear() {
+        for &d in &[24.25f32, 60.5, 120.37] {
+            assert!(read_error(true, d) < read_error(false, d) * 0.5, "{d}");
+        }
+    }
+
+    #[test]
+    fn through_zero_with_no_sweep_cancels_the_wet() {
+        let mut fl = Flanger::new(SR);
+        fl.set(&FlangerSettings { depth: 0.0, mix: 1.0, through_zero: true, ..FL_OFF });
+        let out = run(48_000, |i| sine(i, 1_000.0, 0.3), |f| fl.process(f, 1));
+        assert!(rms(&out[24_000..]) < 1e-4, "{}", rms(&out[24_000..]));
+    }
+
+    #[test]
+    fn through_zero_keeps_the_lows_out_of_the_wet() {
+        let mut fl = Flanger::new(SR);
+        fl.set(&FlangerSettings { rate_hz: 0.2, depth: 1.0, mix: 1.0, through_zero: true, ..FL_OFF });
+        let out = run(48_000, |i| sine(i, 40.0, 0.3), |f| fl.process(f, 1));
+        assert!(rms(&out[24_000..]) < 0.1, "{}", rms(&out[24_000..]));
+    }
+
+    #[test]
+    fn the_log_sweep_moves_in_equal_steps_of_octaves() {
+        let oct = |lfo: f32| (flanger_delay_ms(1.0, lfo + 1e-3, true) / flanger_delay_ms(1.0, lfo - 1e-3, true)).log2() / 2e-3;
+        assert!((oct(0.1) - oct(0.9)).abs() < 1e-2, "{} {}", oct(0.1), oct(0.9));
+        let lin = |lfo: f32| (flanger_delay_ms(1.0, lfo + 1e-3, false) / flanger_delay_ms(1.0, lfo - 1e-3, false)).log2() / 2e-3;
+        assert!(lin(0.1) > 2.0 * lin(0.9));
+    }
+
+    #[test]
+    fn inverted_regen_stays_bounded_and_changes_the_sound() {
+        let input = |i| sine(i, 55.0, 0.3);
+        let mut a = Flanger::new(SR);
+        a.set(&FlangerSettings { feedback: 0.9, ..FL_OFF });
+        let plain = run(48_000, input, |f| a.process(f, 1));
+        let mut b = Flanger::new(SR);
+        b.set(&FlangerSettings { feedback: 0.9, regen_invert: true, ..FL_OFF });
+        let inverted = run(48_000, input, |f| b.process(f, 1));
+        assert!(inverted.iter().all(|v| v.is_finite() && v.abs() < 5.0));
+        let diff: f32 = plain.iter().zip(&inverted).map(|(p, q)| (p - q).abs()).sum();
+        assert!(diff > 1.0, "{diff}");
     }
 
     #[test]
