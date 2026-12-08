@@ -8,6 +8,7 @@ use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
 use crate::pedals::{Frame, MAX_CHANNELS};
+use nice_plug::prelude::Enum;
 use std::f32::consts::{PI, TAU};
 
 fn mono(frame: &Frame, n: usize) -> f32 {
@@ -1015,10 +1016,45 @@ pub struct ReverbSettings {
     /// How much low end goes into the reverb: 0 is flat (20 Hz), 1 cuts below 500 Hz.
     pub low_cut: f32,
     pub mix: f32,
+    /// The network that makes the tail (ADR 0032).
+    pub engine: ReverbEngine,
+    /// How far the wet level dips while the bass plays, 0 to 1. 0 is off (ADR 0032).
+    pub duck: f32,
+}
+
+/// The reverb's networks. The variant ids are saved in sessions and presets: add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverbEngine {
+    /// The Schroeder-Moorer network the board has always had: a metallic, unevenly dense tail.
+    #[id = "classic"]
+    #[name = "Classic"]
+    Classic,
+    /// Eight damped delay lines in a Hadamard feedback loop, behind four diffusers (ADR 0032):
+    /// a denser, smoother tail that stays clear on a bass.
+    #[id = "dense"]
+    #[name = "Dense"]
+    Dense,
 }
 
 pub fn reverb_low_cut_hz(low_cut: f32) -> f32 {
     20.0 * 25f32.powf(low_cut.clamp(0.0, 1.0))
+}
+
+/// The time for the Dense tail to fall 60 dB at 1 kHz: 0.5 s at decay 0, 2 s at 0.5, 8 s at 1.
+pub fn dense_t60(decay: f32) -> f32 {
+    0.5 * 16f32.powf(decay.clamp(0.0, 1.0))
+}
+
+/// How long the tail of `engine` at `decay` takes to fall 60 dB, for the editor's display.
+pub fn reverb_tail_seconds(engine: ReverbEngine, decay: f32) -> f32 {
+    match engine {
+        ReverbEngine::Dense => dense_t60(decay),
+        ReverbEngine::Classic => {
+            let feedback = 0.7 + decay.clamp(0.0, 1.0) * 0.28;
+            // Each pass round the longest comb (about 31 ms) loses this much: the time to -60 dB.
+            0.031 * (-60.0 / (20.0 * feedback.log10()))
+        }
+    }
 }
 
 /// The comb and allpass lengths of the classic Schroeder-Moorer reverb at 44.1 kHz.
@@ -1058,15 +1094,157 @@ impl Allpass {
     }
 }
 
+/// The eight line lengths of the Dense network at 44.1 kHz (ADR 0032), 25 to 50 ms.
+const DENSE_LINES: [usize; 8] = [1087, 1249, 1427, 1543, 1721, 1871, 2039, 2203];
+/// The four input diffusers, as (length, gain) at 44.1 kHz.
+const DENSE_DIFFUSERS: [(usize, f32); 4] = [(142, 0.75), (107, 0.75), (379, 0.625), (277, 0.625)];
+/// The level into the lines, and out of the Dense network before the mix (set by ear against Classic).
+const DENSE_IN: f32 = 0.35;
+const DENSE_OUT: f32 = 1.0;
+/// 1/sqrt(8): the Hadamard matrix is orthonormal with it.
+const HADAMARD_SCALE: f32 = 0.353_553_4;
+/// The envelope at which the ducking is complete: -12 dBFS.
+const DUCK_FULL: f32 = 0.251_188_6;
+
+/// Entry (i, j) of the 8 x 8 Hadamard matrix before scaling: +1 or -1.
+fn hadamard(i: usize, j: usize) -> f32 {
+    if (i & j).count_ones() % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The damping pole for a line whose DC gain is `g` and whose gain at 5 kHz is `g_hi`:
+/// H(z) = g (1 - p) / (1 - p z^-1), so the line never adds gain.
+fn damping_pole(g: f32, g_hi: f32, fs: f32) -> f32 {
+    let r = (g_hi / g).clamp(0.0, 1.0);
+    if r >= 0.999_999 {
+        return 0.0;
+    }
+    let w = (TAU * 5_000.0 / fs).min(PI * 0.9);
+    let r2 = r * r;
+    let b = (1.0 - r2 * w.cos()) / (1.0 - r2);
+    (b - (b * b - 1.0).max(0.0).sqrt()).clamp(0.0, 0.999)
+}
+
+/// One delay line of the Dense network, with its damping one-pole.
+struct DenseLine {
+    buf: Vec<f32>,
+    pos: usize,
+    /// The line's DC gain for the decay time.
+    g: f32,
+    /// The damping pole: 0 is no damping.
+    p: f32,
+    lp: f32,
+}
+
+/// An allpass with its own gain, for the input diffusers.
+struct DiffAllpass {
+    buf: Vec<f32>,
+    pos: usize,
+    g: f32,
+}
+
+impl DiffAllpass {
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let delayed = self.buf[self.pos];
+        let w = flush(x + self.g * delayed);
+        self.buf[self.pos] = w;
+        self.pos = (self.pos + 1) % self.buf.len();
+        -self.g * w + delayed
+    }
+}
+
+/// The Dense network (ADR 0032): eight damped delay lines fed back through an orthonormal
+/// Hadamard matrix, behind four input diffusers. Its echoes are dense within about 0.1 s, so the
+/// tail sounds like a room rather than separate repeats. Stereo out from two matrix rows.
+pub struct Dense {
+    lines: [DenseLine; 8],
+    diff: [DiffAllpass; 4],
+    sr: f32,
+}
+
+impl Dense {
+    pub fn new(sr: f32) -> Self {
+        let scale = sr / 44_100.0;
+        let len = |n: usize| ((n as f32 * scale).round() as usize).max(2);
+        let lines = std::array::from_fn(|i| DenseLine { buf: vec![0.0; len(DENSE_LINES[i])], pos: 0, g: 0.0, p: 0.0, lp: 0.0 });
+        let diff = std::array::from_fn(|i| DiffAllpass { buf: vec![0.0; len(DENSE_DIFFUSERS[i].0)], pos: 0, g: DENSE_DIFFUSERS[i].1 });
+        let mut d = Self { lines, diff, sr };
+        d.set(dense_t60(0.5), 0.4);
+        d
+    }
+
+    /// `t60` is the time to fall 60 dB at 1 kHz; `damping` 0 to 1 shortens the highs.
+    pub fn set(&mut self, t60: f32, damping: f32) {
+        let t_hi = t60 * (1.0 - 0.9 * damping.clamp(0.0, 1.0));
+        for line in &mut self.lines {
+            let samples = line.buf.len() as f32;
+            line.g = 10f32.powf(-3.0 * samples / (t60 * self.sr));
+            let g_hi = 10f32.powf(-3.0 * samples / (t_hi * self.sr));
+            line.p = damping_pole(line.g, g_hi, self.sr);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for line in &mut self.lines {
+            line.buf.fill(0.0);
+            line.lp = 0.0;
+        }
+        for ap in &mut self.diff {
+            ap.buf.fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub fn frame(&mut self, x: f32) -> [f32; 2] {
+        let mut xin = x;
+        for ap in &mut self.diff {
+            xin = ap.process(xin);
+        }
+        let mut out = [0f32; 8];
+        let mut damped = [0f32; 8];
+        for (i, line) in self.lines.iter_mut().enumerate() {
+            out[i] = line.buf[line.pos];
+            line.lp = flush(line.g * (1.0 - line.p) * out[i] + line.p * line.lp);
+            damped[i] = line.lp;
+        }
+        for i in 0..8 {
+            let mut fb = 0.0;
+            for j in 0..8 {
+                fb += hadamard(i, j) * damped[j];
+            }
+            let line = &mut self.lines[i];
+            line.buf[line.pos] = flush(DENSE_IN * hadamard(i, 7) * xin + HADAMARD_SCALE * fb);
+            line.pos = (line.pos + 1) % line.buf.len();
+        }
+        let (mut l, mut r) = (0f32, 0f32);
+        for j in 0..8 {
+            l += hadamard(1, j) * out[j];
+            r += hadamard(2, j) * out[j];
+        }
+        [l * HADAMARD_SCALE, r * HADAMARD_SCALE]
+    }
+}
+
 pub struct Reverb {
     pub(crate) fade: Fade,
     sr: f32,
     combs: [Vec<Comb>; MAX_CHANNELS],
     allpasses: [Vec<Allpass>; MAX_CHANNELS],
+    dense: Dense,
+    engine: ReverbEngine,
     low_cut: Biquad,
     feedback: f32,
     damp: f32,
     mix: f32,
+    /// Ducking: how far the wet dips with the bass, its envelope and the ballistics.
+    duck: f32,
+    duck_env: f32,
+    attack: f32,
+    release: f32,
 }
 
 impl Reverb {
@@ -1079,18 +1257,39 @@ impl Reverb {
             combs: std::array::from_fn(|c| COMBS.iter().map(|&l| Comb { buf: vec![0.0; len(l, c)], pos: 0, store: 0.0 }).collect()),
             allpasses: std::array::from_fn(|c| ALLPASSES.iter().map(|&l| Allpass { buf: vec![0.0; len(l, c)], pos: 0 }).collect()),
             low_cut: Biquad::new(Coeffs::PASS),
+            dense: Dense::new(sr),
+            engine: ReverbEngine::Dense,
             feedback: 0.84,
             damp: 0.3,
             mix: 0.3,
+            duck: 0.0,
+            duck_env: 0.0,
+            attack: (-1.0 / (0.010 * sr)).exp(),
+            release: (-1.0 / (0.250 * sr)).exp(),
         }
     }
 
     pub fn set(&mut self, s: &ReverbSettings) {
         self.fade.set(s.on);
+        self.engine = s.engine;
         self.feedback = 0.7 + s.decay.clamp(0.0, 1.0) * 0.28;
         self.damp = 0.05 + (1.0 - s.tone.clamp(0.0, 1.0)) * 0.6;
+        self.dense.set(dense_t60(s.decay), (1.0 - s.tone.clamp(0.0, 1.0)) * 0.8);
         self.mix = s.mix;
+        self.duck = s.duck.clamp(0.0, 1.0);
         self.low_cut.set(Coeffs::highpass(self.sr, reverb_low_cut_hz(s.low_cut), 0.707));
+    }
+
+    /// The wet level while the bass plays: 1 when ducking is off, down to 1 - duck at full level.
+    #[inline]
+    fn duck_gain(&mut self, dry: f32) -> f32 {
+        let level = dry.abs();
+        let coef = if level > self.duck_env { self.attack } else { self.release };
+        self.duck_env = flush(level + coef * (self.duck_env - level));
+        if self.duck == 0.0 {
+            return 1.0;
+        }
+        1.0 - self.duck * (self.duck_env / DUCK_FULL).min(1.0)
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
@@ -1098,14 +1297,29 @@ impl Reverb {
         if fade == 0.0 {
             return;
         }
-        let input = self.low_cut.process(mono(frame, n)) * 0.03;
-        for c in 0..n {
-            let mut wet: f32 = self.combs[c].iter_mut().map(|comb| comb.process(input, self.feedback, self.damp)).sum();
-            for ap in &mut self.allpasses[c] {
-                wet = ap.process(wet);
+        let dry = mono(frame, n);
+        let duck = self.duck_gain(dry);
+        let input = self.low_cut.process(dry);
+        let mut wet = [0f32; MAX_CHANNELS];
+        let gain = match self.engine {
+            ReverbEngine::Classic => {
+                for c in 0..n {
+                    let mut w: f32 = self.combs[c].iter_mut().map(|comb| comb.process(input * 0.03, self.feedback, self.damp)).sum();
+                    for ap in &mut self.allpasses[c] {
+                        w = ap.process(w);
+                    }
+                    wet[c] = w;
+                }
+                3.0
             }
+            ReverbEngine::Dense => {
+                wet = self.dense.frame(input);
+                DENSE_OUT
+            }
+        };
+        for c in 0..n {
             let x = &mut frame[c];
-            let out = *x + wet * self.mix * 3.0;
+            let out = *x + wet[c] * self.mix * gain * duck;
             *x += (out - *x) * fade;
         }
     }
@@ -1120,6 +1334,8 @@ impl Reverb {
                 ap.buf.fill(0.0);
             }
         }
+        self.dense.reset();
+        self.duck_env = 0.0;
         self.low_cut.reset();
     }
 }
@@ -1789,13 +2005,114 @@ mod tests {
 
     #[test]
     fn reverb_has_a_tail_that_dies_away() {
+        for engine in [ReverbEngine::Classic, ReverbEngine::Dense] {
+            let mut rv = Reverb::new(SR);
+            rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, engine, duck: 0.0 });
+            let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
+            let tail = rms(&out[9_600..19_200]);
+            assert!(tail > 1e-3, "{engine:?} {tail}");
+            assert!(rms(&out[86_000..]) < tail * 0.1, "{engine:?}");
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn hadamard_rows_are_orthonormal() {
+        for i in 0..8 {
+            for j in 0..8 {
+                let d: f32 = (0..8).map(|k| hadamard(i, k) * hadamard(j, k)).sum::<f32>() * HADAMARD_SCALE * HADAMARD_SCALE;
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((d - want).abs() < 1e-5, "{i} {j} {d}");
+            }
+        }
+    }
+
+    /// The broadband T60 from the Schroeder integral, fitted between -5 and -25 dB.
+    fn t60_of(ir: &[f32]) -> f64 {
+        let n = ir.len();
+        let mut edc = vec![0f64; n];
+        let mut acc = 0f64;
+        for i in (0..n).rev() {
+            acc += (ir[i] * ir[i]) as f64;
+            edc[i] = acc;
+        }
+        let db0 = 10.0 * edc[0].log10();
+        let (mut ts, mut ds) = (Vec::new(), Vec::new());
+        for (i, e) in edc.iter().enumerate() {
+            let db = 10.0 * e.max(1e-30).log10() - db0;
+            if (-25.0..=-5.0).contains(&db) {
+                ts.push(i as f64 / SR as f64);
+                ds.push(db);
+            }
+        }
+        let n = ts.len() as f64;
+        let (mt, my) = (ts.iter().sum::<f64>() / n, ds.iter().sum::<f64>() / n);
+        let num: f64 = ts.iter().zip(&ds).map(|(a, b)| (a - mt) * (b - my)).sum();
+        let den: f64 = ts.iter().map(|a| (a - mt) * (a - mt)).sum();
+        -60.0 / (num / den)
+    }
+
+    #[test]
+    fn dense_decays_at_the_time_it_is_set_for() {
+        let mut d = Dense::new(SR);
+        d.set(1.5, 0.0);
+        let mut ir = vec![0f32; (5.0 * SR) as usize];
+        for (i, v) in ir.iter_mut().enumerate() {
+            *v = d.frame(if i == 0 { 1.0 } else { 0.0 })[0];
+        }
+        assert!(ir.iter().all(|v| v.is_finite()));
+        let t = t60_of(&ir);
+        assert!((t - 1.5).abs() < 0.15, "t60 {t}");
+    }
+
+    #[test]
+    fn dense_builds_its_echoes_into_a_dense_tail_quickly() {
+        let mut d = Dense::new(SR);
+        d.set(dense_t60(0.5), 0.4);
+        let ir: Vec<f32> = (0..(0.2 * SR) as usize).map(|i| d.frame(if i == 0 { 1.0 } else { 0.0 })[0]).collect();
+        // Normalized echo density over 20 ms at 0.1 s: 1 is what a fully mixed tail gives.
+        let start = (0.1 * SR) as usize;
+        let seg = &ir[start..start + (0.02 * SR) as usize];
+        let rms = (seg.iter().map(|x| x * x).sum::<f32>() / seg.len() as f32).sqrt();
+        let density = seg.iter().filter(|x| x.abs() > rms).count() as f32 / seg.len() as f32 / 0.3173;
+        assert!(density > 0.8, "density {density}");
+    }
+
+    #[test]
+    fn dense_stays_bounded_and_decays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0 });
-        let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
-        let tail = rms(&out[9_600..19_200]);
-        assert!(tail > 1e-3, "{tail}");
-        assert!(rms(&out[86_000..]) < tail * 0.1);
-        assert!(out.iter().all(|v| v.is_finite()));
+        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 0.0 });
+        let out = run(6 * 44_100, |i| if i < 4_800 { sine(i, 41.2, 0.9) } else { 0.0 }, |f| rv.process(f, 2));
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() < 10.0));
+        assert!(rms(&out[5 * 44_100..]) < 1e-2);
+    }
+
+    /// Wet energy of each network for the same burst, at a full mix.
+    fn wet_energy(engine: ReverbEngine) -> f32 {
+        let mut rv = Reverb::new(SR);
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine, duck: 0.0 });
+        let out = run(4 * SR as usize, |i| if i < 24_000 { sine(i, 110.0, 0.3) } else { 0.0 }, |f| rv.process(f, 1));
+        out.iter().map(|v| v * v).sum()
+    }
+
+    #[test]
+    fn dense_is_about_as_loud_as_classic() {
+        let ratio = (wet_energy(ReverbEngine::Dense) / wet_energy(ReverbEngine::Classic)).sqrt();
+        assert!((0.5..=2.0).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn ducking_pulls_the_wet_down_while_the_bass_plays() {
+        let mut rv = Reverb::new(SR);
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, engine: ReverbEngine::Dense, duck: 1.0 });
+        for _ in 0..4_800 {
+            rv.duck_gain(0.5);
+        }
+        assert!(rv.duck_gain(0.5) < 0.05);
+        for _ in 0..SR as usize {
+            rv.duck_gain(0.0);
+        }
+        assert!(rv.duck_gain(0.0) > 0.95);
     }
 
     #[test]

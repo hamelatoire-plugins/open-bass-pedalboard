@@ -984,8 +984,14 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.reverb.tone, "TONE", "Darker to brighter", 0.0),
             Knob::new(&p.reverb.low_cut, "LOW CUT", "How much low end is kept out of the reverb, so it doesn't muddy the bass", 0.0).short("LOW"),
             Knob::new(&p.reverb.mix, "MIX", "The level of the reverb", 0.0),
+            Knob::new(&p.reverb.duck, "DUCK", "How far the reverb dips while you play, so it sits under the bass. 0 is off", 0.0).short("DUCK"),
         ]);
         reverb_display(ui, display, p);
+        let network = p.reverb.engine.value();
+        if footer_switch(ui, display, &p.reverb.engine.to_string(), p.reverb.on.value(), "Dense: a smooth, even tail. Classic: the original sound. Click for the other one") {
+            let next = crate::effects::ReverbEngine::from_index((network as usize + 1) % crate::effects::ReverbEngine::variants().len());
+            set(setter, &p.reverb.engine, next);
+        }
         }
         Kind::Wah => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "WAH", color: WAH, on: &p.wah.on, hover: "A wah voiced for bass. Automate Position from the host to rock it" });
@@ -1865,9 +1871,7 @@ fn tremolo_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
 fn reverb_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, REVERB, p.reverb.on.value());
     caption(&painter, rect, "TAIL");
-    let feedback = 0.7 + p.reverb.decay.value() * 0.28;
-    // Each pass round the longest comb (about 31 ms) loses this much: the time to -60 dB.
-    let seconds = 0.031 * (-60.0 / (20.0 * feedback.log10()));
+    let seconds = crate::effects::reverb_tail_seconds(p.reverb.engine.value(), p.reverb.decay.value());
     value_text(&painter, rect, format!("{seconds:.1} s"), color);
     let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 16.0));
     let shown = (seconds * 1.2).max(0.5);
