@@ -1,14 +1,14 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Making the NAM Amp better for bass
 
-ADR 0021 brought in the NAM Amp pedal from Open NAM Player: a Neural Amp Modeler capture played through a resampler when its rate differs from the session's. It works, but its bass handling is untested, its Clean blend is a full-band dry signal, and the file's own input level is read and never used. This ADR measures five things (input calibration, resampling, CPU per model size, the low end, and EQ) and proposes changes for each. Nothing here is built: the prototypes and measurements are in `src/nam_research.rs` (test-only), and no pedal code changed.
+ADR 0021 brought in the NAM Amp pedal from Open NAM Player: a Neural Amp Modeler capture played through a resampler when its rate differs from the session's. It works, but its bass handling is untested, its Clean blend is a full-band dry signal, and the file's own input level is read and never used. This ADR measures five things (input calibration, resampling, CPU per model size, the low end, and EQ) and proposes changes for each. The measurements were made with a test-only prototype, `src/nam_research.rs`, which was removed when the changes below were built (see "What was built").
 
 ## Measured on the current pedal
 
-All numbers come from `cargo test --release --lib nam_research -- --nocapture` on the development machine, one core, so treat the CPU figures as relative rather than as a budget.
+All numbers came from the prototype test run (now removed) on the development machine, one core, so treat the CPU figures as relative rather than as a budget.
 
 **Latency (resampling only, as ADR 0021 says):**
 
@@ -127,3 +127,12 @@ Options:
 - A dBu readout on the pedal's display: a display change only, no saved state.
 - A load-time weight warning in the editor.
 - Nothing changes for sessions saved before the crossover exists; their Clean knob still works as now.
+
+## What was built
+
+- **Clean-low crossover (option 4B) in place of the Clean blend.** The mono input is split by a fourth-order low-pass at the new NAM crossover control (`nam_crossover`, 80 to 200 Hz, default 150 Hz, shown as XOVER on the pedal). The lows skip the capture and are added back after it, delayed by the model's latency so they stay in step, and at the capture's level (so normalise applies to them too). The capture gets the rest. The old Clean control (`nam_blend`) is hidden and unused, so old sessions still load. Saved sessions with a Clean blend now hear the new sound: no switch back. The thin-capture test in `src/amp.rs` keeps the 40 Hz fundamental within 0.3 dB of the input.
+- **dBu readout (option 1B).** The pedal's display shows "0 dBFS = X dBu in" from the capture's `input_level_dbu`, when the file gives one. It's a display change only.
+- **Weight warning (option 3B).** When a model loads with more than 10,000 weights (`HEAVY_WEIGHTS` in `src/loading.rs`), the display says so in the warning colour. The threshold is a first guess from the measurements: the 8-channel, 10-layer WaveNet (about 4,900 weights) is not warned, and the 16-channel, 10-layer one (about 18,700) is. It isn't tuned on the machines players use.
+- **Latency (option 2A) and TONE3000 (option A) are unchanged.** No `.nam` files were added and `src/nam/` is untouched.
+
+The prototype's CPU, latency, resampler and loudness measurements stay in this ADR's tables. Its tests on the crossover and latency now live in the pedal's tests (`src/amp.rs`), and the prototype file is gone.

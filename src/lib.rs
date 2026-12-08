@@ -34,8 +34,6 @@ pub mod pages;
 mod split_research;
 pub mod dsp;
 pub mod pedals;
-#[cfg(test)]
-mod nam_research;
 pub mod preset_menu;
 pub mod user_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
@@ -48,7 +46,7 @@ use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
-    COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
+    COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
 };
 
 /// The meters' floor, in dB.
@@ -884,10 +882,15 @@ pub struct NamParams {
     pub input: FloatParam,
     #[id = "output"]
     pub output: FloatParam,
+    /// v0.1.0's Clean blend, replaced by the crossover (ADR 0047). Hidden and unused, so old
+    /// sessions still load.
     #[id = "blend"]
     pub blend: FloatParam,
     #[id = "normalize"]
     pub normalize: BoolParam,
+    /// The clean-low crossover (ADR 0047): the bass below it skips the capture.
+    #[id = "crossover"]
+    pub crossover: FloatParam,
 }
 
 /// The built-in cabinet's speaker (ADR 0040). The variant ids are saved in sessions; add new ones at the end.
@@ -1195,8 +1198,16 @@ impl Default for BassPedalboardParams {
                 on: BoolParam::new("NAM", d.nam.on),
                 input: db_param("NAM input", d.nam.input_db, -24.0, 24.0),
                 output: db_param("NAM output", d.nam.output_db, -24.0, 24.0),
-                blend: percent("NAM clean blend", d.nam.blend),
+                blend: percent("NAM clean blend (v0.1.0)", 0.0).hide(),
                 normalize: BoolParam::new("NAM normalize", d.nam.normalize),
+                crossover: FloatParam::new(
+                    "NAM crossover",
+                    d.nam.crossover_hz,
+                    FloatRange::Skewed { min: NAM_MIN_HZ, max: NAM_MAX_HZ, factor: FloatRange::skew_factor(-1.0) },
+                )
+                .with_smoother(SmoothingStyle::Linear(30.0))
+                .with_unit(" Hz")
+                .with_value_to_string(Arc::new(|v| format!("{v:.0}"))),
             },
             cab: CabParams {
                 on: BoolParam::new("Cab", d.cab.on),
@@ -1425,7 +1436,7 @@ impl BassPedalboardParams {
                 on: self.nam.on.value(),
                 input_db: self.nam.input.value(),
                 output_db: self.nam.output.value(),
-                blend: self.nam.blend.value(),
+                crossover_hz: self.nam.crossover.value(),
                 normalize: self.nam.normalize.value(),
             },
             cab: CabSettings {

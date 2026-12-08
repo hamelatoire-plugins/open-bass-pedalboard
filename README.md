@@ -95,8 +95,8 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Amp and cab
 
-- **NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp. Input, Output and **Clean**
-  (dry bass under the capture, like a DI beside the amp). NORM brings every capture to the same loudness;
+- **NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp. Input, Output and **XOVER**
+  (the bass below it skips the capture, like a DI beside the amp; ADR 0047). NORM brings every capture to the same loudness;
   RAW plays it as captured ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
 - **Cab IR** plays a speaker cabinet from an impulse response (.wav). Mix blends the cabinet with the direct bass,
   and Low Cut, High Cut and Level shape it ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
