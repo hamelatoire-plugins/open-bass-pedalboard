@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
+#[cfg(test)]
+mod auto_gain_research;
 pub mod amp;
 pub mod analogue;
 pub mod analyzer;
