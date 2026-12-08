@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A period-locked freeze loop and an octave layer for bass
 
-The **Freeze** pedal holds the last quarter-second and loops it with two sine-squared heads half a loop apart (`effects::Freeze`). On a bass that loop is usually not a whole number of the note's cycles, so the two heads meet out of phase and the held sound ripples, buzzes and clicks, most of all on the low notes. This ADR measures the plugin's freeze, then prototypes the alternatives on sustained notes from 30 to 110 Hz, and recommends a design to approve. The prototypes are test-only in `src/freeze_research.rs`; nothing in the plugin changes.
+The **Freeze** pedal holds the last quarter-second and loops it with two sine-squared heads half a loop apart (`effects::Freeze`). On a bass that loop is usually not a whole number of the note's cycles, so the two heads meet out of phase and the held sound ripples, buzzes and clicks, most of all on the low notes. This ADR measures the plugin's freeze, then prototypes the alternatives on sustained notes from 30 to 110 Hz, and recommends a design to approve. The prototypes were test-only in `src/freeze_research.rs`, which is removed now that the design is built (see "What was built").
 
 The rules stay the same: zero added latency, allocation-free `process`, a bit-exact bypass when off, no renamed or reused parameter ids, and every effect voiced for bass (keep the low end, track to 25 Hz).
 
@@ -12,7 +12,7 @@ I did not consult the hardware freeze pedals' sources this session, so the secti
 
 ## What was measured
 
-`cargo test --lib freeze_research::report -- --ignored --nocapture` feeds 2.5 s of a bass note (harmonics 1/k^1.3, k = 1..8) into each engine, switches it to hold, and measures the held sound from 0.5 s to 2.5 s:
+`cargo test --lib freeze_research::report -- --ignored --nocapture` (the prototype, now removed) feeds 2.5 s of a bass note (harmonics 1/k^1.3, k = 1..8) into each engine, switches it to hold, and measures the held sound from 0.5 s to 2.5 s:
 
 - **resid**: what is left after a least-squares fit of the target's 16 harmonics, in dB relative to the held sound. It counts ripple, seams, clicks and inharmonic colour together. A perfect steady tone would read far below -60 dB.
 - **ripple**: the spread of one-cycle RMS, in dB.
@@ -127,3 +127,12 @@ Not recommended: a longer fixed loop (it only works for notes whose length happe
 - Approve the recommendation, then build the period-locked loop and the octave in `effects::Freeze`, with the prototype's tests moved into `effects`' test module and the research module removed.
 - Listen to the octave and the loop on a real bass, with a plucked note as well as a sustained one.
 - Write a follow-up ADR for layering if it is wanted.
+
+## What was built
+
+- **`estimate_period` is allocation-free.** `effects::PeriodFinder` owns its window, decimated and autocorrelation buffers, made when the pedal is built. The decimation follows the sample rate (about 12 kHz for the search), so the cost is the same at 44.1, 48 or 96 kHz. In release on this machine a search takes 0.52 ms (4.6 ms before the inner loop was rewritten with independent lanes). That is inside a buffer, so the ADR's editor-thread fallback is not needed. It has not been timed in a real host on a real bass; check the switch-on in the standalone before release.
+- **The period-locked loop.** `effects::Freeze` finds the period at the switch and copies a whole number of periods, about 0.25 s, as the loop. The first 10 ms are crossfaded with sum-to-one weights. The listening ring is 0.5 s per channel, the loop's cycle is copied from it at the switch, and both are made when the pedal is.
+- **The octave layer.** A second read head reads the same loop at 0.5x (down) or 2x (up). Two new controls: `freeze_octave` (level, 0 = off) and `freeze_octave_up` (direction). The editor shows an OCTAVE knob and an UP/DOWN footer switch.
+- **Kept:** the 300 ms linear swell, the 10 ms footswitch ramp, dry and level, and the bit-exact bypass when off. Nothing is replaced, so no hidden parameter was needed. The grain octave and a longer fixed loop were not built.
+- **Tests** moved into `effects`' test module: the period finder on each bass note, the held loop's one-cycle ripple at 30, 41.2, 55 and 110 Hz (under 0.5 dB), the octave layers' periods (down and up), no seam clicks in the octave, and a timing check that prints the search cost (run it with `--nocapture`). The prototype file and its `mod` line are removed.
+- **Not measured:** how it sounds on a plucked note, the octave on a changing pitch, and layering. These need listening on a real bass, as the Next steps above say.

@@ -1044,9 +1044,14 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         knobs(ui, setter, r, FREEZE, &[
             Knob::new(&p.freeze.level, "LEVEL", "The level of the held note", 0.0),
             Knob::new(&p.freeze.dry, "DRY", "The level of what you play over it", 0.0),
+            Knob::new(&p.freeze.octave, "OCTAVE", "The level of the held note an octave down, or up with UP", 0.0),
             Knob::new(&p.freeze.swell, "SWELL", "How long the held note takes to fade in", 0.0),
         ]);
         freeze_display(ui, display, p, shared);
+        let up = p.freeze.octave_up.value();
+        if footer_switch(ui, display, if up { "UP" } else { "DOWN" }, up, "Sets the octave layer an octave up (2x) or down (0.5x). Click to switch") {
+            set(setter, &p.freeze.octave_up, !up);
+        }
         }
         Kind::Split => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "SPLIT", color: SPLIT, on: &p.split.on, hover: "Sends the bass down two paths, A and B, until the MERGE. Put effects on either path with its A/B switch" });

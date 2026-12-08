@@ -29,7 +29,6 @@ pub mod chain;
 pub mod effects;
 pub mod pitch;
 #[cfg(test)]
-mod freeze_research;
 pub mod layout;
 pub mod pages;
 #[cfg(test)]
@@ -654,6 +653,10 @@ pub struct FreezeParams {
     pub dry: FloatParam,
     #[id = "swell"]
     pub swell: FloatParam,
+    #[id = "octave"]
+    pub octave: FloatParam,
+    #[id = "octave_up"]
+    pub octave_up: BoolParam,
 }
 
 #[derive(Params)]
@@ -1007,6 +1010,8 @@ impl Default for BassPedalboardParams {
                 level: percent("Freeze level", d.freeze.level),
                 dry: percent("Freeze dry", d.freeze.dry),
                 swell: time_param("Freeze swell", d.freeze.swell_ms, 10.0, 2_000.0),
+                octave: percent("Freeze octave", d.freeze.octave),
+                octave_up: BoolParam::new("Freeze octave up", d.freeze.octave_up),
             },
             bitcrusher: BitcrusherParams {
                 on: BoolParam::new("Bitcrusher", d.bitcrusher.on),
@@ -1235,6 +1240,8 @@ impl BassPedalboardParams {
                 level: self.freeze.level.value(),
                 dry: self.freeze.dry.value(),
                 swell_ms: self.freeze.swell.value(),
+                octave: self.freeze.octave.value(),
+                octave_up: self.freeze.octave_up.value(),
             },
             bitcrusher: BitcrusherSettings {
                 on: self.bitcrusher.on.value(),

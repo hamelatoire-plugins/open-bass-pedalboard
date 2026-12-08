@@ -9,7 +9,7 @@ use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
 use crate::pedals::{Frame, MAX_CHANNELS};
 use nice_plug::prelude::Enum;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn mono(frame: &Frame, n: usize) -> f32 {
     frame[..n].iter().sum::<f32>() / n.max(1) as f32
@@ -1602,20 +1602,140 @@ pub struct FreezeSettings {
     pub dry: f32,
     /// How long the held sound takes to swell in, in ms.
     pub swell_ms: f32,
+    /// The level of the octave layer, 0 to 1: the held loop read an octave down or up (ADR 0045).
+    pub octave: f32,
+    /// The octave layer reads up (2x) rather than down (0.5x).
+    pub octave_up: bool,
 }
 
-/// How much of the sound is held, in seconds.
+/// The length of the loop the freeze holds, in seconds (about a quarter-second, ADR 0045).
 pub const FREEZE_SECONDS: f32 = 0.25;
+/// How much recent sound is listened to: the note's period is found in it, and the loop fits in it.
+const LISTEN_SECONDS: f32 = 0.5;
+/// The seam: the loop's first 10 ms are crossfaded into the samples that follow them.
+const SEAM_SECONDS: f32 = 0.01;
+/// The period search covers 25 to 400 Hz, in samples of the decimated signal (about 12 kHz).
+const LAG_MIN: usize = 30;
+const LAG_MAX: usize = 480;
+/// The decimated signal's rate, so the search costs the same at any sample rate.
+const SEARCH_RATE: f32 = 12_000.0;
 
-/// Holds the last quarter-second when switched on and loops it seamlessly: two read heads half
-/// a loop apart, each under a sine-squared window, so their gains always add up to 1.
+/// Finds a bass note's period, in samples, by autocorrelation (ADR 0045). Its buffers are made
+/// once, when the pedal is, so a search allocates nothing.
+pub struct PeriodFinder {
+    /// The most recent `LISTEN_SECONDS` of the first channel, oldest first.
+    pub(crate) window: Vec<f32>,
+    /// The window averaged down to the search rate.
+    dec: Vec<f32>,
+    /// The normalised autocorrelation of `dec` at each lag.
+    nsdf: Vec<f32>,
+    factor: usize,
+}
+
+/// The normalised autocorrelation of `buf` at `lag`, from its mean.
+fn nsdf(buf: &[f32], mean: f32, lag: usize) -> f32 {
+    let n = buf.len() - lag;
+    // Four lanes, so the sums can run in parallel and vectorise.
+    let (mut num, mut e1, mut e2) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+    let (head, tail) = (&buf[..n], &buf[lag..]);
+    let (ha, ta) = (head.chunks_exact(4), tail.chunks_exact(4));
+    let rest = ha.remainder().iter().zip(ta.remainder());
+    for (a4, b4) in ha.zip(ta) {
+        for k in 0..4 {
+            let a = a4[k] - mean;
+            let b = b4[k] - mean;
+            num[k] += a * b;
+            e1[k] += a * a;
+            e2[k] += b * b;
+        }
+    }
+    let (mut num, mut e1, mut e2) = (num.iter().sum::<f32>(), e1.iter().sum::<f32>(), e2.iter().sum::<f32>());
+    for (&a, &b) in rest {
+        let (a, b) = (a - mean, b - mean);
+        num += a * b;
+        e1 += a * a;
+        e2 += b * b;
+    }
+    2.0 * num / (e1 + e2 + 1e-12)
+}
+
+impl PeriodFinder {
+    pub fn new(sr: f32) -> Self {
+        let window = (LISTEN_SECONDS * sr).round() as usize;
+        let factor = ((sr / SEARCH_RATE).round() as usize).max(1);
+        Self { window: vec![0.0; window], dec: vec![0.0; window / factor], nsdf: vec![0.0; LAG_MAX + 1], factor }
+    }
+
+    /// The period of the window's note, in samples: the first peak of the decimated
+    /// autocorrelation that is at least 90 % of the highest (so a period is not taken for twice
+    /// its length), refined at full rate by a parabola through its neighbours.
+    pub fn estimate(&mut self) -> f32 {
+        let f = self.factor;
+        for (d, c) in self.dec.iter_mut().zip(self.window.chunks_exact(f)) {
+            *d = c.iter().sum::<f32>() / f as f32;
+        }
+        let mean = self.dec.iter().sum::<f32>() / self.dec.len() as f32;
+        for lag in LAG_MIN..=LAG_MAX {
+            self.nsdf[lag] = nsdf(&self.dec, mean, lag);
+        }
+        let top = self.nsdf[LAG_MIN..=LAG_MAX].iter().cloned().fold(0.0f32, f32::max);
+        let mut best = LAG_MIN;
+        for lag in LAG_MIN + 1..LAG_MAX {
+            let v = self.nsdf[lag];
+            if v >= 0.9 * top && v >= self.nsdf[lag - 1] && v >= self.nsdf[lag + 1] {
+                best = lag;
+                break;
+            }
+        }
+        let full_mean = self.window.iter().sum::<f32>() / self.window.len() as f32;
+        let centre = f * best;
+        let full = |lag: usize| nsdf(&self.window, full_mean, lag);
+        let (mut peak, mut peak_v) = (centre - f, full(centre - f));
+        for lag in centre - f + 1..=centre + f {
+            let v = full(lag);
+            if v > peak_v {
+                (peak, peak_v) = (lag, v);
+            }
+        }
+        let (a, c) = (full(peak - 1), full(peak + 1));
+        let denominator = a - 2.0 * peak_v + c;
+        let delta = if denominator.abs() > 1e-12 { (0.5 * (a - c) / denominator).clamp(-0.5, 0.5) } else { 0.0 };
+        (peak as f32 + delta).clamp((LAG_MIN * f) as f32, (LAG_MAX * f) as f32)
+    }
+}
+
+/// Reads a loop at a fractional position, wrapping at its end.
+fn read_loop(buf: &[f32], pos: f32) -> f32 {
+    let n = buf.len();
+    let p = pos.rem_euclid(n as f32);
+    let i = p.floor() as usize % n;
+    let frac = p - p.floor();
+    buf[i] * (1.0 - frac) + buf[(i + 1) % n] * frac
+}
+
+/// Holds about a quarter-second of the note when switched on and loops it (ADR 0045). The loop is
+/// a whole number of the note's periods, found by `PeriodFinder` at the switch, so the loop closes
+/// on the same point of the wave every time. Its first 10 ms are crossfaded into the samples that
+/// follow (sum-to-one weights, so a periodic loop doesn't swell at the seam). An octave layer reads
+/// the same loop at 0.5x or 2x with a second head.
 pub struct Freeze {
     pub(crate) fade: Fade,
     sr: f32,
+    /// The last `LISTEN_SECONDS` of each channel, as a ring.
     history: [Vec<f32>; MAX_CHANNELS],
     write: usize,
-    held: [Vec<f32>; MAX_CHANNELS],
-    read: usize,
+    /// Each channel's loop, copied at the switch: the last `need` samples, oldest first.
+    cycle: [Vec<f32>; MAX_CHANNELS],
+    need: usize,
+    /// The loop's length in samples: a whole number of periods, about a quarter-second.
+    m: f32,
+    seam: usize,
+    /// Where the loop's first sample sits in `cycle`, so the loop ends on the most recent sample.
+    base: f32,
+    /// The read heads: the held loop at 1x, and the octave layer at 0.5x or 2x.
+    pos: f32,
+    octave_pos: f32,
+    finder: PeriodFinder,
     was_on: bool,
     swell: f32,
     swell_step: f32,
@@ -1624,31 +1744,34 @@ pub struct Freeze {
 
 impl Freeze {
     pub fn new(sr: f32) -> Self {
-        let len = (FREEZE_SECONDS * sr) as usize;
+        let listen = (LISTEN_SECONDS * sr).round() as usize;
         Self {
             fade: Fade::new(false, sr),
             sr,
-            history: std::array::from_fn(|_| vec![0.0; len]),
+            history: std::array::from_fn(|_| vec![0.0; listen]),
             write: 0,
-            held: std::array::from_fn(|_| vec![0.0; len]),
-            read: 0,
+            cycle: std::array::from_fn(|_| vec![0.0; listen]),
+            need: 0,
+            m: 0.0,
+            seam: (SEAM_SECONDS * sr).round() as usize,
+            base: 0.0,
+            pos: 0.0,
+            octave_pos: 0.0,
+            finder: PeriodFinder::new(sr),
             was_on: false,
             swell: 0.0,
             swell_step: 1.0,
-            s: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0 },
+            s: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
         }
     }
 
     pub fn set(&mut self, s: &FreezeSettings) {
         self.fade.set(s.on);
         if s.on && !self.was_on {
-            // Switching on takes the last quarter-second and starts holding it.
-            for (held, history) in self.held.iter_mut().zip(&self.history) {
-                let (newer, older) = history.split_at(self.write);
-                held[..older.len()].copy_from_slice(older);
-                held[older.len()..].copy_from_slice(newer);
-            }
-            self.read = 0;
+            // Switching on finds the note's period and takes its loop from the last sound heard.
+            self.lock();
+            self.pos = 0.0;
+            self.octave_pos = 0.0;
             self.swell = 0.0;
         }
         self.was_on = s.on;
@@ -1656,35 +1779,79 @@ impl Freeze {
         self.s = *s;
     }
 
+    /// Finds the period of the recent sound (from its first channel) and copies a whole number of
+    /// periods, about a quarter-second, as the loop.
+    fn lock(&mut self) {
+        let len = self.history[0].len();
+        for (i, w) in self.finder.window.iter_mut().enumerate() {
+            *w = self.history[0][(self.write + i) % len];
+        }
+        let period = self.finder.estimate();
+        let k = (FREEZE_SECONDS * self.sr / period).ceil().max(1.0);
+        self.m = k * period;
+        let need = ((self.m.ceil() as usize) + self.seam + 2).min(len);
+        self.need = need;
+        // The seam reads the loop's head `m` samples on, so the copy runs a seam past the loop.
+        self.base = (need - 1) as f32 - (self.m + self.seam as f32);
+        for (cycle, history) in self.cycle.iter_mut().zip(&self.history) {
+            for (i, c) in cycle[..need].iter_mut().enumerate() {
+                *c = history[(self.write + len - need + i) % len];
+            }
+        }
+    }
+
     pub fn holding(&self) -> bool {
         self.was_on
     }
 
+    /// The held loop at a read position, with the seam crossfaded in its first samples.
+    fn sample_at(&self, channel: usize, pos: f32) -> f32 {
+        let cycle = &self.cycle[channel][..self.need];
+        let head = read_loop(cycle, self.base + pos);
+        let seam = self.seam as f32;
+        if pos >= seam {
+            return head;
+        }
+        let tail = read_loop(cycle, self.base + pos + self.m);
+        // Sum-to-one weights: the loop is periodic, so its tail and head are the same sound, and
+        // equal-power weights would swell the seam by up to 3 dB.
+        let th = FRAC_PI_2 * pos / seam;
+        th.cos().powi(2) * tail + th.sin().powi(2) * head
+    }
+
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         // It always listens, so there's something to hold the moment it's switched on.
+        let len = self.history[0].len();
         for (c, history) in self.history.iter_mut().enumerate() {
             history[self.write] = if c < n { frame[c] } else { 0.0 };
         }
-        let len = self.history[0].len();
         self.write = (self.write + 1) % len;
         let fade = self.fade.next();
-        if fade == 0.0 {
+        if fade == 0.0 || self.need == 0 {
             return;
         }
         self.swell = (self.swell + self.swell_step).min(1.0);
-        let other = (self.read + len / 2) % len;
-        let window = |i: usize| (PI * i as f32 / len as f32).sin().powi(2);
-        let (wa, wb) = (window(self.read), window(other));
-        for (c, x) in frame[..n].iter_mut().enumerate() {
-            let held = self.held[c][self.read] * wa + self.held[c][other] * wb;
-            let out = *x * self.s.dry + held * self.s.level * self.swell;
-            *x += (out - *x) * fade;
+        let octave = self.s.octave;
+        let octave_rate = if self.s.octave_up { 2.0 } else { 0.5 };
+        for c in 0..n {
+            let x = frame[c];
+            let held = self.sample_at(c, self.pos);
+            let below = if octave > 0.0 { self.sample_at(c, self.octave_pos) } else { 0.0 };
+            let out = x * self.s.dry + (held * self.s.level + below * octave) * self.swell;
+            frame[c] = x + (out - x) * fade;
         }
-        self.read = (self.read + 1) % len;
+        self.pos += 1.0;
+        if self.pos >= self.m {
+            self.pos -= self.m;
+        }
+        self.octave_pos += octave_rate;
+        if self.octave_pos >= self.m {
+            self.octave_pos -= self.m;
+        }
     }
 
     pub fn reset(&mut self) {
-        for b in self.history.iter_mut().chain(&mut self.held) {
+        for b in self.history.iter_mut().chain(&mut self.cycle) {
             b.fill(0.0);
         }
         self.swell = 0.0;
@@ -2541,12 +2708,108 @@ mod tests {
         }
     }
 
+    /// A sustained bass note: harmonics 1/k^1.3 for k = 1..8, as the freeze research used (ADR 0045).
+    fn bass_note(i: usize, f0: f32) -> f32 {
+        let t = i as f32 / SR;
+        let (mut sum, mut norm) = (0.0f32, 0.0f32);
+        for k in 1..=8 {
+            let a = (k as f32).powf(-1.3);
+            sum += a * (TAU * k as f32 * f0 * t).sin();
+            norm += a;
+        }
+        0.3 * sum / norm
+    }
+
+    fn samples_of(seconds: f32) -> usize {
+        (seconds * SR) as usize
+    }
+
+    fn freeze_settings(on: bool, level: f32, dry: f32, octave: f32, octave_up: bool) -> FreezeSettings {
+        FreezeSettings { on, level, dry, swell_ms: 300.0, octave, octave_up }
+    }
+
+    #[test]
+    fn the_period_finder_finds_each_bass_note() {
+        let mut finder = PeriodFinder::new(SR);
+        for f0 in [30.0, 41.2, 55.0, 110.0] {
+            for (i, w) in finder.window.iter_mut().enumerate() {
+                *w = bass_note(i, f0);
+            }
+            let est = finder.estimate();
+            assert!((est - SR / f0).abs() < 0.5, "{f0} Hz: {est} vs {}", SR / f0);
+        }
+    }
+
+    #[test]
+    fn the_held_loop_does_not_ripple_at_any_bass_note() {
+        // The loop is a whole number of periods, so the one-cycle level stays flat at every note
+        // (the old fixed quarter-second loop rippled 3.8 dB at 30 Hz, ADR 0045).
+        for f0 in [30.0, 41.2, 55.0, 110.0] {
+            let mut fr = Freeze::new(SR);
+            fr.set(&freeze_settings(false, 1.0, 0.0, 0.0, false));
+            run(samples_of(1.0), |i| bass_note(i, f0), |f| fr.process(f, 1));
+            fr.set(&freeze_settings(true, 1.0, 0.0, 0.0, false));
+            let out = run(samples_of(1.5), |_| 0.0, |f| fr.process(f, 1));
+            let window = (SR / f0).round() as usize;
+            let cycles: Vec<f32> = out[samples_of(0.5)..].chunks(window).filter(|c| c.len() == window).map(rms).collect();
+            let (lo, hi) = cycles.iter().fold((f32::MAX, 0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let ripple = 20.0 * (hi / lo).log10();
+            assert!(ripple < 0.5, "{f0} Hz: {ripple} dB");
+        }
+    }
+
+    #[test]
+    fn the_octave_layer_plays_an_octave_down_and_up() {
+        for (up, expect_hz) in [(false, 27.5), (true, 110.0)] {
+            let mut fr = Freeze::new(SR);
+            fr.set(&freeze_settings(false, 0.0, 0.0, 1.0, up));
+            run(samples_of(1.0), |i| bass_note(i, 55.0), |f| fr.process(f, 1));
+            fr.set(&freeze_settings(true, 0.0, 0.0, 1.0, up));
+            let out = run(samples_of(1.5), |_| 0.0, |f| fr.process(f, 1));
+            let mut finder = PeriodFinder::new(SR);
+            for (w, &x) in finder.window.iter_mut().zip(&out[samples_of(0.5)..]) {
+                *w = x;
+            }
+            let est = finder.estimate();
+            let expect = SR / expect_hz;
+            assert!((est - expect).abs() < 2.0, "up {up}: {est} vs {expect}");
+        }
+    }
+
+    #[test]
+    fn the_octave_layer_has_no_clicks_at_the_seam() {
+        for up in [false, true] {
+            let mut fr = Freeze::new(SR);
+            fr.set(&freeze_settings(false, 0.0, 0.0, 1.0, up));
+            run(samples_of(1.0), |i| bass_note(i, 55.0), |f| fr.process(f, 1));
+            fr.set(&freeze_settings(true, 0.0, 0.0, 1.0, up));
+            let out = run(samples_of(2.0), |_| 0.0, |f| fr.process(f, 1));
+            let worst = out[samples_of(0.5)..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 0.05, "up {up}: {worst}");
+        }
+    }
+
+    #[test]
+    fn the_period_finder_timing() {
+        // Run with --ignored --nocapture: the switch-on cost is one search over the window.
+        let mut finder = PeriodFinder::new(SR);
+        for (i, w) in finder.window.iter_mut().enumerate() {
+            *w = bass_note(i, 41.2);
+        }
+        let t = std::time::Instant::now();
+        let mut acc = 0.0;
+        for _ in 0..100 {
+            acc += finder.estimate();
+        }
+        println!("estimate: {:.3} ms per call ({acc:.1})", t.elapsed().as_secs_f64() * 1e3 / 100.0);
+    }
+
     #[test]
     fn freeze_holds_the_note_after_it_stops() {
         let mut fr = Freeze::new(SR);
-        fr.set(&FreezeSettings { on: false, level: 1.0, dry: 1.0, swell_ms: 10.0 });
+        fr.set(&freeze_settings(false, 1.0, 1.0, 0.0, false));
         run(24_000, |i| sine(i, 110.0, 0.3), |f| fr.process(f, 1));
-        fr.set(&FreezeSettings { on: true, level: 1.0, dry: 1.0, swell_ms: 10.0 });
+        fr.set(&freeze_settings(true, 1.0, 1.0, 0.0, false));
         // The note stops, and the held sound carries on.
         let out = run(48_000, |_| 0.0, |f| fr.process(f, 1));
         assert!(rms(&out[24_000..]) > 0.1, "{}", rms(&out[24_000..]));
