@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod editor;
 pub mod amp;
+#[cfg(test)]
+mod fuzz_research;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
