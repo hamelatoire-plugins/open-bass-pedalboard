@@ -142,10 +142,33 @@ Tests: `cargo test --lib`.
 ## Releases and installers
 
 A merged pull request with a `release:patch`, `release:minor` or `release:major` label publishes a
-GitHub release with the plugins zipped per platform, a Windows installer and a macOS package
+GitHub release with the plugins zipped per platform, a Windows installer, a macOS package and Linux
+packages (.deb, .rpm and Arch)
 ([ADR 0006](docs/adr/0006-release-label-on-the-pull-request.md),
 [ADR 0007](docs/adr/0007-windows-installer-with-inno-setup.md),
-[ADR 0009](docs/adr/0009-macos-installer-with-pkgbuild.md)).
+[ADR 0009](docs/adr/0009-macos-installer-with-pkgbuild.md),
+[ADR 0023](docs/adr/0023-linux-packages.md)).
+
+### Installing on Linux with a package
+
+Each release has a package for each distribution family, from the
+[latest release](https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest):
+
+- Debian and Ubuntu: `open-bass-pedalboard-<version>-linux-amd64.deb`, with `sudo apt install ./<file>`
+- Fedora: `open-bass-pedalboard-<version>-linux-x86_64.rpm`, with `sudo dnf install ./<file>`
+- Arch: `open-bass-pedalboard-<version>-linux-x86_64.pkg.tar.zst`, with `sudo pacman -U ./<file>`
+
+The plugins go to `/usr/lib/vst3/OpenBassPedalboard.vst3` and `/usr/lib/clap/OpenBassPedalboard.clap`, where hosts
+look by default. Installing needs root. Remove the plugin with the same package manager:
+`sudo apt remove open-bass-pedalboard`, `sudo dnf remove open-bass-pedalboard` or `sudo pacman -R open-bass-pedalboard`.
+
+Without root, copy the bundles into `~/.vst3` and `~/.clap` from the zip instead. Then your host
+may list the plugin twice if the package is installed too.
+
+To build the packages yourself, bundle the plugin, then run `./installer/linux/build.sh`. It
+builds whichever of `dpkg-deb`, `rpmbuild` and `makepkg` is installed, and writes to
+`target/installer/`. Run `makepkg` as a normal user. See
+[ADR 0023](docs/adr/0023-linux-packages.md).
 
 ## Credits
 
