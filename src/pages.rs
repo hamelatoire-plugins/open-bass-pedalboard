@@ -1,4 +1,4 @@
-//! Which part of the board the editor shows (ADR 0023). A board with no Split is one page, the
+//! Which part of the board the editor shows (ADR 0024). A board with no Split is one page, the
 //! whole chain. A board with a Split has three pages: the main path (the pedals before the
 //! Split, the Split and Merge, and the pedals after the Merge), and path A and path B, the
 //! pedals between the Split and the Merge on each path. The overview strip above the pages

@@ -356,7 +356,7 @@ struct Pedal<'a> {
     hover: &'a str,
 }
 
-/// The height of the overview strip above the pages, and of the tabs under it (ADR 0023).
+/// The height of the overview strip above the pages, and of the tabs under it (ADR 0024).
 const OVERVIEW_H: f32 = 34.0;
 const TABS_H: f32 = 22.0;
 const STRIP_GAP: f32 = 4.0;
@@ -381,7 +381,7 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let split_merge = paths_of(&order);
 
     // With a Split, an overview of the whole chain and a tab for each page sit above the page
-    // (ADR 0023). Without one, the board is one page, as before.
+    // (ADR 0024). Without one, the board is one page, as before.
     let page_area = if split_merge.is_some() {
         overview(ui, setter, p, &layout, Rect::from_min_size(board.min, Vec2::new(board.width(), OVERVIEW_H)));
         let tabs = Rect::from_min_size(Pos2::new(board.left(), board.top() + OVERVIEW_H + STRIP_GAP), Vec2::new(board.width(), TABS_H));
@@ -468,7 +468,7 @@ fn jack_y(r: Rect) -> f32 {
 /// The cable through a page's pedals, in signal order: from the input along a row, turning at
 /// the end of a row to the start of the next. On the main page of a split board, the cable from
 /// the Split to the Merge runs below the row under a label, because the signal goes round the
-/// paths on the other pages (ADR 0019, ADR 0023).
+/// paths on the other pages (ADR 0019, ADR 0024).
 #[allow(clippy::too_many_arguments)]
 fn page_cables(
     ui: &egui::Ui,
@@ -525,7 +525,7 @@ fn page_cables(
 }
 
 /// The overview strip: every effect in signal order, with its page under its name and its light.
-/// Click a tile to show the page it's on; click its light to turn the effect on or off (ADR 0023).
+/// Click a tile to show the page it's on; click its light to turn the effect on or off (ADR 0024).
 fn overview(ui: &mut egui::Ui, setter: &ParamSetter, p: &BassPedalboardParams, layout: &Layout, rect: Rect) {
     let gap = 8.0;
     let tile_w = (rect.width() - gap * (SLOTS - 1) as f32) / SLOTS as f32;
@@ -572,7 +572,7 @@ fn overview(ui: &mut egui::Ui, setter: &ParamSetter, p: &BassPedalboardParams, l
 }
 
 /// The tabs under the overview: the main page, then path A and path B, each with how many
-/// pedals it holds (ADR 0023).
+/// pedals it holds (ADR 0024).
 fn page_tabs(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, rect: Rect) {
     use pages::Page;
     let current = pages::shown(layout, p.page.get());

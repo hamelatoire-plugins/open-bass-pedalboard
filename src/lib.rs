@@ -471,7 +471,7 @@ pub struct BassPedalboardParams {
     /// How wide each pedal is on the board, saved with the session (ADR 0014).
     #[persist = "widths"]
     pub widths: layout::PedalWidths,
-    /// The page of the board the editor shows, saved with the session (ADR 0023).
+    /// The page of the board the editor shows, saved with the session (ADR 0024).
     #[persist = "board-page"]
     pub page: pages::BoardPage,
     /// The name of the user preset the editor last loaded or saved, or empty for none. Saved
