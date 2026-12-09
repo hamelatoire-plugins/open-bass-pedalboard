@@ -42,6 +42,8 @@ pub mod cabinet;
 // Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
 #[cfg(test)]
 mod headphone_research;
+#[cfg(test)]
+mod ab_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
