@@ -50,6 +50,9 @@ mod multiband_research;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
 #[cfg(test)]
 mod ab_research;
+// Host compatibility research (ADR 0069): test-only, not part of the plugin.
+#[cfg(test)]
+mod hosts_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
