@@ -21,17 +21,29 @@ fi
 build="$root/target/auv3"
 cmake -S "$root/au" -B "$build" -G Xcode \
   -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET="${AUV3_DEPLOYMENT_TARGET:-11.0}" \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="${AUV3_DEPLOYMENT_TARGET:-12.0}" \
   -DPLUGIN_CLAP="$clap" -DPLUGIN_NAME="$name" -DPLUGIN_VERSION="$version"
 cmake --build "$build" --config Release --target bass_pedalboard_auv3_app -- -quiet
 
 app=$(find "$build" -name "$name AUv3.app" -type d -prune | head -n 1)
 [[ -n $app ]] || { echo "The build made no $name AUv3.app" >&2; exit 1; }
 [[ -d "$app/Contents/PlugIns/$name.appex" ]] || { echo "$app holds no $name.appex" >&2; exit 1; }
-rm -rf "$root/target/bundled/$name AUv3.app"
-# ditto keeps the appex's signature and its entitlements as the build left them.
-ditto "$app" "$root/target/bundled/$name AUv3.app"
-# Sign the app around the appex without re-signing the appex, which would drop its sandbox
-# entitlement and stop macOS registering it.
-codesign --force --sign - "$root/target/bundled/$name AUv3.app"
+# Embed the CLAP in the appex, where the wrapper loads it from. clap-wrapper v0.18.0 copies it
+# next to the build folder's root instead, because an Xcode build puts the appex in Release/.
+# Done in the build's own app too, since macOS may register the extension from there.
+appex="$app/Contents/PlugIns/$name.appex"
+rm -rf "$appex/Contents/PlugIns/$name.clap"
+mkdir -p "$appex/Contents/PlugIns"
+ditto "$clap" "$appex/Contents/PlugIns/$name.clap"
+
+# Sign inside out: the CLAP, the appex with its entitlements (without the sandbox macOS won't
+# register it), then the app around it without --deep, which would strip those entitlements.
+codesign --force --sign - "$appex/Contents/PlugIns/$name.clap"
+codesign --force --sign - --entitlements "$root/au/auv3.entitlements" "$appex"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+
+out="$root/target/bundled/$name AUv3.app"
+rm -rf "$out"
+ditto "$app" "$out"
 echo "Built target/bundled/$name AUv3.app ($version)"
