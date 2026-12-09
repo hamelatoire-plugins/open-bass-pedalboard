@@ -1034,7 +1034,7 @@ fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: 
 /// one already on the board trades places with it (ADR 0018).
 fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: &[Rect; SLOTS]) {
     let order = &layout.order;
-    let picker = ui.scope_id().with("picker"); ui.data_mut(|d| d.insert_temp(picker, 3usize)); // DEMO-ONLY
+    let picker = ui.scope_id().with("picker");
     let Some(slot) = ui.data(|d| d.get_temp::<usize>(picker)).filter(|&s| s < SLOTS && on_page(&slots[s])) else {
         return;
     };
