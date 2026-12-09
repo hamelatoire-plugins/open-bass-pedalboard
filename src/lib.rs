@@ -10,6 +10,7 @@ pub mod amp;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
+pub mod output_tools;
 pub mod convolver;
 pub mod engine;
 pub mod ir;
@@ -44,12 +45,7 @@ pub mod oversampling;
 // Sessions and presets across versions (ADR 0070): test-only checks, nothing here ships.
 #[cfg(test)]
 mod session_tests;
-// Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
-// Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
-#[cfg(test)]
-mod headphone_research;
-#[cfg(test)]
-mod ab_research;
+
 // Host compatibility checks (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
 mod host_tests;
@@ -61,21 +57,16 @@ pub mod expression;
 // Keyboard control and contrast arithmetic for the editor (ADR 0068).
 pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
-#[cfg(test)]
-pub mod scenes_research;
+pub mod scenes;
+pub mod ab;
 // The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
 mod starting_board_tests;
-// Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
-#[cfg(test)]
-mod low_end_research;
 // MIDI control (ADR 0059): footswitch CCs, MIDI Learn and program change.
 pub mod midi;
-// Gain staging research (ADR 0052): test-only measurements, no plugin code.
-#[cfg(test)]
-mod gain_staging_research;
 
 use bass_overdrive::BassOverdriveSettings;
+use output_tools::OutputToolSettings;
 use pedals::{
     Board, CabSettings, MultibandSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
@@ -115,6 +106,12 @@ pub struct Shared {
     pub gate_level_db: AtomicF32,
     pub freeze_holding: AtomicBool,
     pub auto_gain_db: AtomicF32,
+    /// The output level before the A/B trim, in dB, at the end of the last block (ADR 0066).
+    pub level_db: AtomicF32,
+    /// The A/B match's trim the editor asks for, in dB (ADR 0066).
+    pub match_db: AtomicF32,
+    /// The A/B states, held here so they survive closing the window. Only the editor locks it.
+    pub compare: Mutex<ab::Compare>,
     /// The footswitches MIDI has toggled, one bit per pedal number (ADR 0059), for the editor.
     pub midi_toggles: AtomicU32,
     /// How many CCs have arrived, and the last one's number: the editor's Learn watches both.
@@ -141,6 +138,9 @@ impl Default for Shared {
             gate_level_db: AtomicF32::new(FLOOR_DB),
             freeze_holding: AtomicBool::new(false),
             auto_gain_db: AtomicF32::new(0.0),
+            level_db: AtomicF32::new(FLOOR_DB),
+            match_db: AtomicF32::new(0.0),
+            compare: Mutex::new(ab::Compare::default()),
             midi_toggles: AtomicU32::new(0),
             midi_cc_count: AtomicU32::new(0),
             midi_last_cc: AtomicU32::new(0),
@@ -1099,6 +1099,14 @@ pub struct BassPedalboardParams {
     pub nam_path: Arc<Mutex<String>>,
     #[persist = "ir-path"]
     pub ir_path: Arc<Mutex<String>>,
+    /// The eight scenes, as JSON, saved with the session (ADR 0061). Read and written by the
+    /// editor only; the audio thread never reads it.
+    #[persist = "scenes"]
+    pub scenes: Arc<RwLock<String>>,
+    /// The scene the host or the header last recalled, 1 to 8, or 0 for none (ADR 0061). A
+    /// change recalls that scene while the editor is open; the audio thread doesn't read it.
+    #[id = "scene"]
+    pub scene: IntParam,
     /// The MIDI mapping: which CC toggles which footswitch or drives the expression, saved with
     /// the session beside the other keys (ADR 0059). Loading a session fills the table.
     #[persist = "midi-map"]
@@ -1110,6 +1118,15 @@ pub struct BassPedalboardParams {
     /// Keep the output as loud as the input (ADR 0022).
     #[id = "auto_gain"]
     pub auto_gain: BoolParam,
+    /// The Output column's listening tools (ADR 0064, ADR 0065), all off by default.
+    #[id = "rumble"]
+    pub rumble: BoolParam,
+    #[id = "mono_low"]
+    pub mono_low: BoolParam,
+    #[id = "small_speaker"]
+    pub small_speaker: BoolParam,
+    #[id = "headphones"]
+    pub headphones: BoolParam,
     #[nested(id_prefix = "comp", group = "Compressor")]
     pub comp: CompParams,
     #[nested(id_prefix = "oct", group = "Octaver")]
@@ -1261,6 +1278,8 @@ impl Default for BassPedalboardParams {
             user_preset: Arc::new(RwLock::new(String::new())),
             nam_path: Arc::new(Mutex::new(String::new())),
             ir_path: Arc::new(Mutex::new(String::new())),
+            scenes: Arc::new(RwLock::new(String::new())),
+            scene: IntParam::new("Scene", 0, IntRange::Linear { min: 0, max: 8 }),
             midi: midi::MidiMap::default(),
             expr: ExpressionParams {
                 value: percent("Expression", 0.0),
@@ -1275,6 +1294,10 @@ impl Default for BassPedalboardParams {
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             auto_gain: BoolParam::new("Auto gain", d.auto_gain),
+            rumble: BoolParam::new("Rumble filter", d.output_tools.rumble),
+            mono_low: BoolParam::new("Mono below 120 Hz", d.output_tools.mono_low),
+            small_speaker: BoolParam::new("Small speaker", d.output_tools.small_speaker),
+            headphones: BoolParam::new("Headphones", d.output_tools.headphones),
             comp: CompParams {
                 on: BoolParam::new("Compressor", d.comp.on),
                 input: db_param("Comp input", d.comp.input_db, -12.0, 24.0),
@@ -1643,6 +1666,12 @@ impl BassPedalboardParams {
             input_db: self.input.value(),
             output_db: self.output.value(),
             auto_gain: self.auto_gain.value(),
+            output_tools: OutputToolSettings {
+                rumble: self.rumble.value(),
+                mono_low: self.mono_low.value(),
+                small_speaker: self.small_speaker.value(),
+                headphones: self.headphones.value(),
+            },
             comp: CompSettings {
                 on: self.comp.on.value(),
                 input_db: self.comp.input.value(),
@@ -2049,6 +2078,7 @@ impl Plugin for OpenBassPedalboard {
         board.set_tempo(context.transport().tempo);
         board.set_block(&settings);
         board.set_order(&self.params.order.layout());
+        board.set_match_db(shared.match_db.load(Ordering::Relaxed));
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
@@ -2098,6 +2128,7 @@ impl Plugin for OpenBassPedalboard {
         shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
         shared.freeze_holding.store(readout.freeze_holding, Ordering::Relaxed);
         shared.auto_gain_db.store(readout.auto_gain_db, Ordering::Relaxed);
+        shared.level_db.store(readout.level_db, Ordering::Relaxed);
         ProcessStatus::Normal
     }
 }

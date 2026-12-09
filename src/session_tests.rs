@@ -16,10 +16,11 @@ const SESSION_KEYS: [&str; 7] = ["board-page", "ir-path", "midi-map", "nam-path"
 #[test]
 fn the_session_keys_are_pinned() {
     let saved = BassPedalboardParams::default().serialize_fields();
+    // New keys may be added (`scenes`, ADR 0061); every pinned key must still be saved.
     let keys: Vec<&str> = saved.keys().map(String::as_str).collect();
-    let mut pinned = SESSION_KEYS.to_vec();
-    pinned.sort_unstable();
-    assert_eq!(keys, pinned);
+    for key in SESSION_KEYS {
+        assert!(keys.contains(&key), "{key} is no longer saved: {keys:?}");
+    }
 }
 
 /// The `order` forms that have been written: version 1 (seven numbers, v0.2.0 to v0.3.0),

@@ -198,6 +198,19 @@ and saving one's settings asks for a new name. Under **USER** are your own prese
 
 <img src="docs/screenshots/preset-menu.png" alt="The header with the preset menu open, listing the presets Dub, Slap and Synth bass, with Save, Delete and Folder beside it">
 
+## Scenes and A/B
+
+The scene bar under the header holds eight **scenes**: switch a verse, chorus or solo in one press
+([ADR 0061](docs/adr/0061-scenes-and-snapshots.md)). Each scene holds which effects are on and the order of the
+board; it's saved with the session. Click a number to recall it, select a number and press **Save** to store the
+board in it. A dot marks a scene the board has changed since. Knob values aren't in a scene yet, so a scene
+changes footswitches and order, not knob settings. The scene number is automatable, though it recalls only while
+the window is open.
+
+**A** and **B** compare two states of the board ([ADR 0066](docs/adr/0066-ab-comparison-of-two-board-states.md)).
+Switching stores the board you leave and recalls the other, and the output is trimmed so the new state comes out at
+the level you were hearing. **Copy to** puts the board into the other state. The two states are kept while the
+plugin is open, not saved with the session, and they hold footswitches and order, not knob settings.
 ## MIDI and expression
 
 The plugin now listens to MIDI control changes and program change ([ADR 0059](docs/adr/0059-midi-control.md)).
@@ -225,6 +238,21 @@ boosts more slowly (6 dB a second at most), so it catches up within a few second
 tail. The switch shows the gain it's applying. Output still sets the final level.
 
 <img src="docs/screenshots/auto-gain.png" alt="The board with the AUTO switch under the Output level lit green and showing -7.8 dB, the gain it's applying">
+
+## Input level and listening tools
+
+The board's nominal level is a bass DI that peaks near **−12 dBFS**. Each pedal keeps its own level response, so a
+drive or a fuzz is louder or quieter with its input, as it is on a real pedal ([ADR 0052](docs/adr/0052-gain-staging-across-the-board.md)).
+
+Four switches under the Output level are off by default, and each is a bit-exact bypass when off
+([ADR 0064](docs/adr/0064-low-end-tools.md), [ADR 0065](docs/adr/0065-headphone-and-room-voicing-for-practice.md)):
+
+- **RUMBLE:** a 20 Hz high-pass that takes out sub-bass rumble and leaves the low E and B alone.
+- **MONO LOW:** sums the low end below 120 Hz of both channels. Out-of-phase stereo basses cancel when summed.
+- **SMALL SPK:** adds harmonics that follow the note, so a bass reads on a phone or laptop speaker.
+- **PHONES:** headphone crossfeed, with the mono bass level kept.
+
+These are not presets' business: presets leave them out, like Input and Output.
 
 ## Latency
 

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Scenes: switch several pedals and knobs at once, without a click
@@ -84,6 +84,14 @@ I recommend the **scene-selector parameter** as the automation handle and the sc
 I recommend **A with names**: eight numbered buttons, each taking its name when set, and a **Save to scene** action beside them that saves the current state into the selected scene (with a "replace" check, as the preset menu does).
 
 A scene that has been changed since it was recalled shows as edited (a dot), so a player can tell that a knob has moved away from the stored value.
+
+## What was built
+
+- **Eight scenes in the session.** `src/scenes.rs`: a scene holds which footswitches are on (every effect; not the tuner, the Split or the Merge) and the board's order and paths. It's saved with the session in the `scenes` persist key, as JSON, and the audio thread never reads it.
+- **Knobs are not in a scene.** The recommendation was a full snapshot with a 30 ms knob ramp. The ramp is an engine change to every knob, which this ADR says needs its own decision, and the brief said switching uses the board's existing fades. So a scene holds only footswitches and order, which the existing fades cover. Adding knobs to scenes waits on that ramp decision.
+- **Scene selector parameter.** `scene` (0 for none, 1 to 8) is automatable. A change recalls that scene while the editor is open. The audio thread does not recall scenes, so a host that moves `scene` with the editor closed changes nothing until the editor opens. Recording a scene change through the host works while the editor is open.
+- **Header.** A scene bar under the header: buttons 1 to 8 (a dot marks a scene edited since it was saved), and Save, which stores the board into the selected scene. Names aren't built.
+- **Click-free.** The footswitches fade over 10 ms and the order changes through the board's 5 ms output fade (`a_scene_of_footswitches_fades`, `a_scene_with_an_order_change_fades_the_output`). `a_knob_step_is_louder_than_a_scene_of_footswitches` records why knobs stay out.
 
 ## Consequences
 
