@@ -99,7 +99,8 @@ jobs:
           - { name: windows, os: windows-latest }
           - { name: linux, os: ubuntu-22.04 }
           # Built for both Apple Silicon and Intel, then joined into one universal bundle.
-          - { name: macos-universal, os: macos-latest }
+          # Runs on the org's self-hosted Mac (label macos-native), which needs Xcode installed.
+          - { name: macos-universal, os: [self-hosted, macos-native] }
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
