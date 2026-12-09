@@ -3,10 +3,9 @@ use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-// The update check's research prototype (ADR 0051): test-only, no network calls.
-#[cfg(test)]
-mod update_check_research;
 mod editor;
+// The update notice (ADR 0051): opt-in, off by default, one request a day at most.
+pub mod update_check;
 pub mod amp;
 pub mod analogue;
 pub mod analyzer;
