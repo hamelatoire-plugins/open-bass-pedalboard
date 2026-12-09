@@ -43,9 +43,7 @@ pub mod cabinet;
 #[cfg(test)]
 mod oversampling_research;
 mod session_tests;
-// Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
-#[cfg(test)]
-mod ab_research;
+
 // Host compatibility checks (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
 mod host_tests;
@@ -62,8 +60,8 @@ mod cpu_research;
 // Keyboard control and contrast arithmetic for the editor (ADR 0068).
 pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
-#[cfg(test)]
-pub mod scenes_research;
+pub mod scenes;
+pub mod ab;
 // The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
 mod starting_board_tests;
@@ -110,6 +108,12 @@ pub struct Shared {
     pub gate_level_db: AtomicF32,
     pub freeze_holding: AtomicBool,
     pub auto_gain_db: AtomicF32,
+    /// The output level before the A/B trim, in dB, at the end of the last block (ADR 0066).
+    pub level_db: AtomicF32,
+    /// The A/B match's trim the editor asks for, in dB (ADR 0066).
+    pub match_db: AtomicF32,
+    /// The A/B states, held here so they survive closing the window. Only the editor locks it.
+    pub compare: Mutex<ab::Compare>,
     /// The footswitches MIDI has toggled, one bit per pedal number (ADR 0059), for the editor.
     pub midi_toggles: AtomicU32,
     /// How many CCs have arrived, and the last one's number: the editor's Learn watches both.
@@ -136,6 +140,9 @@ impl Default for Shared {
             gate_level_db: AtomicF32::new(FLOOR_DB),
             freeze_holding: AtomicBool::new(false),
             auto_gain_db: AtomicF32::new(0.0),
+            level_db: AtomicF32::new(FLOOR_DB),
+            match_db: AtomicF32::new(0.0),
+            compare: Mutex::new(ab::Compare::default()),
             midi_toggles: AtomicU32::new(0),
             midi_cc_count: AtomicU32::new(0),
             midi_last_cc: AtomicU32::new(0),
@@ -1065,6 +1072,14 @@ pub struct BassPedalboardParams {
     pub nam_path: Arc<Mutex<String>>,
     #[persist = "ir-path"]
     pub ir_path: Arc<Mutex<String>>,
+    /// The eight scenes, as JSON, saved with the session (ADR 0061). Read and written by the
+    /// editor only; the audio thread never reads it.
+    #[persist = "scenes"]
+    pub scenes: Arc<RwLock<String>>,
+    /// The scene the host or the header last recalled, 1 to 8, or 0 for none (ADR 0061). A
+    /// change recalls that scene while the editor is open; the audio thread doesn't read it.
+    #[id = "scene"]
+    pub scene: IntParam,
     /// The MIDI mapping: which CC toggles which footswitch or drives the expression, saved with
     /// the session beside the other keys (ADR 0059). Loading a session fills the table.
     #[persist = "midi-map"]
@@ -1232,6 +1247,8 @@ impl Default for BassPedalboardParams {
             user_preset: Arc::new(RwLock::new(String::new())),
             nam_path: Arc::new(Mutex::new(String::new())),
             ir_path: Arc::new(Mutex::new(String::new())),
+            scenes: Arc::new(RwLock::new(String::new())),
+            scene: IntParam::new("Scene", 0, IntRange::Linear { min: 0, max: 8 }),
             midi: midi::MidiMap::default(),
             expr: ExpressionParams {
                 value: percent("Expression", 0.0),
@@ -1993,6 +2010,7 @@ impl Plugin for OpenBassPedalboard {
         board.set_tempo(context.transport().tempo);
         board.set_block(&settings);
         board.set_order(&self.params.order.layout());
+        board.set_match_db(shared.match_db.load(Ordering::Relaxed));
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
@@ -2042,6 +2060,7 @@ impl Plugin for OpenBassPedalboard {
         shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
         shared.freeze_holding.store(readout.freeze_holding, Ordering::Relaxed);
         shared.auto_gain_db.store(readout.auto_gain_db, Ordering::Relaxed);
+        shared.level_db.store(readout.level_db, Ordering::Relaxed);
         ProcessStatus::Normal
     }
 }

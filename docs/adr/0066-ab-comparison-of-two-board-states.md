@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A/B comparison: two board states at matched loudness
@@ -82,6 +82,14 @@ Scenes (ADR 0061, researched in parallel) are a set of named board states the pl
 A blind test would need the pair to be unlabelled (X and Y, assigned at random when the test starts), the knob values and pedal names hidden, and a reveal at the end. The editor shows every knob, so the blind mode must hide all of them, which is a larger change than the A/B switch itself. A blind mode is only honest if the loudness match holds (option 1 above), since a level difference would give the state away.
 
 **Recommendation:** defer blind mode. Build the A/B toggle and the copy first; add blind mode only if players ask for it, as its own ADR.
+
+## What was built
+
+- **Two states, A and B, held in the editor's shared state** (`src/ab.rs`), not saved with the session. Each state is the footswitches and the order, the same snapshot as a scene. Knobs are not part of a state, for the reason given in ADR 0061.
+- **Switching** stores the live board in the slot being left, then recalls the other. The footswitches fade over 10 ms and the order changes through the board's 5 ms fade, so the switch doesn't need a second board running. This is the recommendation's fallback (option 1), not the equal-power crossfade of option 2, because the brief asked for the board's existing fades.
+- **Loudness match.** The board measures its output before the trim, a 400 ms average taken only while the output is audible (`Readout::level_db`). Switching to a state that was heard before sets the trim to the level the player was hearing, reached over 250 ms (`MATCH_MS`). A state never heard gets no trim, and the header says "level not matched yet". The trim is saved nowhere: it's rebuilt when A/B is next used.
+- **Copy to the other state**, and the header readout ("matched", or the trim in dB).
+- **Not built:** blind mode, and the equal-power crossfade of two running boards. The measured numbers in this ADR come from the research prototype, which is removed; the tests now cover the trim arithmetic and the measured level (`ab.rs`).
 
 ## Consequences
 
