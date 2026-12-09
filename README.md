@@ -2,7 +2,7 @@
 
 A bass pedalboard plugin in VST3 and CLAP (and Audio Unit on macOS), written in Rust with
 [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui. A built-in tuner sits first in the
-chain. Then seven slots, each holding one of twenty bass-voiced effects, or a Split and Merge that
+chain. Then seven slots, each holding one of twenty-one bass-voiced effects, or a Split and Merge that
 send the chain down two paths and join it again. Every effect keeps the low end solid. Free software
 under the GPL-3.0-or-later.
 
@@ -47,6 +47,11 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
   gently from a long note. Blend mixes the uncompressed bass back in for parallel compression. A ladder of lights
   shows the gain reduction you hear on its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md),
   [ADR 0026](docs/adr/0026-compressor-detector-and-release-research.md)).
+- **Multiband compressor:** Comp, Balance, Blend and Output. The bass splits at 150 Hz, and the low end and the top each
+  have their own detector and gain reduction, so a slap's top click doesn't pump the lows. Comp sets how far over the
+  threshold the bass goes, and at 0 the pedal is a bypass. Balance moves the threshold of one band against the other,
+  so you choose how hard the top is squashed against the lows. The ratio is fixed at 4:1, and the split is zero latency
+  ([ADR 0056](docs/adr/0056-multiband-compressor-for-bass.md)).
 - **Noise gate:** Threshold, Release, Range (how far a closed gate drops; all the way is silence), Hold (how long it stays open after a note falls away) and a Hum setting (Off, 50 Hz or 60 Hz) that filters mains hum out of the gate's detector only. Its detector looks back 25 ms and has 6 dB of hysteresis, so it doesn't chatter on a dying note
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
@@ -109,10 +114,10 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Time
 
-- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)).
+- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)). Trails, on that second row, lets the repeats ring out for up to six seconds after the footswitch goes off, instead of stopping ([ADR 0062](docs/adr/0062-spillover-trails.md)).
 - **Reverb:** Decay (0.5 to 8 s), Tone, Low Cut, Mix and Duck, on a dense eight-line network. The Low Cut on its input,
   about 190 Hz by default, keeps the reverb from muddying the bass, and Duck dips the reverb while you play
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)).
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)). Its tail rings out after the footswitch goes off, as the delay's does, for up to six seconds ([ADR 0062](docs/adr/0062-spillover-trails.md)); a host parameter for now.
 
 ### Utility
 
@@ -189,6 +194,37 @@ and saving one's settings asks for a new name. Under **USER** are your own prese
 
 <img src="docs/screenshots/preset-menu.png" alt="The header with the preset menu open, listing the presets Dub, Slap and Synth bass, with Save, Delete and Folder beside it">
 
+## Scenes and A/B
+
+The scene bar under the header holds eight **scenes**: switch a verse, chorus or solo in one press
+([ADR 0061](docs/adr/0061-scenes-and-snapshots.md)). Each scene holds which effects are on and the order of the
+board; it's saved with the session. Click a number to recall it, select a number and press **Save** to store the
+board in it. A dot marks a scene the board has changed since. Knob values aren't in a scene yet, so a scene
+changes footswitches and order, not knob settings. The scene number is automatable, though it recalls only while
+the window is open.
+
+**A** and **B** compare two states of the board ([ADR 0066](docs/adr/0066-ab-comparison-of-two-board-states.md)).
+Switching stores the board you leave and recalls the other, and the output is trimmed so the new state comes out at
+the level you were hearing. **Copy to** puts the board into the other state. The two states are kept while the
+plugin is open, not saved with the session, and they hold footswitches and order, not knob settings.
+## MIDI and expression
+
+The plugin now listens to MIDI control changes and program change ([ADR 0059](docs/adr/0059-midi-control.md)).
+Open the **MIDI** window from the header:
+
+- **Footswitch CCs:** Learn a CC for any pedal's footswitch. Each rising edge of the CC (a value of 64 or
+  more) toggles the pedal. A target has one CC, so learning it again moves it.
+- **Program change:** program N loads the Nth user preset in the preset menu (1 is the first). This needs
+  the editor open, since the preset is loaded there.
+- **Expression pedal** ([ADR 0060](docs/adr/0060-expression-pedal-mapping.md)): pick a target (wah position,
+  synth blend, octaver sub, reverb mix or delay feedback), then set the heel, toe, curve and invert. The
+  source is the host's Expression parameter, or a CC you learn to it. Prefer a 14-bit controller: a 7-bit CC
+  steps the wah sweep by about 30 cents, which can be heard on a slow sweep.
+
+The mapping is saved with the session, under `midi-map`. The plugin reads MIDI in VST3, CLAP and the
+standalone (`--midi-input <device>`, with an empty name listing the devices). In VST3 each CC appears as a
+host parameter, so the host's own list grows.
+
 ## Auto gain
 
 **AUTO**, under the Output level, keeps the board as loud as the bass going into it, so switching a drive, the NAM
@@ -199,12 +235,38 @@ tail. The switch shows the gain it's applying. Output still sets the final level
 
 <img src="docs/screenshots/auto-gain.png" alt="The board with the AUTO switch under the Output level lit green and showing -7.8 dB, the gain it's applying">
 
+## Input level and listening tools
+
+The board's nominal level is a bass DI that peaks near **−12 dBFS**. Each pedal keeps its own level response, so a
+drive or a fuzz is louder or quieter with its input, as it is on a real pedal ([ADR 0052](docs/adr/0052-gain-staging-across-the-board.md)).
+
+Four switches under the Output level are off by default, and each is a bit-exact bypass when off
+([ADR 0064](docs/adr/0064-low-end-tools.md), [ADR 0065](docs/adr/0065-headphone-and-room-voicing-for-practice.md)):
+
+- **RUMBLE:** a 20 Hz high-pass that takes out sub-bass rumble and leaves the low E and B alone.
+- **MONO LOW:** sums the low end below 120 Hz of both channels. Out-of-phase stereo basses cancel when summed.
+- **SMALL SPK:** adds harmonics that follow the note, so a bass reads on a phone or laptop speaker.
+- **PHONES:** headphone crossfeed, with the mono bass level kept.
+
+These are not presets' business: presets leave them out, like Input and Output.
+
 ## Latency
 
 Nothing on the board adds latency except the NAM Amp. Its capture is resampled when it was trained at a
 different sample rate from the session's, which adds a few samples. The plugin reports that to the host. At
 the capture's own rate there's none ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). On a split board,
 the other path is delayed to match.
+
+## Updates and privacy
+
+The plugin makes **no network request** unless you turn on **Check for updates** in the header's **Updates** menu.
+It's off by default. When it's on, the plugin asks GitHub for the latest release at most once a day, with a
+five-second timeout, in the background, so it never slows the audio or the window. The request sends your IP address
+(which GitHub sees, as with any download) and the plugin's version in its User-Agent. Nothing else: no identifiers,
+no DAW or OS details, no telemetry. The project receives nothing. If a newer release is out, the menu shows it and
+links to the release page. The plugin never downloads or installs anything. Skip this version or Dismiss hides the
+notice. The only thing it stores is `update.json` in your per-user data folder, with the setting, the last check
+time and the version you skipped ([ADR 0051](docs/adr/0051-update-notice-for-new-versions.md)).
 
 ## Installing
 

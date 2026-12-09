@@ -5,7 +5,12 @@ use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind,
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
+use crate::expression;
+use crate::midi::{self, Target};
 use crate::preset_menu::BoardPresets;
+use crate::ab::Slot;
+use crate::scenes::{Bank, Snapshot, SCENES};
+use crate::update_check::{self, Notice, Updates};
 use crate::pedals::{
     comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
@@ -73,11 +78,15 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const MULTIBAND: Color32 = Color32::from_rgb(120, 225, 200);
 const DI: Color32 = Color32::from_rgb(130, 200, 240);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
 const PRESET_MENU_WIDTH: f32 = 300.0;
+/// The update menu (ADR 0051) sits just after the preset menu, before the pedal lights.
+const UPDATE_MENU_X: f32 = PRESET_MENU_X + PRESET_MENU_WIDTH + 8.0 + 64.0 + 8.0;
+const UPDATE_MENU_WIDTH: f32 = 110.0;
 
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(1120.0, 700.0);
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 600.0);
@@ -106,7 +115,17 @@ pub fn create(
         editor_state,
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
-        PedalboardEditor { presets: BoardPresets::new(params.user_preset.clone()), params, shared, gui: None, meters: Meters::default(), files },
+        PedalboardEditor {
+            presets: BoardPresets::new(params.user_preset.clone()),
+            updates: Updates::new(),
+            params,
+            shared,
+            gui: None,
+            meters: Meters::default(),
+            files,
+            scenes: SceneBar::default(),
+            midi: MidiPanel::default(),
+        },
     )
 }
 
@@ -245,15 +264,139 @@ impl Meters {
     }
 }
 
+/// The MIDI and expression window's state (ADR 0059, ADR 0060). Only the editor holds it.
+#[derive(Default)]
+struct MidiPanel {
+    open: bool,
+    /// The target waiting for a CC to learn, if Learn was pressed.
+    learning: Option<Target>,
+    /// The CC count when Learn was pressed: a new count means a CC has arrived.
+    learn_count: u32,
+}
+
+/// A slider for a float parameter, with the host's gesture around each drag.
+fn float_control(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str, range: std::ops::RangeInclusive<f32>) {
+    let mut value = param.value();
+    let response = ui.add(egui::Slider::new(&mut value, range).text(label));
+    if response.drag_started() {
+        setter.begin_set_parameter(param);
+    }
+    if response.changed() {
+        setter.set_parameter(param, value);
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(param);
+    }
+}
+
+/// The MIDI and expression window: Learn for each footswitch and the expression, and the
+/// expression pedal's target and calibration (ADR 0059, ADR 0060).
+fn midi_window(ctx: &egui::Context, panel: &mut MidiPanel, params: &BassPedalboardParams, shared: &Shared, setter: &ParamSetter) {
+    let mut open = panel.open;
+    egui::Window::new("MIDI and expression").open(&mut open).resizable(false).show(ctx, |ui| {
+        // A learn finishes when a CC arrives after Learn was pressed.
+        if let Some(target) = panel.learning {
+            let count = shared.midi_cc_count.load(Ordering::Relaxed);
+            if count != panel.learn_count {
+                params.midi.learn(shared.midi_last_cc.load(Ordering::Relaxed) as u8, target);
+                panel.learning = None;
+            }
+        }
+        ui.label("Press Learn, then move the controller. Each target has one CC.");
+        ui.separator();
+        let learned = |target: Target| (0..midi::CCS as u8).find(|&cc| params.midi.lookup(cc) == Some(target));
+        let mut targets: Vec<Target> = midi::footswitch_pedals().map(Target::Footswitch).collect();
+        targets.push(Target::Expression);
+        egui::Grid::new("midi-targets").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+            for target in targets {
+                let name = match target {
+                    Target::Footswitch(pedal) => format!("{} footswitch", pedal_name(pedal)),
+                    Target::Expression => "Expression".to_owned(),
+                };
+                ui.label(name);
+                let cc = match learned(target) {
+                    Some(cc) => format!("CC {cc}"),
+                    None => "not learned".to_owned(),
+                };
+                ui.label(cc);
+                ui.horizontal(|ui| {
+                    if ui.button("Learn").clicked() {
+                        panel.learning = Some(target);
+                        panel.learn_count = shared.midi_cc_count.load(Ordering::Relaxed);
+                    }
+                    if let Some(cc) = learned(target) {
+                        if ui.button("Clear").clicked() {
+                            params.midi.clear(cc);
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if panel.learning.is_some() {
+            ui.label("Waiting for a CC...");
+        }
+        ui.separator();
+        ui.label("Program change loads user preset N (1 is the first in the preset menu). Needs this window or the editor open.");
+        ui.separator();
+        ui.heading("Expression pedal");
+        let choice = params.expr.target.value();
+        let current = expression::target_name(choice);
+        egui::ComboBox::from_id_salt("expr-target").selected_text(current).show_ui(ui, |ui| {
+            for index in 0..=expression::TARGETS.len() as i32 {
+                if ui.selectable_label(index == choice, expression::target_name(index)).clicked() && index != choice {
+                    setter.begin_set_parameter(&params.expr.target);
+                    setter.set_parameter(&params.expr.target, index);
+                    setter.end_set_parameter(&params.expr.target);
+                }
+            }
+        });
+        float_control(ui, setter, &params.expr.heel, "Heel", 0.0..=1.0);
+        float_control(ui, setter, &params.expr.toe, "Toe", 0.0..=1.0);
+        float_control(ui, setter, &params.expr.curve, "Curve", 0.25..=4.0);
+        let mut invert = params.expr.invert.value();
+        if ui.checkbox(&mut invert, "Invert").changed() {
+            setter.begin_set_parameter(&params.expr.invert);
+            setter.set_parameter(&params.expr.invert, invert);
+            setter.end_set_parameter(&params.expr.invert);
+        }
+    });
+    panel.open = open;
+}
+
 pub struct PedalboardEditor {
     params: Arc<BassPedalboardParams>,
     shared: Arc<Shared>,
+    /// The MIDI and expression window (ADR 0059, ADR 0060).
+    midi: MidiPanel,
     /// Only set while the window is open.
     gui: Option<GuiContext>,
     meters: Meters,
     /// The header's preset menu (ADR 0020).
     presets: BoardPresets,
+    /// The header's update menu and the opt-in check (ADR 0051).
+    updates: Updates,
     files: Files,
+    /// The scene bar under the header (ADR 0061).
+    scenes: SceneBar,
+}
+
+/// The scene bar's state: the bank as the session holds it, the scene the player last chose,
+/// and the scene number the host last had, so a host change is recalled once.
+#[derive(Default)]
+struct SceneBar {
+    bank: Bank,
+    selected: Option<usize>,
+    seen: i32,
+}
+
+impl SceneBar {
+    /// Saves the bank into the session's text, so it's saved with the session.
+    fn persist(&self, params: &BassPedalboardParams) {
+        if let Ok(mut text) = params.scenes.write() {
+            *text = self.bank.to_json();
+        }
+    }
 }
 
 impl NiceEguiApp for PedalboardEditor {
@@ -269,6 +412,10 @@ impl NiceEguiApp for PedalboardEditor {
         ctx.set_global_style(style);
         self.gui = Some(gui);
         self.presets.refresh();
+        let text = self.params.scenes.read().map(|t| t.clone()).unwrap_or_default();
+        self.scenes = SceneBar { bank: Bank::from_json(&text), selected: None, seen: self.params.scene.value() };
+        // Only does anything if the player has turned the update check on (ADR 0051).
+        self.updates.start();
         Ok(())
     }
 
@@ -283,11 +430,28 @@ impl NiceEguiApp for PedalboardEditor {
         let setter = &gui.param_setter();
         let (params, shared) = (&*self.params, &*self.shared);
         let presets = &mut self.presets;
+        let scenes = &mut self.scenes;
+        let updates = &mut self.updates;
         let files = &self.files;
         files.poll();
         self.meters.update(shared);
         let meters = &self.meters;
+        let midi = &mut self.midi;
         ui.ctx().request_repaint();
+
+        // A scene the host set (automation, or a recorded scene number) is recalled once.
+        let wanted = params.scene.value();
+        if wanted != scenes.seen {
+            scenes.seen = wanted;
+            if wanted > 0 {
+                recall_scene(scenes, setter, params, wanted as usize - 1);
+            }
+        }
+        // A program change from MIDI loads that user preset here, where the GUI context is (ADR 0059).
+        let program = shared.program_request.swap(0, Ordering::Relaxed);
+        if program > 0 {
+            presets.load_index(program as usize - 1, gui, params);
+        }
 
         ResizableWindow::new("resize").min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height)).show(ui, |ui| {
             let full = ui.available_rect_before_wrap().shrink(12.0);
@@ -298,10 +462,52 @@ impl NiceEguiApp for PedalboardEditor {
             let menu = Rect::from_min_size(header.min + Vec2::new(PRESET_MENU_X, 0.0), Vec2::new(PRESET_MENU_WIDTH, header.height()));
             let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(egui::Layout::left_to_right(egui::Align::Center)));
             presets.ui(&mut menu_ui, gui, params);
-            let board = Rect::from_min_max(Pos2::new(full.left(), header.bottom() + 8.0), full.max);
+            // The scene bar sits under the header, and the board under it.
+            let bar = Rect::from_min_size(Pos2::new(full.left(), header.bottom() + 4.0), Vec2::new(full.width(), SCENE_BAR_H));
+            scene_bar(ui, setter, bar, params, shared, scenes);
+            // The MIDI window's button sits after the preset menu (ADR 0059).
+            let midi_button = Rect::from_min_size(menu.right_top() + Vec2::new(8.0, 0.0), Vec2::new(64.0, header.height()));
+            if ui.put(midi_button, egui::Button::new("MIDI")).clicked() {
+                midi.open = !midi.open;
+            }
+            // The update menu (ADR 0051) comes after the MIDI button.
+            let update_rect = Rect::from_min_size(header.min + Vec2::new(UPDATE_MENU_X, 0.0), Vec2::new(UPDATE_MENU_WIDTH, header.height()));
+            let mut update_ui = ui.new_child(egui::UiBuilder::new().max_rect(update_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            update_menu(&mut update_ui, updates);
+            let board = Rect::from_min_max(Pos2::new(full.left(), bar.bottom() + 6.0), full.max);
             pedalboard(ui, setter, board, params, shared, meters, files);
         });
+        if midi.open {
+            midi_window(ui.ctx(), midi, params, shared, setter);
+        }
     }
+}
+
+/// The header's update menu (ADR 0051): the notice when a newer release is out, and the opt-in
+/// setting. The text says exactly what is sent. Nothing is downloaded or installed.
+fn update_menu(ui: &mut egui::Ui, updates: &mut Updates) {
+    let notice: Option<Notice> = updates.visible();
+    let label = if notice.is_some() { "New version" } else { "Updates" };
+    egui::ComboBox::from_id_salt("update-menu").width(UPDATE_MENU_WIDTH).selected_text(label).show_ui(ui, |ui| {
+        if let Some(n) = &notice {
+            ui.label(format!("{} is out.", n.tag));
+            if ui.button("Open release page").clicked() {
+                update_check::open_release_page(&n.url);
+            }
+            if ui.button("Skip this version").clicked() {
+                updates.skip(&n.tag);
+            }
+            if ui.button("Dismiss").clicked() {
+                updates.dismiss();
+            }
+            ui.separator();
+        }
+        let mut on = updates.state.enabled;
+        if ui.checkbox(&mut on, "Check for updates").changed() {
+            updates.set_enabled(on);
+        }
+        ui.label(egui::RichText::new("Off by default. When on, at most once a day, it asks GitHub for the latest release. Sent: your IP address and this plugin's version. Nothing is downloaded or installed.").small());
+    });
 }
 
 fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
@@ -356,6 +562,89 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
             p.widths.reset();
         }
     }
+}
+
+/// The scene bar's height under the header (ADR 0061, ADR 0066).
+const SCENE_BAR_H: f32 = 26.0;
+
+/// Recalls scene `n` (0 to 7) if it's filled, and selects it. An empty scene is only selected,
+/// so Save can store the board into it.
+fn recall_scene(bar: &mut SceneBar, setter: &ParamSetter, params: &BassPedalboardParams, n: usize) {
+    bar.selected = Some(n);
+    if let Some(state) = bar.bank.scenes[n].clone() {
+        state.recall(params, setter);
+    }
+}
+
+/// The scene bar: eight scene buttons and Save (ADR 0061), then the A/B switch and the copy
+/// and the loudness match (ADR 0066). Switching uses the board's own fades (`scenes.rs`, `ab.rs`).
+fn scene_bar(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &BassPedalboardParams, shared: &Shared, bar: &mut SceneBar) {
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let weak = row.visuals().weak_text_color();
+    row.label(egui::RichText::new("SCENES").size(10.0).color(LABEL));
+    let current = Snapshot::capture(params);
+    for n in 0..SCENES {
+        let stored = bar.bank.scenes[n].as_ref();
+        let edited = bar.selected == Some(n) && stored.is_some_and(|s| *s != current);
+        let label = format!("{}{}", n + 1, if edited { " •" } else { "" });
+        let hover = match stored {
+            Some(_) => format!("Recall scene {}. A dot means the board has changed since it was saved", n + 1),
+            None => format!("Scene {} is empty: select it, then Save to store the board here", n + 1),
+        };
+        let button = egui::Button::new(egui::RichText::new(label).size(11.0)).selected(bar.selected == Some(n)).min_size(Vec2::new(30.0, 20.0));
+        if row.add(button).on_hover_text(hover).clicked() {
+            // The host's scene number follows the button, and isn't recalled a second time.
+            bar.seen = (n + 1) as i32;
+            set(setter, &params.scene, (n + 1) as i32);
+            recall_scene(bar, setter, params, n);
+        }
+    }
+    let save = bar.selected.map_or("Select a scene first".to_owned(), |n| format!("Save the board into scene {}, replacing it", n + 1));
+    if row.add_enabled(bar.selected.is_some(), egui::Button::new("Save").min_size(Vec2::new(0.0, 20.0))).on_hover_text(save).clicked() {
+        if let Some(n) = bar.selected {
+            bar.bank.scenes[n] = Some(current.clone());
+            bar.persist(params);
+        }
+    }
+
+    row.add_space(10.0);
+    let mut compare = shared.compare.lock().unwrap_or_else(|e| e.into_inner());
+    let level = shared.level_db.load(Ordering::Relaxed);
+    compare.note_level(level);
+    for slot in [Slot::A, Slot::B] {
+        let name = if slot == Slot::A { "A" } else { "B" };
+        let hover = if compare.is_filled(slot) {
+            format!("Switch to state {name}, matched to the level of the state you leave")
+        } else {
+            format!("State {name} is empty: pressing it copies the board into it and keeps playing")
+        };
+        let button = egui::Button::new(egui::RichText::new(name).size(11.0)).selected(compare.active() == slot).min_size(Vec2::new(26.0, 20.0));
+        if row.add(button).on_hover_text(hover).clicked() {
+            if let Some(state) = compare.switch(slot, current.clone(), level) {
+                state.recall(params, setter);
+            }
+        }
+    }
+    let other = compare.active().other();
+    let other_name = if other == Slot::A { "A" } else { "B" };
+    if row.add(egui::Button::new(format!("Copy to {other_name}")).min_size(Vec2::new(0.0, 20.0)))
+        .on_hover_text(format!("Copy the board into state {other_name}, replacing it"))
+        .clicked()
+    {
+        compare.copy_to_other(current.clone(), level);
+    }
+    let readout = if !compare.is_filled(other) {
+        String::new()
+    } else if !compare.matched() {
+        "level not matched yet".to_owned()
+    } else if compare.trim_db().abs() < 0.5 {
+        "matched".to_owned()
+    } else {
+        format!("{:+.1} dB", compare.trim_db())
+    };
+    row.label(egui::RichText::new(readout).size(10.0).color(weak))
+        .on_hover_text("The output trim that matches the two states' loudness (ADR 0066), or that the other state hasn't been heard yet");
+    shared.match_db.store(compare.trim_db(), Ordering::Relaxed);
 }
 
 /// What a pedal looks like and what it says on hover.
@@ -434,8 +723,14 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let input = Pos2::new(in_rect.right(), input_y);
     let output = Pos2::new(out_rect.left(), output_y);
     page_cables(ui, &slots, &rows, input, output, gap, row_gap, split_merge);
-    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, input_y, true, None, Some(p));
-    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None);
+    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one. Nominal: a bass DI that peaks near -12 dBFS", &meters.input, shared, input_y, true, None, Some(p), &[]);
+    let tools = [
+        (&p.rumble, "RUMBLE", "Rumble filter: a 20 Hz high-pass that takes out the sub-bass rumble, and leaves the low E and B alone"),
+        (&p.mono_low, "MONO LOW", "Mono below 120 Hz: sums the low end of both channels. Out-of-phase stereo basses cancel when summed, so use it for a mono bass"),
+        (&p.small_speaker, "SMALL SPK", "Small speaker: adds harmonics that follow the note, so the bass reads on a phone or laptop speaker. Listen before using it with a full rig"),
+        (&p.headphones, "PHONES", "Headphones: crossfeed, so a little of each channel reaches the other ear as it does from speakers, and a mono bass keeps its level"),
+    ];
+    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None, &tools);
 
     if rows.is_empty() {
         // An empty path says so, and how to fill it.
@@ -809,6 +1104,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Multiband => "MULTIBAND",
         Kind::Di => "DI PREAMP",
     }
 }
@@ -837,6 +1133,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Multiband => MULTIBAND,
         Kind::Di => DI,
     }
 }
@@ -933,13 +1230,14 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             let labels = [
                 (format!("SYNC {}", DelayDivisionParam::variants()[division as usize]), p.delay.sync.value(), "Click for the next note length. It applies when Sync is on"),
                 (format!("REL {:.1} s", release), true, "How long the repeats take to come back after the bass stops. Click for the next setting"),
+                (String::from("TRAILS"), p.delay.trails.value(), "The repeats ring out after the footswitch goes off, instead of stopping (ADR 0062). Click to switch"),
             ];
             let items: Vec<(&str, bool, &str)> = labels.iter().map(|(t, v, h)| (t.as_str(), *v, *h)).collect();
             if let Some(i) = footer_row(ui, display, &items, p.delay.on.value()) {
-                if i == 0 {
-                    set(setter, &p.delay.division, next_division);
-                } else {
-                    set(setter, &p.delay.duck_release, next_release);
+                match i {
+                    0 => set(setter, &p.delay.division, next_division),
+                    1 => set(setter, &p.delay.duck_release, next_release),
+                    _ => set(setter, &p.delay.trails, !p.delay.trails.value()),
                 }
             }
         } else {
@@ -1174,6 +1472,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             set(setter, &p.bitcrusher.alias, !alias);
         }
         }
+        Kind::Multiband => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "MULTIBAND", color: MULTIBAND, on: &p.multiband.on, hover: "Splits the bass at 150 Hz and compresses the lows and the top on their own detectors, so a slap doesn't pump the lows" });
+        knobs(ui, setter, r, MULTIBAND, &[
+            Knob::new(&p.multiband.amount, "COMP", "How far over the threshold the bass goes. At 0 the pedal is a bypass", p.multiband.amount.preview_normalized(6.0)),
+            Knob::new(&p.multiband.balance, "BALANCE", "Lows against highs: right squashes the top harder, left the lows", p.multiband.balance.preview_normalized(0.0)).short("BAL"),
+            Knob::new(&p.multiband.blend, "BLEND", "How much compressed sound is mixed with the note. 100% is full compression", p.multiband.blend.preview_normalized(1.0)).short("BLND"),
+            Knob::new(&p.multiband.output, "OUTPUT", "The level out of the pedal, to make up what the compression takes off", p.multiband.output.preview_normalized(6.0)).short("OUT"),
+        ]);
+        multiband_display(ui, display, p, shared);
+        }
         Kind::Di => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "DI PREAMP", color: DI, on: &p.di.on, hover: "A bass DI preamp: a clipper in Valve or Tight voicing, with a clean blend that keeps the bass untouched" });
         knobs(ui, setter, r, DI, &[
@@ -1259,6 +1567,7 @@ fn io_column(
     jack_right: bool,
     auto: Option<&BoolParam>,
     tuner: Option<&BassPedalboardParams>,
+    toggles: &[(&BoolParam, &str, &str)],
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, BODY);
@@ -1290,6 +1599,20 @@ fn io_column(
         }
         meters_top = button.bottom() + 14.0;
     }
+
+    // The listening tools, each a switch, stacked under auto gain (ADR 0064, ADR 0065).
+    let mut cursor = meters_top - 10.0;
+    for (param, label, hover) in toggles {
+        let button = Rect::from_min_size(Pos2::new(rect.left() + 8.0, cursor), Vec2::new(rect.width() - 16.0, 18.0));
+        let on = param.value();
+        let text = egui::RichText::new(*label).size(9.0).color(if on { Color32::BLACK } else { LABEL });
+        let fill = if on { LEVEL } else { Color32::from_gray(40) };
+        if ui.put(button, egui::Button::new(text).fill(fill)).on_hover_text(*hover).clicked() {
+            set(setter, *param, !on);
+        }
+        cursor = button.bottom() + 4.0;
+    }
+    meters_top = cursor + 10.0;
 
     // Meters, with a dB scale.
     let channels = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
@@ -2050,6 +2373,15 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
 
 /// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
 /// engine uses: one cycle of a sine, held and rounded to the bit depth.
+/// The two bands' gain reduction at the end of the last block (ADR 0056), the low band first.
+fn multiband_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {
+    let on = p.multiband.on.value();
+    let (painter, color) = screen(ui, rect, MULTIBAND, on);
+    let [low, high] = [0, 1].map(|band| if on { shared.multiband_reduction_db[band].load(Ordering::Relaxed) } else { 0.0 });
+    caption(&painter, rect, "REDUCTION");
+    value_text(&painter, rect, format!("LOW {low:.1}  HIGH {high:.1} dB"), color);
+}
+
 fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, CRUSH, p.bitcrusher.on.value());
     let bits = p.bitcrusher.bits.value();

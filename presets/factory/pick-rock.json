@@ -28,6 +28,7 @@
     "delay_mod_rate": 0.5,
     "delay_mode": 0.0,
     "delay_on": 1.0,
+    "delay_trails": 1.0,
     "delay_sync": 0.0,
     "delay_time": 120.0,
     "delay_wobble": 1.0,
