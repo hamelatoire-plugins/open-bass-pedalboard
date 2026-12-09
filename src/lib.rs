@@ -39,6 +39,8 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+#[cfg(test)]
+mod ab_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
