@@ -39,6 +39,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// Test-only prototypes for ADR 0068 (accessibility). Not shipped.
+#[cfg(test)]
+mod accessibility_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
 pub mod midi_research;
