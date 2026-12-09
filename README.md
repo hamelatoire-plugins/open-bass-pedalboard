@@ -2,7 +2,7 @@
 
 A bass pedalboard plugin in VST3 and CLAP (and Audio Unit on macOS), written in Rust with
 [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui. A built-in tuner sits first in the
-chain. Then seven slots, each holding one of nineteen bass-voiced effects, or a Split and Merge that
+chain. Then seven slots, each holding one of twenty bass-voiced effects, or a Split and Merge that
 send the chain down two paths and join it again. Every effect keeps the low end solid. Free software
 under the GPL-3.0-or-later.
 
@@ -57,6 +57,7 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 - **Fuzz:** Fuzz, Tone, Lows, Bias and Level. The Lows control keeps the bass clean under the fuzz. Bias lets the
   fuzz's bias sag as it plays, so the end of a fading note sputters like a transistor fuzz
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0036](docs/adr/0036-fuzz-bias-and-cascade-research.md)).
+- **Bass overdrive:** Drive, Tone, Lows, Level and a THIN / FULL switch. A stompbox overdrive whose low band never reaches the clipper: a 150 Hz Linkwitz-Riley crossover sends the lows through dry and only the highs are clipped, so a low string keeps its shape under drive. Lows at 0 turns the split off for a plain overdrive. THIN drives the mids harder, as an op-amp's mid hump ([ADR 0072](docs/adr/0072-bass-overdrive-with-dry-lows.md)).
 - **Bitcrusher:** Bits, Rate, Lows, Mix, Level and an AA 4TH / AA 8TH anti-alias switch. Bit depth and sample rate, with
   the clean lows kept under the crush so the fundamental stays solid. The split is 4th order, and the 8th-order
   anti-alias cuts the alias harder, off by default ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md), [ADR 0048](docs/adr/0048-bitcrusher-for-bass.md)).
