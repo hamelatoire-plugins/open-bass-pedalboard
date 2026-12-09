@@ -76,6 +76,7 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const MULTIBAND: Color32 = Color32::from_rgb(120, 225, 200);
 const DI: Color32 = Color32::from_rgb(130, 200, 240);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
@@ -983,6 +984,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Multiband => "MULTIBAND",
         Kind::Di => "DI PREAMP",
     }
 }
@@ -1011,6 +1013,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Multiband => MULTIBAND,
         Kind::Di => DI,
     }
 }
@@ -1348,6 +1351,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         if footer_switch(ui, display, if alias { "AA 8TH" } else { "AA 4TH" }, p.bitcrusher.on.value(), "The anti-alias before the held samples. 8TH cuts the alias harder, about 40 dB more, and darkens the top above about 2.7 kHz. 4TH is the crusher's own. Click to switch") {
             set(setter, &p.bitcrusher.alias, !alias);
         }
+        }
+        Kind::Multiband => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "MULTIBAND", color: MULTIBAND, on: &p.multiband.on, hover: "Splits the bass at 150 Hz and compresses the lows and the top on their own detectors, so a slap doesn't pump the lows" });
+        knobs(ui, setter, r, MULTIBAND, &[
+            Knob::new(&p.multiband.amount, "COMP", "How far over the threshold the bass goes. At 0 the pedal is a bypass", p.multiband.amount.preview_normalized(6.0)),
+            Knob::new(&p.multiband.balance, "BALANCE", "Lows against highs: right squashes the top harder, left the lows", p.multiband.balance.preview_normalized(0.0)).short("BAL"),
+            Knob::new(&p.multiband.blend, "BLEND", "How much compressed sound is mixed with the note. 100% is full compression", p.multiband.blend.preview_normalized(1.0)).short("BLND"),
+            Knob::new(&p.multiband.output, "OUTPUT", "The level out of the pedal, to make up what the compression takes off", p.multiband.output.preview_normalized(6.0)).short("OUT"),
+        ]);
+        multiband_display(ui, display, p, shared);
         }
         Kind::Di => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "DI PREAMP", color: DI, on: &p.di.on, hover: "A bass DI preamp: a clipper in Valve or Tight voicing, with a clean blend that keeps the bass untouched" });
@@ -2240,6 +2253,15 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
 
 /// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
 /// engine uses: one cycle of a sine, held and rounded to the bit depth.
+/// The two bands' gain reduction at the end of the last block (ADR 0056), the low band first.
+fn multiband_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {
+    let on = p.multiband.on.value();
+    let (painter, color) = screen(ui, rect, MULTIBAND, on);
+    let [low, high] = [0, 1].map(|band| if on { shared.multiband_reduction_db[band].load(Ordering::Relaxed) } else { 0.0 });
+    caption(&painter, rect, "REDUCTION");
+    value_text(&painter, rect, format!("LOW {low:.1}  HIGH {high:.1} dB"), color);
+}
+
 fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, CRUSH, p.bitcrusher.on.value());
     let bits = p.bitcrusher.bits.value();

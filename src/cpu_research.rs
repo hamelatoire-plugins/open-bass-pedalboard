@@ -43,6 +43,7 @@ fn enable(s: &mut Settings, p: Pedal) {
         Pedal::Di => s.di.on = true,
         Pedal::Cab => s.cab.on = true,
         Pedal::Nam => s.nam.on = true,
+        Pedal::Multiband => s.multiband.on = true,
         Pedal::Split | Pedal::Merge => {}
     }
 }
