@@ -199,6 +199,7 @@ mod tests {
             Pedal::Di => "di_on",
             Pedal::Overdrive => "bod_on",
             Pedal::Pitch => "pitch_on",
+            Pedal::Multiband => "multiband_on",
             Pedal::Tuner | Pedal::Split | Pedal::Merge => return None,
         })
     }

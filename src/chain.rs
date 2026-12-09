@@ -9,9 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-///
-/// The number space: one past the highest `Pedal` number. Numbers 23 and 24 are unused, so the
-/// arrays sized by it may have holes; `Pedal::ALL` lists the effects that exist.
 pub const KINDS: usize = 26;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
@@ -47,8 +44,8 @@ pub enum Pedal {
     Overdrive = 25,
     /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
     Di = 22,
-    // 23 is the multiband compressor's (ADR 0056), in its own branch; until it lands, `ALL` holds
-    // the Tuner's empty slot there.
+    /// A two-band compressor: the lows and the top each have their own detector (ADR 0056).
+    Multiband = 23,
     /// A tracker-guided pitch shifter: octave, fifth and drop tuning (ADR 0057).
     Pitch = 24,
 }
@@ -81,8 +78,7 @@ impl Pedal {
         Pedal::Cab,
         Pedal::Crush,
         Pedal::Di,
-        // Reserved for the multiband compressor (23): the Tuner's empty slot until it's built.
-        Pedal::Tuner,
+        Pedal::Multiband,
         Pedal::Pitch,
         Pedal::Overdrive,
     ];
@@ -297,6 +293,11 @@ mod tests {
         let od: Order = [Overdrive, Comp, Merge, Split, Crush, Eq, Drive];
         assert_eq!(unpack(pack(&od.into())).order, od);
         assert_eq!(from_indices(&to_indices(&od.into())).map(|l| l.order), Some(od));
+        // The multiband compressor is 23 (ADR 0056), and it loads from a saved board.
+        assert_eq!(Pedal::from_index(23), Some(Multiband));
+        let multiband: Order = [Multiband, Cab, Nam, Freeze, Merge, Split, Wah];
+        assert_eq!(unpack(pack(&multiband.into())).order, multiband);
+        assert_eq!(from_indices(&[23, 20, 19, 16, 18, 17, 15]).map(|l| l.order), Some(multiband));
         let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
         assert_eq!(unpack(pack(&di.into())).order, di);
         assert_eq!(Pedal::from_index(22), Some(Di));
