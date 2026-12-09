@@ -28,6 +28,9 @@ pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
 pub mod user_presets;
+// The factory presets research (ADR 0063): test-only, nothing here ships.
+#[cfg(test)]
+pub mod factory_presets_research;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
 pub mod filter;
@@ -35,6 +38,9 @@ pub mod quantize;
 pub mod cabinet;
 #[cfg(test)]
 mod ab_research;
+// MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
+#[cfg(test)]
+pub mod midi_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
