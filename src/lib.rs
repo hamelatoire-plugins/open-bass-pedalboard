@@ -30,6 +30,8 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+#[cfg(test)]
+mod chain_order_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
