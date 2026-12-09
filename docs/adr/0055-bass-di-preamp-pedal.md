@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A bass DI/preamp pedal: clean blend, a low cut before the clipper, and four tone bands
@@ -111,3 +111,15 @@ Whatever is built, it needs a listen on a real bass before it ships: the tests c
 - The Valve family's bias (0.3) and the 120 Hz default are first guesses, not tuned against a real preamp.
 - No sag or dynamic bias (ADR 0035's option 2 is still unbuilt); a DI that moves with touch would need it.
 - The fizz numbers are measured before anti-aliasing and at one level; the shipped clipper's anti-aliasing (ADR 0025) reduces the fold-back on a real build.
+
+## What was built
+
+- A new effect, Pedal 22 (`DI preamp`), in `src/effects.rs` (`DiSettings`, `DiPreamp`, `di_tone_stack`). Its controls are Drive, Blend, Grunt (100 Hz low shelf), Mid (500 Hz, or 800 Hz with the switch, Q 0.9), Attack (1.8 kHz peak, Q 1.2), Presence (3 kHz high shelf) and Level, plus the Valve / Tight switch (bias 0.3 or 0), the low cut (off, 90, 120 or 160 Hz; default 120 Hz for both voicings) and the clipper's anti-aliasing from ADR 0025.
+- The chain is: low cut, drive, clipper, DC block at 25 Hz, a 6 kHz low-pass as the cabinet stand-in, the four tone bands, then the blend. There is no latency, and it runs no allocation in `process`.
+- The parameters are one nested group, `di_*`, with new ids. `Settings` holds the defaults, and `param_defaults_match_the_engine_defaults` checks them.
+- The prototype's tests are ported to the real pedal (`src/effects.rs`, `di_tests`). `src/di_preamp_research.rs` and its `#[cfg(test)]` line are removed.
+- The low cut is a choice of four values (an enum parameter), not a continuous control, so a session saves one of the four.
+- The default voicing is Tight with the 120 Hz cut. Valve does not change the cut: the two are separate controls, unlike the first proposal's "120 Hz in Tight, off in Valve".
+
+The sound is not yet judged on a real bass. Listen to it before deciding on the Valve bias (0.3) and the cut defaults.
+
