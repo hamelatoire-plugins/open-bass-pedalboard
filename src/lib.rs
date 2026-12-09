@@ -39,9 +39,8 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
-// Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
-#[cfg(test)]
-mod oversampling_research;
+// 2x oversampling for the overdrive and fuzz clippers (ADR 0053).
+pub mod oversampling;
 #[cfg(test)]
 mod compat_research;
 // Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
@@ -69,9 +68,6 @@ mod platforms_research;
 mod expression_research;
 #[cfg(test)]
 mod overdrive_research;
-// CPU benchmarks for ADR 0058: test-only, never in the plugin.
-#[cfg(test)]
-mod cpu_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;

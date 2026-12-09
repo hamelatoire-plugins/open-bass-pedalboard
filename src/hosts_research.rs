@@ -155,7 +155,7 @@ fn a_host_without_tempo_still_gives_a_finite_signal() {
 }
 
 /// Hosts run at 44.1, 48, 88.2, 96 and 192 kHz. A board built at each rate must stay finite,
-/// audible and free of latency (no NAM in the chain).
+/// audible, and report only the drive's oversampling latency (ADR 0053): no NAM in the chain.
 #[test]
 fn every_common_sample_rate_gives_a_finite_board_without_latency() {
     for sr in [44_100.0f32, 48_000.0, 88_200.0, 96_000.0, 192_000.0] {
@@ -166,7 +166,7 @@ fn every_common_sample_rate_gives_a_finite_board_without_latency() {
         let rms = (out.iter().map(|f| f[0] * f[0]).sum::<f32>() / out.len() as f32).sqrt();
         println!("{sr:>7} Hz: finite {finite}, rms {rms:.4}, latency {} samples", board.latency());
         assert!(finite && rms > 0.0);
-        assert_eq!(board.latency(), 0);
+        assert_eq!(board.latency(), crate::oversampling::OVERSAMPLE_LATENCY);
     }
 }
 
@@ -190,9 +190,9 @@ fn every_layout_survives_the_saved_word() {
     println!("layouts round trip through the atomic word");
 }
 
-/// A board with the NAM pedal in the chain but no model loaded reports no latency: NAM latency
-/// comes only from a resampled model (ADR 0021). Moving NAM in or out of the chain changes
-/// `Board::latency`, which the plugin reports mid-playback (see the ADR for the host reach).
+/// A board with the NAM pedal in the chain but no model loaded adds no NAM latency: that comes
+/// only from a resampled model (ADR 0021). The drive in the busy chain is on, so the board
+/// reports only its oversampling latency (ADR 0053).
 #[test]
 fn nam_in_the_chain_without_a_model_adds_no_latency() {
     let mut board = Board::new(SR);
@@ -200,7 +200,7 @@ fn nam_in_the_chain_without_a_model_adds_no_latency() {
     layout.order[0] = Pedal::Nam;
     board.set_order(&layout);
     board.set_block(&busy_settings());
-    assert_eq!(board.latency(), 0);
+    assert_eq!(board.latency(), crate::oversampling::OVERSAMPLE_LATENCY);
     println!("NAM in slot 1, no model: latency {}", board.latency());
 }
 

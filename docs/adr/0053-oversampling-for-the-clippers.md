@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Oversampling for the clippers: a 2x polyphase IIR around the hard nonlinearities, not the whole board
 
-ADR 0025 left the clippers at the host rate with first-order ADAA, because a linear-phase half-band adds latency the board can't cancel on the dry path. This research asks which nonlinear pedals would gain from 2x or 4x oversampling, how much aliasing each one leaves with and without it, what a polyphase IIR half-band costs against an FIR one in multiplies and latency, and whether one shared stage or a global quality switch makes more sense than one per pedal. Its answer: **a 2x polyphase IIR half-band around the overdrive and fuzz clippers only**, with the dry path delayed by the filter's latency so the Blend stays comb-free. A global switch is not recommended. Nothing in the plugin changes; the prototype is test-only in `src/oversampling_research.rs`.
+ADR 0025 left the clippers at the host rate with first-order ADAA, because a linear-phase half-band adds latency the board can't cancel on the dry path. This research asks which nonlinear pedals would gain from 2x or 4x oversampling, how much aliasing each one leaves with and without it, what a polyphase IIR half-band costs against an FIR one in multiplies and latency, and whether one shared stage or a global quality switch makes more sense than one per pedal. Its answer: **a 2x polyphase IIR half-band around the overdrive and fuzz clippers only**, with the dry path delayed by the filter's latency so the Blend stays comb-free. A global switch is not recommended. This was built; see *What was built* below.
 
 ## Method
 
@@ -96,8 +96,17 @@ The loop and the JFET stages wait for their own ADRs. The bitcrusher and the com
 - **The IIR with ADAA**, and the 4x overdrive anomaly above.
 - **Blend comb-filtering with a real signal.** The group delay was measured flat to half a sample; the comb was not heard or rendered.
 
-## Changes
+## What was built
 
-- **`src/oversampling_research.rs`** (new, test-only): the clippers, the FIR and IIR half-bands, the oversampling recursion, the FFT, the alias metric and the table. `filter_table` and `alias_table` print the results.
-- **`src/lib.rs`**: `#[cfg(test)] mod oversampling_research;` beside the other modules. The plugin does not use it.
-- **`docs/adr/0053-oversampling-for-the-clippers.md`** (new, this file).
+- **`src/oversampling.rs`** (new): the 2+2 polyphase IIR half-band at the host rate, with the coefficients above, as `Oversampler` (`up`, `down`, and `process`, which runs ADAA at the 2x rate between them) and `Aligned`, the 3-sample dry delay. `OVERSAMPLE_LATENCY` is 3 host samples. Its tests cover the stopband (−55 dB or better), the flat passband, the round trip (3 samples), DC gain, and the alias against the shipped ADAA on a hard overdrive and fuzz at 1497 Hz.
+- **Overdrive** (`src/pedals.rs`) and **Fuzz** (`src/effects.rs`) run their clipper through `Oversampler`, and their blend and clean-lows use the `Aligned` dry path, so the Blend stays comb-free.
+- **Latency** is reported through `Board::latency`. Each clipper adds 3 samples **only while it is on**; fully off it is a bit-exact bypass with no delay, as `every_pedal_off_is_a_bit_exact_bypass` requires. This differs from the recommendation's "always on": an always-on delay would break the bypass rule in AGENTS.md. The latency changes when the pedal is switched, and lib.rs already reports that change to the host mid-playback.
+- **Split boards** (`src/pedals.rs`, `run_paths`, `join`): each path sums its pedals' latency, and `join` delays the shorter path by the difference, generalising the NAM-only compensation from ADR 0021. `Board::latency` is the serial latency plus the longer path. For NAM alone this is the same as before.
+- **Measured** (the test prints, 1497 Hz, input amplitude 3, dB re the fundamental, non-harmonic bins):
+  - Overdrive: naive −75.3, ADAA −80.4, 2x with ADAA −94.3.
+  - Fuzz: naive −38.7, ADAA −47.4, 2x with ADAA −63.8.
+  - The fuzz result is better than the research's 2x IIR without ADAA (−52.4), which is why ADAA runs at the 2x rate.
+- **Not built**: the loop saturation, the JFET stages and the 4x stage, as recommended.
+- **Tests changed**: `the_analogue_pedals_add_no_latency` became `the_oversampled_clippers_report_their_latency_only_while_on`. The host-rate tests in `hosts_research.rs` now expect the drive's 3 samples. `tight_leaves_the_aliasing_alone` now allows a 3 dB difference, since the fold-back is near −87 dBc and the shelves' makeup moves it by about 2 dB.
+- **Not measured**: the sound on a real bass; CPU cost (see ADR 0058).
+
