@@ -8,6 +8,7 @@
 //! and ignores.
 
 use crate::chain::{self, Layout, KINDS, SLOTS};
+use crate::factory_presets as factory;
 use crate::user_presets::{default_dir, Store, UserPreset};
 use crate::{BassPedalboardParams, OpenBassPedalboard};
 use egui::RichText;
@@ -17,8 +18,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 /// The parameters a preset leaves alone: the input and output levels stay what they are, so a
-/// preset sounds right with any bass and any level into the host (ADR 0020).
-pub const KEPT: [&str; 3] = ["input", "output", "auto_gain"];
+/// preset sounds right with any bass and any level into the host (ADR 0020). The tuner's switch
+/// and mute are left alone too (ADR 0063): a preset must not turn the tuner on or mute the output.
+pub const KEPT: [&str; 5] = ["input", "output", "auto_gain", "tuner_on", "tuner_mute"];
 
 /// Keys for the board in a preset's values: `board_slot_<slot>` holds the effect's index,
 /// `board_path_<slot>` 1 when that effect is on path B (ADR 0019), and `board_width_<effect index>`
@@ -157,26 +159,52 @@ impl BoardPresets {
     /// The name of the selected preset while the parameters and the board still match it, or
     /// `None` (shown as "Custom").
     pub fn current_name(&self, params: &BassPedalboardParams) -> Option<String> {
+        let selected = self.selected_name();
+        if let Some(p) = factory::selected(&selected) {
+            return (p.matches(params, &KEPT) && board_matches(p, params)).then(|| p.name.clone());
+        }
         self.selected_preset().filter(|p| p.matches(params, &KEPT) && board_matches(p, params)).map(|p| p.name.clone())
+    }
+
+    /// The name Save starts with: the selected user preset's, but never a factory preset's
+    /// selection, which isn't a name a file can have.
+    fn save_name(&self) -> String {
+        let selected = self.selected_name();
+        if selected.starts_with(factory::PREFIX) {
+            String::new()
+        } else {
+            selected
+        }
     }
 
     /// The menu and its buttons, laid out left to right.
     pub fn ui(&mut self, ui: &mut egui::Ui, gui: &GuiContext, params: &BassPedalboardParams) {
         let current = self.current_name(params);
+        let selected = self.selected_name();
         let menu = egui::ComboBox::from_id_salt("board-preset").width(120.0).selected_text(current.as_deref().unwrap_or("Custom")).show_ui(ui, |ui| {
             if !self.menu_was_open {
                 self.refresh();
             }
             let weak = ui.visuals().weak_text_color();
+            // The picked preset and the selection it is kept under (ADR 0063).
+            let mut picked: Option<(UserPreset, String)> = None;
+            ui.label(RichText::new("FACTORY").size(10.0).color(weak));
+            for p in factory::presets() {
+                let key = factory::selection(&p.name);
+                if ui.selectable_label(selected == key, p.name.as_str()).clicked() {
+                    picked = Some((p.clone(), key));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("USER").size(10.0).color(weak));
             if self.store.is_none() {
                 ui.label(RichText::new("No presets folder on this system").color(weak));
             } else if self.presets.is_empty() {
                 ui.label(RichText::new("None yet: use Save").color(weak));
             }
-            let mut picked = None;
-            for (i, p) in self.presets.iter().enumerate() {
-                if ui.selectable_label(current.as_deref() == Some(p.name.as_str()), p.name.as_str()).clicked() {
-                    picked = Some(i);
+            for p in &self.presets {
+                if ui.selectable_label(selected == p.name, p.name.as_str()).clicked() {
+                    picked = Some((p.clone(), p.name.clone()));
                 }
             }
             if self.skipped > 0 {
@@ -186,16 +214,16 @@ impl BoardPresets {
             picked
         });
         self.menu_was_open = menu.inner.is_some();
-        if let Some(p) = menu.inner.flatten().and_then(|i| self.presets.get(i)).cloned() {
+        if let Some((p, key)) = menu.inner.flatten() {
             p.apply(params, gui, &KEPT);
             apply_board(&p, params);
-            self.select(&p.name);
+            self.select(&key);
             self.error = None;
         }
 
         let has_store = self.store.is_some();
         if ui.add_enabled(has_store, egui::Button::new("Save")).on_hover_text("Save the current settings and board as a user preset").clicked() {
-            self.dialog = Dialog::Save { name: self.selected_name(), overwrite: false };
+            self.dialog = Dialog::Save { name: self.save_name(), overwrite: false };
             self.error = None;
         }
         let deletable = self.selected_preset().cloned();
@@ -251,7 +279,9 @@ impl BoardPresets {
                     self.error = None;
                     return;
                 }
-                if save {
+                if save && factory::named(&name) {
+                    self.error = Some(format!("\"{}\" is a factory preset's name. Pick another.", name.trim()));
+                } else if save {
                     if !overwrite && self.store.as_ref().is_some_and(|s| s.exists(&name)) {
                         overwrite = true;
                     } else if let Some(store) = &self.store {

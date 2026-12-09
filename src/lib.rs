@@ -31,9 +31,8 @@ pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
 pub mod user_presets;
-// The factory presets research (ADR 0063): test-only, nothing here ships.
-#[cfg(test)]
-pub mod factory_presets_research;
+// The factory presets, shipped beside the user's (ADR 0063).
+pub mod factory_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
 pub mod filter;
@@ -42,8 +41,9 @@ pub mod cabinet;
 // Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
 #[cfg(test)]
 mod oversampling_research;
+// Sessions and presets across versions (ADR 0070): test-only checks, nothing here ships.
 #[cfg(test)]
-mod compat_research;
+mod session_tests;
 // Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
 #[cfg(test)]
 mod multiband_research;
@@ -52,12 +52,10 @@ mod multiband_research;
 #[cfg(test)]
 mod headphone_research;
 #[cfg(test)]
-mod listening_research;
-#[cfg(test)]
 mod ab_research;
-// Host compatibility research (ADR 0069): test-only, not part of the plugin.
+// Host compatibility checks (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
-mod hosts_research;
+mod host_tests;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
@@ -69,17 +67,15 @@ mod overdrive_research;
 // CPU benchmarks for ADR 0058: test-only, never in the plugin.
 #[cfg(test)]
 mod cpu_research;
-// Test-only prototypes for ADR 0068 (accessibility). Not shipped.
-#[cfg(test)]
-mod accessibility_research;
+// Keyboard control and contrast arithmetic for the editor (ADR 0068).
+pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
 #[cfg(test)]
 pub mod scenes_research;
+// The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
-mod chain_order_research;
+mod starting_board_tests;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
-#[cfg(test)]
-mod di_preamp_research;
 #[cfg(test)]
 mod low_end_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
@@ -91,7 +87,7 @@ mod gain_staging_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
-    BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
+    BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
     COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
 };
@@ -924,6 +920,69 @@ pub struct FreezeParams {
     pub octave_up: BoolParam,
 }
 
+/// The DI preamp's low cut before the clipper, in Hz (ADR 0055). The variant ids are saved in sessions;
+/// add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiLowCutParam {
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    #[id = "90"]
+    #[name = "90 Hz"]
+    Hz90,
+    #[id = "120"]
+    #[name = "120 Hz"]
+    Hz120,
+    #[id = "160"]
+    #[name = "160 Hz"]
+    Hz160,
+}
+
+impl DiLowCutParam {
+    pub fn hz(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Hz90 => 90.0,
+            Self::Hz120 => 120.0,
+            Self::Hz160 => 160.0,
+        }
+    }
+
+    /// The nearest choice to a cut in Hz; anything at or below zero is off.
+    pub fn nearest(hz: f32) -> Self {
+        [Self::Off, Self::Hz90, Self::Hz120, Self::Hz160]
+            .into_iter()
+            .min_by(|a, b| (a.hz() - hz).abs().total_cmp(&(b.hz() - hz).abs()))
+            .unwrap_or(Self::Off)
+    }
+}
+
+#[derive(Params)]
+pub struct DiParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "valve"]
+    pub valve: BoolParam,
+    #[id = "low_cut"]
+    pub low_cut: EnumParam<DiLowCutParam>,
+    #[id = "grunt"]
+    pub grunt: FloatParam,
+    #[id = "mid"]
+    pub mid: FloatParam,
+    #[id = "mid_high"]
+    pub mid_high: BoolParam,
+    #[id = "attack"]
+    pub attack: FloatParam,
+    #[id = "presence"]
+    pub presence: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
 #[derive(Params)]
 pub struct BitcrusherParams {
     #[id = "on"]
@@ -1007,6 +1066,8 @@ pub struct BassPedalboardParams {
     pub freeze: FreezeParams,
     #[nested(id_prefix = "crush", group = "Bitcrusher")]
     pub bitcrusher: BitcrusherParams,
+    #[nested(id_prefix = "di", group = "DI Preamp")]
+    pub di: DiParams,
     #[nested(id_prefix = "split", group = "Split")]
     pub split: SplitParams,
     #[nested(id_prefix = "merge", group = "Merge")]
@@ -1346,6 +1407,19 @@ impl Default for BassPedalboardParams {
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
                 alias: BoolParam::new("Bitcrusher alias filter", d.bitcrusher.alias),
             },
+            di: DiParams {
+                on: BoolParam::new("DI preamp", d.di.on),
+                blend: percent("DI clean blend", d.di.blend),
+                drive: percent("DI drive", d.di.drive),
+                valve: BoolParam::new("DI valve voicing", d.di.valve),
+                low_cut: EnumParam::new("DI low cut", DiLowCutParam::nearest(d.di.low_cut_hz)),
+                grunt: db_param("DI grunt", d.di.grunt_db, -12.0, 12.0),
+                mid: db_param("DI mid", d.di.mid_db, -12.0, 12.0),
+                mid_high: BoolParam::new("DI mid at 800 Hz", d.di.mid_high),
+                attack: db_param("DI attack", d.di.attack_db, -12.0, 12.0),
+                presence: db_param("DI presence", d.di.presence_db, -12.0, 12.0),
+                level: db_param("DI level", d.di.level_db, -24.0, 12.0),
+            },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
                 crossover: BoolParam::new("Split crossover", d.split.crossover),
@@ -1422,6 +1496,7 @@ impl BassPedalboardParams {
             P::Wah => &self.wah.on,
             P::Freeze => &self.freeze.on,
             P::Crush => &self.bitcrusher.on,
+            P::Di => &self.di.on,
             P::Split => &self.split.on,
             P::Merge => &self.merge.on,
             P::Nam => &self.nam.on,
@@ -1595,6 +1670,19 @@ impl BassPedalboardParams {
                 swell_ms: self.freeze.swell.value(),
                 octave: self.freeze.octave.value(),
                 octave_up: self.freeze.octave_up.value(),
+            },
+            di: DiSettings {
+                on: self.di.on.value(),
+                blend: self.di.blend.value(),
+                drive: self.di.drive.value(),
+                valve: self.di.valve.value(),
+                low_cut_hz: self.di.low_cut.value().hz(),
+                grunt_db: self.di.grunt.value(),
+                mid_db: self.di.mid.value(),
+                mid_high: self.di.mid_high.value(),
+                attack_db: self.di.attack.value(),
+                presence_db: self.di.presence.value(),
+                level_db: self.di.level.value(),
             },
             bitcrusher: BitcrusherSettings {
                 on: self.bitcrusher.on.value(),

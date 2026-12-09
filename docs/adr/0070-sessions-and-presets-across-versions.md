@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Sessions and presets across versions: golden fixtures from every release, and a state version
@@ -81,5 +81,6 @@ After the sound changed on purpose, a session loads correctly when:
 
 ## What was built
 
-- `src/compat_research.rs`: five test-only checks (`the_session_keys_are_pinned`, `every_order_form_that_was_ever_written_decodes_as_expected`, `a_session_with_only_the_old_order_loads_the_rest_as_defaults`, `widths_load_by_effect_index_and_a_longer_list_is_lost`, `print_the_parameter_inventory_for_the_adr`), registered under `#[cfg(test)]` in `src/lib.rs`.
-- Nothing in the plugin, the presets, the installer or the bundle changed.
+- **Always-on checks, as real tests in `src/session_tests.rs`:** the six session keys are pinned, every `order` form that was written (version 1, version 2 and the damaged ones) decodes, a session with only an old `order` loads the rest as defaults, widths load by effect index and a longer list resets them, and at least 19 replaced controls stay as hidden parameters. The prototype `src/compat_research.rs` is deleted; its measurement print became an assertion.
+- **Not built, from the recommendation:** the per-tag golden fixtures (option A: a session written by each release, generated in a clean worktree per tag, with `tests/fixtures/sessions/<tag>.json`) and the `state-version` key with its migration hook (option E). Both are the follow-up the ADR describes. Until they exist, the checks above use hand-written strings, which is the weaker option B this ADR set aside.
+- Nothing in the plugin, the presets or the installer changed.
