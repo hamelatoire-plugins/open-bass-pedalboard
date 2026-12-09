@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Chain order: keep the starting board, and don't warn on octaver order
@@ -87,3 +87,8 @@ Two readings. A compressor before the filter cuts the sweep from 3.1 to 1.2 octa
 - Forum and magazine sources are opinions from players and makers, not measurements. They set the questions; the tests answer only the ones they can.
 - Modulation and time effects (chorus, delay, reverb) were not measured. Their position is the sources' consensus (last), not a measured result.
 - Nothing has been heard on a real bass. The tests check that the board runs and what the numbers are, not how it sounds.
+
+## What was built
+
+Nothing. The recommendation was to keep the starting board and add no tracking warning, so no code changed. `src/starting_board_tests.rs` pins `DEFAULT_ORDER` so a change to the starting board fails a test. The research prototype `src/chain_order_research.rs` is deleted.
+

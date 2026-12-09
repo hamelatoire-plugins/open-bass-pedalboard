@@ -32,9 +32,8 @@ pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
 pub mod user_presets;
-// The factory presets research (ADR 0063): test-only, nothing here ships.
-#[cfg(test)]
-pub mod factory_presets_research;
+// The factory presets, shipped beside the user's (ADR 0063).
+pub mod factory_presets;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
 pub mod filter;
@@ -43,19 +42,18 @@ pub mod cabinet;
 // Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
 #[cfg(test)]
 mod oversampling_research;
+// Sessions and presets across versions (ADR 0070): test-only checks, nothing here ships.
 #[cfg(test)]
-mod compat_research;
+mod session_tests;
 // Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
 #[cfg(test)]
 mod multiband_research;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
 #[cfg(test)]
-mod listening_research;
-#[cfg(test)]
 mod ab_research;
-// Host compatibility research (ADR 0069): test-only, not part of the plugin.
+// Host compatibility checks (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
-mod hosts_research;
+mod host_tests;
 // Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
 #[cfg(test)]
 mod spillover_research;
@@ -75,8 +73,11 @@ pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
 #[cfg(test)]
 pub mod scenes_research;
+// The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
 mod chain_order_research;
+#[cfg(test)]
+mod starting_board_tests;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
 pub mod midi_research;
