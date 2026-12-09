@@ -20,7 +20,18 @@ use std::sync::{Arc, RwLock};
 /// The parameters a preset leaves alone: the input and output levels stay what they are, so a
 /// preset sounds right with any bass and any level into the host (ADR 0020). The tuner's switch
 /// and mute are left alone too (ADR 0063): a preset must not turn the tuner on or mute the output.
-pub const KEPT: [&str; 5] = ["input", "output", "auto_gain", "tuner_on", "tuner_mute"];
+/// The listening tools (ADR 0064, ADR 0065) are the listener's, so presets leave them out too.
+pub const KEPT: [&str; 9] = [
+    "input",
+    "output",
+    "auto_gain",
+    "tuner_on",
+    "tuner_mute",
+    "rumble",
+    "mono_low",
+    "small_speaker",
+    "headphones",
+];
 
 /// Keys for the board in a preset's values: `board_slot_<slot>` holds the effect's index,
 /// `board_path_<slot>` 1 when that effect is on path B (ADR 0019), and `board_width_<effect index>`
@@ -164,6 +175,18 @@ impl BoardPresets {
             return (p.matches(params, &KEPT) && board_matches(p, params)).then(|| p.name.clone());
         }
         self.selected_preset().filter(|p| p.matches(params, &KEPT) && board_matches(p, params)).map(|p| p.name.clone())
+    }
+
+    /// Loads the preset at `index` in the menu's list, for a MIDI program change (ADR 0059). An
+    /// index past the end does nothing.
+    pub fn load_index(&mut self, index: usize, gui: &GuiContext, params: &BassPedalboardParams) {
+        self.refresh();
+        if let Some(p) = self.presets.get(index).cloned() {
+            p.apply(params, gui, &KEPT);
+            apply_board(&p, params);
+            self.select(&p.name);
+            self.error = None;
+        }
     }
 
     /// The name Save starts with: the selected user preset's, but never a factory preset's

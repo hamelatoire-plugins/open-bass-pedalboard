@@ -1,16 +1,16 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-// The update check's research prototype (ADR 0051): test-only, no network calls.
-#[cfg(test)]
-mod update_check_research;
 mod editor;
+// The update notice (ADR 0051): opt-in, off by default, one request a day at most.
+pub mod update_check;
 pub mod amp;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
+pub mod output_tools;
 pub mod convolver;
 pub mod engine;
 pub mod ir;
@@ -19,6 +19,7 @@ pub mod nam;
 pub mod resample;
 pub mod chain;
 pub mod effects;
+pub mod multiband;
 pub mod pitch;
 // The pitch shifter (ADR 0057): tracker-guided TD-PSOLA, beside the tuner's `pitch.rs`.
 pub mod pitch_shift;
@@ -40,30 +41,18 @@ pub mod cabinet;
 // Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
 #[cfg(test)]
 mod oversampling_research;
-// Sessions and presets across versions (ADR 0070): test-only checks, nothing here ships.
-#[cfg(test)]
 mod session_tests;
-// Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
-#[cfg(test)]
-mod multiband_research;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
-// Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
-#[cfg(test)]
-mod headphone_research;
 #[cfg(test)]
 mod ab_research;
 // Host compatibility checks (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
 mod host_tests;
-// Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
-#[cfg(test)]
-mod spillover_research;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
-// Expression pedal mapping research (ADR 0060): test-only, nothing here ships.
-#[cfg(test)]
-mod expression_research;
+// Expression pedal mapping (ADR 0060): the source, the calibration and the target table.
+pub mod expression;
 #[cfg(test)]
 mod overdrive_research;
 // CPU benchmarks for ADR 0058: test-only, never in the plugin.
@@ -77,18 +66,12 @@ pub mod scenes_research;
 // The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
 mod starting_board_tests;
-// Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
-#[cfg(test)]
-mod low_end_research;
-// MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
-#[cfg(test)]
-pub mod midi_research;
-// Gain staging research (ADR 0052): test-only measurements, no plugin code.
-#[cfg(test)]
-mod gain_staging_research;
+// MIDI control (ADR 0059): footswitch CCs, MIDI Learn and program change.
+pub mod midi;
 
+use output_tools::OutputToolSettings;
 use pedals::{
-    Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
+    Board, CabSettings, MultibandSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     PitchSettings, SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
     COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
@@ -112,6 +95,8 @@ pub struct Shared {
     pub output_peak: [AtomicF32; MAX_CHANNELS],
     /// The compressor's gain reduction at the end of the last block, in dB (0 or below).
     pub comp_reduction_db: AtomicF32,
+    /// The multiband compressor's low and high band reduction, in dB (ADR 0056).
+    pub multiband_reduction_db: [AtomicF32; 2],
     /// The envelope filter's cutoff at the end of the last block, in Hz.
     pub filter_cutoff_hz: AtomicF32,
     pub channels: AtomicUsize,
@@ -124,6 +109,13 @@ pub struct Shared {
     pub gate_level_db: AtomicF32,
     pub freeze_holding: AtomicBool,
     pub auto_gain_db: AtomicF32,
+    /// The footswitches MIDI has toggled, one bit per pedal number (ADR 0059), for the editor.
+    pub midi_toggles: AtomicU32,
+    /// How many CCs have arrived, and the last one's number: the editor's Learn watches both.
+    pub midi_cc_count: AtomicU32,
+    pub midi_last_cc: AtomicU32,
+    /// A program change waiting for the editor: the preset index plus one, or 0 for none.
+    pub program_request: AtomicU32,
 }
 
 impl Default for Shared {
@@ -132,6 +124,7 @@ impl Default for Shared {
             input_peak: std::array::from_fn(|_| AtomicF32::new(FLOOR_DB)),
             output_peak: std::array::from_fn(|_| AtomicF32::new(FLOOR_DB)),
             comp_reduction_db: AtomicF32::new(0.0),
+            multiband_reduction_db: std::array::from_fn(|_| AtomicF32::new(0.0)),
             filter_cutoff_hz: AtomicF32::new(0.0),
             channels: AtomicUsize::new(2),
             tuner_hz: AtomicF32::new(0.0),
@@ -142,6 +135,10 @@ impl Default for Shared {
             gate_level_db: AtomicF32::new(FLOOR_DB),
             freeze_holding: AtomicBool::new(false),
             auto_gain_db: AtomicF32::new(0.0),
+            midi_toggles: AtomicU32::new(0),
+            midi_cc_count: AtomicU32::new(0),
+            midi_last_cc: AtomicU32::new(0),
+            program_request: AtomicU32::new(0),
         }
     }
 }
@@ -473,6 +470,9 @@ pub struct DelayParams {
     pub duck_depth: FloatParam,
     #[id = "duck_release"]
     pub duck_release: FloatParam,
+    /// The repeats ring out after the footswitch goes off. A new id (ADR 0062).
+    #[id = "trails"]
+    pub trails: BoolParam,
     #[id = "sync"]
     pub sync: BoolParam,
     #[id = "division"]
@@ -842,6 +842,9 @@ pub struct ReverbParams {
     pub legacy_engine: EnumParam<effects::ReverbEngine>,
     #[id = "duck"]
     pub duck: FloatParam,
+    /// The tail rings out after the footswitch goes off. A new id (ADR 0062).
+    #[id = "trails"]
+    pub trails: BoolParam,
 }
 
 /// The wah's ranges (ADR 0037). The variant ids are saved in sessions; add new ones at the end,
@@ -914,6 +917,24 @@ pub struct FreezeParams {
     pub octave: FloatParam,
     #[id = "octave_up"]
     pub octave_up: BoolParam,
+}
+
+/// The multiband compressor's controls (ADR 0056): new ids, so the saved sessions and presets
+/// that come before it load unchanged.
+#[derive(Params)]
+pub struct MultibandParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    /// How far over the fixed threshold the bass goes, 0 to 24 dB; 0 is a bit-exact bypass.
+    #[id = "amount"]
+    pub amount: FloatParam,
+    /// Lows against Highs: -1 to 1, 0 is equal.
+    #[id = "balance"]
+    pub balance: FloatParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "output"]
+    pub output: FloatParam,
 }
 
 /// The DI preamp's low cut before the clipper, in Hz (ADR 0055). The variant ids are saved in sessions;
@@ -998,6 +1019,30 @@ pub struct BitcrusherParams {
     pub alias: BoolParam,
 }
 
+/// The expression pedal (ADR 0060): one calibrated source, aimed at one control in
+/// `expression::TARGETS`. The source is a host-automatable value; a learned MIDI CC replaces it
+/// (ADR 0059).
+#[derive(Params)]
+pub struct ExpressionParams {
+    /// The pedal's reading, 0 to 1 (ADR 0060).
+    #[id = "value"]
+    pub value: FloatParam,
+    /// What the source drives: 0 is off, and 1 and up pick `expression::TARGETS` in order.
+    #[id = "target"]
+    pub target: IntParam,
+    /// The heel and toe calibration, as the pedal's readings land on 0..1 (ADR 0060).
+    #[id = "heel"]
+    pub heel: FloatParam,
+    #[id = "toe"]
+    pub toe: FloatParam,
+    /// Below 1 the sweep is faster near the heel, above 1 slower (ADR 0060).
+    #[id = "curve"]
+    pub curve: FloatParam,
+    /// For a pedal wired the other way round.
+    #[id = "invert"]
+    pub invert: BoolParam,
+}
+
 #[derive(Params)]
 pub struct PitchParams {
     #[id = "on"]
@@ -1031,6 +1076,10 @@ pub struct BassPedalboardParams {
     pub nam_path: Arc<Mutex<String>>,
     #[persist = "ir-path"]
     pub ir_path: Arc<Mutex<String>>,
+    /// The MIDI mapping: which CC toggles which footswitch or drives the expression, saved with
+    /// the session beside the other keys (ADR 0059). Loading a session fills the table.
+    #[persist = "midi-map"]
+    pub midi: midi::MidiMap,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -1038,6 +1087,15 @@ pub struct BassPedalboardParams {
     /// Keep the output as loud as the input (ADR 0022).
     #[id = "auto_gain"]
     pub auto_gain: BoolParam,
+    /// The Output column's listening tools (ADR 0064, ADR 0065), all off by default.
+    #[id = "rumble"]
+    pub rumble: BoolParam,
+    #[id = "mono_low"]
+    pub mono_low: BoolParam,
+    #[id = "small_speaker"]
+    pub small_speaker: BoolParam,
+    #[id = "headphones"]
+    pub headphones: BoolParam,
     #[nested(id_prefix = "comp", group = "Compressor")]
     pub comp: CompParams,
     #[nested(id_prefix = "oct", group = "Octaver")]
@@ -1076,6 +1134,8 @@ pub struct BassPedalboardParams {
     pub bitcrusher: BitcrusherParams,
     #[nested(id_prefix = "pitch", group = "Pitch shifter")]
     pub pitch: PitchParams,
+    #[nested(id_prefix = "multiband", group = "Multiband")]
+    pub multiband: MultibandParams,
     #[nested(id_prefix = "di", group = "DI Preamp")]
     pub di: DiParams,
     #[nested(id_prefix = "split", group = "Split")]
@@ -1086,6 +1146,8 @@ pub struct BassPedalboardParams {
     pub nam: NamParams,
     #[nested(id_prefix = "cab", group = "Cab")]
     pub cab: CabParams,
+    #[nested(id_prefix = "expr", group = "Expression")]
+    pub expr: ExpressionParams,
 }
 
 #[derive(Params)]
@@ -1183,9 +1245,24 @@ impl Default for BassPedalboardParams {
             user_preset: Arc::new(RwLock::new(String::new())),
             nam_path: Arc::new(Mutex::new(String::new())),
             ir_path: Arc::new(Mutex::new(String::new())),
+            midi: midi::MidiMap::default(),
+            expr: ExpressionParams {
+                value: percent("Expression", 0.0),
+                target: IntParam::new("Expression target", 0, IntRange::Linear { min: 0, max: expression::TARGETS.len() as i32 })
+                    .with_value_to_string(Arc::new(|v| expression::target_name(v).to_owned())),
+                heel: percent("Expression heel", 0.0),
+                toe: percent("Expression toe", 1.0),
+                curve: FloatParam::new("Expression curve", 1.0, FloatRange::Linear { min: 0.25, max: 4.0 })
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                invert: BoolParam::new("Expression invert", false),
+            },
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             auto_gain: BoolParam::new("Auto gain", d.auto_gain),
+            rumble: BoolParam::new("Rumble filter", d.output_tools.rumble),
+            mono_low: BoolParam::new("Mono below 120 Hz", d.output_tools.mono_low),
+            small_speaker: BoolParam::new("Small speaker", d.output_tools.small_speaker),
+            headphones: BoolParam::new("Headphones", d.output_tools.headphones),
             comp: CompParams {
                 on: BoolParam::new("Compressor", d.comp.on),
                 input: db_param("Comp input", d.comp.input_db, -12.0, 24.0),
@@ -1274,6 +1351,7 @@ impl Default for BassPedalboardParams {
                 duck_release: FloatParam::new("Duck release", d.delay.duck_release_s, FloatRange::Linear { min: 0.05, max: 2.0 })
                     .with_unit(" s")
                     .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                trails: BoolParam::new("Delay trails", d.delay.trails),
                 sync: BoolParam::new("Delay sync", d.delay.sync),
                 division: EnumParam::new("Delay division", DelayDivisionParam::nearest(d.delay.sync_beats)),
                 mod_depth: FloatParam::new("Delay mod depth", d.delay.mod_ms, FloatRange::Linear { min: 0.0, max: 2.0 })
@@ -1379,6 +1457,7 @@ impl Default for BassPedalboardParams {
                 mix: percent("Reverb mix", d.reverb.mix),
                 legacy_engine: EnumParam::new("Reverb network (v1)", effects::ReverbEngine::Dense).hide(),
                 duck: percent("Reverb duck", d.reverb.duck),
+                trails: BoolParam::new("Reverb trails", d.reverb.trails),
             },
             wah: WahParams {
                 on: BoolParam::new("Wah", d.wah.on),
@@ -1427,6 +1506,15 @@ impl Default for BassPedalboardParams {
                 .with_value_to_string(Arc::new(|v| format!("{v:+.1}"))),
                 mix: percent("Pitch shifter mix", d.pitch.mix),
                 level: db_param("Pitch shifter level", d.pitch.level_db, -24.0, 12.0),
+            },
+            multiband: MultibandParams {
+                on: BoolParam::new("Multiband", d.multiband.on),
+                amount: db_param("Multiband amount", d.multiband.amount_db, 0.0, 24.0),
+                balance: FloatParam::new("Multiband balance", d.multiband.balance, FloatRange::Linear { min: -1.0, max: 1.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0))
+                    .with_value_to_string(Arc::new(|v| format!("{v:+.2}"))),
+                blend: percent("Multiband blend", d.multiband.blend),
+                output: db_param("Multiband output", d.multiband.output_db, -24.0, 12.0),
             },
             di: DiParams {
                 on: BoolParam::new("DI preamp", d.di.on),
@@ -1507,6 +1595,7 @@ impl BassPedalboardParams {
             P::Delay => &self.delay.on,
             P::Eq => &self.eq.on,
             P::Tuner => &self.tuner.on,
+            P::Multiband => &self.multiband.on,
             P::Synth => &self.synth.on,
             P::Fuzz => &self.fuzz.on,
             P::Gate => &self.gate.on,
@@ -1533,6 +1622,12 @@ impl BassPedalboardParams {
             input_db: self.input.value(),
             output_db: self.output.value(),
             auto_gain: self.auto_gain.value(),
+            output_tools: OutputToolSettings {
+                rumble: self.rumble.value(),
+                mono_low: self.mono_low.value(),
+                small_speaker: self.small_speaker.value(),
+                headphones: self.headphones.value(),
+            },
             comp: CompSettings {
                 on: self.comp.on.value(),
                 input_db: self.comp.input.value(),
@@ -1593,6 +1688,7 @@ impl BassPedalboardParams {
                 sync_beats: self.delay.division.value().beats(),
                 mod_ms: self.delay.mod_depth.value(),
                 mod_hz: self.delay.mod_rate.value(),
+                trails: self.delay.trails.value(),
             },
             eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
             tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value(), reference_hz: self.tuner.reference.value() },
@@ -1673,6 +1769,7 @@ impl BassPedalboardParams {
                 low_cut: self.reverb.low_cut.value(),
                 mix: self.reverb.mix.value(),
                 duck: self.reverb.duck.value(),
+                trails: self.reverb.trails.value(),
             },
             wah: WahSettings {
                 on: self.wah.on.value(),
@@ -1719,6 +1816,13 @@ impl BassPedalboardParams {
                 level_db: self.bitcrusher.level.value(),
                 alias: self.bitcrusher.alias.value(),
             },
+            multiband: MultibandSettings {
+                on: self.multiband.on.value(),
+                amount_db: self.multiband.amount.value(),
+                balance: self.multiband.balance.value(),
+                blend: self.multiband.blend.value(),
+                output_db: self.multiband.output.value(),
+            },
             split: SplitSettings {
                 on: self.split.on.value(),
                 crossover: self.split.crossover.value(),
@@ -1763,6 +1867,13 @@ pub struct OpenBassPedalboard {
     board: Option<Board>,
     /// The latency last reported to the host.
     latency: u32,
+    /// MIDI footswitch state and routing, kept on the audio thread (ADR 0059).
+    router: midi::Router,
+    /// The last expression CC's value, when a CC is learned to the expression (ADR 0059).
+    midi_expression: Option<f32>,
+    /// The expression source after its 10 ms smoother (ADR 0060), and the rate it runs at.
+    expr_smoothed: f32,
+    sample_rate: f32,
 }
 
 /// What runs on the background thread: building the NAM pedal's model or the Cab pedal's IR.
@@ -1775,7 +1886,18 @@ impl Default for OpenBassPedalboard {
     fn default() -> Self {
         let params = Arc::new(BassPedalboardParams::default());
         let loader = Arc::new(loading::Loader::new(Arc::new(loading::Engines::default()), params.nam_path.clone(), params.ir_path.clone()));
-        Self { params, editor_state: editor::default_state(), shared: Arc::new(Shared::default()), loader, board: None, latency: 0 }
+        Self {
+            params,
+            editor_state: editor::default_state(),
+            shared: Arc::new(Shared::default()),
+            loader,
+            board: None,
+            latency: 0,
+            router: midi::Router::new(),
+            midi_expression: None,
+            expr_smoothed: 0.0,
+            sample_rate: 48_000.0,
+        }
     }
 }
 
@@ -1799,6 +1921,10 @@ impl Plugin for OpenBassPedalboard {
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[layout(1), layout(2)];
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    // MIDI CCs and program change reach `process` (ADR 0059): footswitch CCs, the expression CC
+    // and program change. In VST3 this adds per-CC host parameters, which the host lists.
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
     type Editor = editor::Editor;
     type SysExMessage = ();
@@ -1829,6 +1955,7 @@ impl Plugin for OpenBassPedalboard {
         let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
         // The model and IR are built here, on the host's thread, at the session's rate, so the
         // board starts with them (ADR 0021).
+        self.sample_rate = buffer_config.sample_rate;
         self.loader.sample_rate.store(buffer_config.sample_rate, Ordering::Relaxed);
         self.loader.bus_channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
         self.loader.build_model();
@@ -1860,18 +1987,49 @@ impl Plugin for OpenBassPedalboard {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        // MIDI first (ADR 0059): footswitch toggles and the expression CC are kept here; a
+        // preset load is left for the editor. Nothing in this loop allocates or locks.
+        while let Some(event) = context.next_event() {
+            if let NoteEvent::MidiCC { cc, .. } = &event {
+                self.shared.midi_last_cc.store(*cc as u32, Ordering::Relaxed);
+                self.shared.midi_cc_count.fetch_add(1, Ordering::Relaxed);
+            }
+            match self.router.route(&self.params.midi, &event) {
+                Some(midi::Action::Toggle { .. }) => {
+                    self.shared.midi_toggles.store(self.router.toggles, Ordering::Relaxed);
+                }
+                Some(midi::Action::Expression(value)) => self.midi_expression = Some(value),
+                Some(midi::Action::LoadPreset(program)) => {
+                    self.shared.program_request.store(program as u32 + 1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+
         let Some(board) = self.board.as_mut() else {
             return ProcessStatus::Normal;
         };
         let shared = &*self.shared;
+        let samples = buffer.samples();
+
+        // The block's settings: the saved controls, then the MIDI footswitch toggles, then the
+        // expression source aimed at its target (ADR 0059, ADR 0060).
+        let mut settings = self.params.settings();
+        midi::apply_toggles(&mut settings, self.router.toggles);
+        let expr = &self.params.expr;
+        let source = self.midi_expression.unwrap_or_else(|| expr.value.value());
+        let shaped = expression::shape(source, expr.heel.value(), expr.toe.value(), expr.curve.value(), expr.invert.value());
+        let alpha = expression::block_alpha(self.sample_rate, samples);
+        self.expr_smoothed += (shaped - self.expr_smoothed) * alpha;
+        expression::apply(&mut settings, expr.target.value(), shaped, self.expr_smoothed);
+
         board.set_tempo(context.transport().tempo);
-        board.set_block(&self.params.settings());
+        board.set_block(&settings);
         board.set_order(&self.params.order.layout());
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
         let channels = buffer.channels().min(MAX_CHANNELS);
-        let samples = buffer.samples();
         let io = buffer.as_slice();
         // A chunk at a time, so the NAM pedal's network runs on blocks (ADR 0021).
         let mut frames = [[0.0f32; MAX_CHANNELS]; amp::CHUNK];
@@ -1905,6 +2063,9 @@ impl Plugin for OpenBassPedalboard {
         }
         let readout = board.readout();
         shared.comp_reduction_db.store(readout.comp_reduction_db, Ordering::Relaxed);
+        for (store, &db) in shared.multiband_reduction_db.iter().zip(&readout.multiband_reduction_db) {
+            store.store(db, Ordering::Relaxed);
+        }
         shared.filter_cutoff_hz.store(readout.filter_cutoff_hz, Ordering::Relaxed);
         shared.tuner_hz.store(readout.tuner_hz, Ordering::Relaxed);
         shared.tuner_fit_hz.store(readout.tuner_fit_hz, Ordering::Relaxed);
