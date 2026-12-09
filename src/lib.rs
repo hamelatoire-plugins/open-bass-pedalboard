@@ -75,8 +75,6 @@ pub mod accessibility;
 pub mod scenes_research;
 // The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
-mod chain_order_research;
-#[cfg(test)]
 mod starting_board_tests;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
