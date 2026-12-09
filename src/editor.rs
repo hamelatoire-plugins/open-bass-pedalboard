@@ -428,8 +428,14 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let input = Pos2::new(in_rect.right(), input_y);
     let output = Pos2::new(out_rect.left(), output_y);
     page_cables(ui, &slots, &rows, input, output, gap, row_gap, split_merge);
-    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, input_y, true, None, Some(p));
-    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None);
+    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one. Nominal: a bass DI that peaks near -12 dBFS", &meters.input, shared, input_y, true, None, Some(p), &[]);
+    let tools = [
+        (&p.rumble, "RUMBLE", "Rumble filter: a 20 Hz high-pass that takes out the sub-bass rumble, and leaves the low E and B alone"),
+        (&p.mono_low, "MONO LOW", "Mono below 120 Hz: sums the low end of both channels. Out-of-phase stereo basses cancel when summed, so use it for a mono bass"),
+        (&p.small_speaker, "SMALL SPK", "Small speaker: adds harmonics that follow the note, so the bass reads on a phone or laptop speaker. Listen before using it with a full rig"),
+        (&p.headphones, "PHONES", "Headphones: crossfeed, so a little of each channel reaches the other ear as it does from speakers, and a mono bass keeps its level"),
+    ];
+    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None, &tools);
 
     if rows.is_empty() {
         // An empty path says so, and how to fill it.
@@ -1222,6 +1228,7 @@ fn io_column(
     jack_right: bool,
     auto: Option<&BoolParam>,
     tuner: Option<&BassPedalboardParams>,
+    toggles: &[(&BoolParam, &str, &str)],
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, BODY);
@@ -1253,6 +1260,20 @@ fn io_column(
         }
         meters_top = button.bottom() + 14.0;
     }
+
+    // The listening tools, each a switch, stacked under auto gain (ADR 0064, ADR 0065).
+    let mut cursor = meters_top - 10.0;
+    for (param, label, hover) in toggles {
+        let button = Rect::from_min_size(Pos2::new(rect.left() + 8.0, cursor), Vec2::new(rect.width() - 16.0, 18.0));
+        let on = param.value();
+        let text = egui::RichText::new(*label).size(9.0).color(if on { Color32::BLACK } else { LABEL });
+        let fill = if on { LEVEL } else { Color32::from_gray(40) };
+        if ui.put(button, egui::Button::new(text).fill(fill)).on_hover_text(*hover).clicked() {
+            set(setter, *param, !on);
+        }
+        cursor = button.bottom() + 4.0;
+    }
+    meters_top = cursor + 10.0;
 
     // Meters, with a dB scale.
     let channels = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
