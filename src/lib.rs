@@ -44,16 +44,53 @@ pub mod cabinet;
 mod oversampling_research;
 #[cfg(test)]
 mod compat_research;
+// Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
+#[cfg(test)]
+mod multiband_research;
+// Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
+// Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
+#[cfg(test)]
+mod headphone_research;
 #[cfg(test)]
 mod listening_research;
 #[cfg(test)]
 mod ab_research;
+// Host compatibility research (ADR 0069): test-only, not part of the plugin.
+#[cfg(test)]
+mod hosts_research;
+// Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
+#[cfg(test)]
+mod spillover_research;
+// Other-platforms measurements (ADR 0071): test-only, nothing here ships.
+#[cfg(test)]
+mod platforms_research;
+// Expression pedal mapping research (ADR 0060): test-only, nothing here ships.
+#[cfg(test)]
+mod expression_research;
+#[cfg(test)]
+mod overdrive_research;
+// CPU benchmarks for ADR 0058: test-only, never in the plugin.
+#[cfg(test)]
+mod cpu_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
+// Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
+#[cfg(test)]
+pub mod scenes_research;
+#[cfg(test)]
+mod chain_order_research;
+// Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
+#[cfg(test)]
+mod di_preamp_research;
+#[cfg(test)]
+mod low_end_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
 pub mod midi_research;
+// Gain staging research (ADR 0052): test-only measurements, no plugin code.
+#[cfg(test)]
+mod gain_staging_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
