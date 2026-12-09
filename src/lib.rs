@@ -17,6 +17,9 @@ pub mod resample;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
+// Test-only pitch shifter research (ADR 0057); not part of the plugin.
+#[cfg(test)]
+pub mod pitch_shift_research;
 // The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
 pub mod stretch_fit;
 pub mod layout;
