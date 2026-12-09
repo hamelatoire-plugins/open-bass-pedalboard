@@ -53,6 +53,9 @@ mod ab_research;
 // Host compatibility research (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
 mod hosts_research;
+// Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
+#[cfg(test)]
+mod spillover_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
