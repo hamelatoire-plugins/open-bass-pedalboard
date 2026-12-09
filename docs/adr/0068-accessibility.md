@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Accessibility: make the editor usable from the keyboard, readable by contrast, and understood without colour
 
-The editor is drawn entirely with egui's painter and `ui.interact`, so almost nothing is announced to assistive technology, and some controls cannot be reached or changed without a mouse. This research audits the editor against the keyboard, screen-reader, contrast, colour-vision and scaling needs, and lists the gaps with fixes. Nothing in the plugin is changed by this ADR. The measurements are in `src/accessibility_research.rs`, test-only, and the script that produced the first table is outside the repo.
+The editor is drawn entirely with egui's painter and `ui.interact`, so almost nothing is announced to assistive technology, and some controls cannot be reached or changed without a mouse. This research audits the editor against the keyboard, screen-reader, contrast, colour-vision and scaling needs, and lists the gaps with fixes. Nothing in the plugin is changed by this ADR. The measurements were made by a test-only prototype, since moved into `src/accessibility.rs` and the editor's tests; the script that produced the first table is outside the repo.
 
 ## Method
 
@@ -103,6 +103,16 @@ For the non-text marks (off LED gray 45, off badge gray 60), raise the off LED t
 2. **Next:** move FUZZ and NAM apart, after a user decision on the colour, and recheck the close pairs with CIEDE2000.
 3. **Later, as its own ADR:** screen-reader support through AccessKit. It needs a per-OS bridge into the host's child window, which is the largest piece of work and cannot be verified without each host and each screen reader.
 4. **Check before any of this ships:** run the editor at 900 × 600 and at a host zoom above 100%, with a screenshot in the pull request.
+
+## What was built
+
+- **Contrast.** `DIM` is grey 141 (was 90), the smallest neutral grey that passes 4.5:1 on all four panels. The off status light and the off badge are grey 116, at 3:1 or more against their panel (the smallest grey that does it on the body). Dimmed screens (`mix(colour, DIM, 0.75)`) get the lighter grey too.
+- **Focus.** Knobs, sliders and footswitches draw a focus ring when they have keyboard focus (`focus_ring`, slider cap outline).
+- **Arrow keys.** A focused knob or slider steps by 1% on an arrow key, 10% on Page Up or Down, and a tenth as far with Shift (`accessibility::key_step`). Space and Enter already click a focused footswitch.
+- **Labels.** Each knob, slider and footswitch gives egui a `WidgetInfo` with its name and state (`"<pedal> footswitch, on"`). The names come from the pedal and parameter data, so a new pedal gets one without a new label table. As the ADR says, nothing reaches the OS yet: the labels wait for the AccessKit bridge.
+- **Tests.** The prototype's contrast and colour-vision tests moved to `src/accessibility.rs` (arithmetic) and the editor's tests (real palette constants). The prototype is deleted.
+
+Not built: the AccessKit bridge (a later ADR), the FUZZ and NAM colour change (needs the user's choice of colour), and a text-size setting. The host zoom path is not tested.
 
 ## Open checks
 
