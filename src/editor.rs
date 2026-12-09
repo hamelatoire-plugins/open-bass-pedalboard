@@ -77,6 +77,7 @@ const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
 const PITCH: Color32 = Color32::from_rgb(130, 200, 255);
+const BASS_OD: Color32 = Color32::from_rgb(255, 190, 170);
 const DI: Color32 = Color32::from_rgb(130, 200, 240);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
@@ -917,7 +918,7 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
             ui.set_min_width(190.0);
             ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).size(10.0).color(DIM));
             // The tuner is built into the input (ADR 0026), so it's not a slot's effect.
-            for kind in Kind::ALL.into_iter().filter(|&k| k != Kind::Tuner) {
+            for kind in Kind::ALL.iter().copied().filter(|&k| k != Kind::Tuner) {
                 let place = order.iter().position(|&k| k == kind);
                 let current = place == Some(slot);
                 ui.horizontal(|ui| {
@@ -979,6 +980,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
         Kind::Pitch => "PITCH SHIFTER",
+        Kind::Overdrive => "BASS OVERDRIVE",
         Kind::Di => "DI PREAMP",
     }
 }
@@ -1008,6 +1010,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
         Kind::Pitch => PITCH,
+        Kind::Overdrive => BASS_OD,
         Kind::Di => DI,
     }
 }
@@ -1157,6 +1160,20 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             Knob::new(&p.fuzz.level, "LEVEL", "The level of the fuzz", p.fuzz.level.preview_normalized(0.0)),
         ]);
         fuzz_display(ui, display, p);
+        }
+        Kind::Overdrive => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "BASS OVERDRIVE", color: BASS_OD, on: &p.overdrive.on, hover: "A stompbox overdrive with the bass's low end kept dry under it" });
+        knobs(ui, setter, r, BASS_OD, &[
+            Knob::new(&p.overdrive.drive, "DRIVE", "How hard the highs are pushed into the clipper", 0.0),
+            Knob::new(&p.overdrive.tone, "TONE", "Darker to brighter, after the clipper", 0.0),
+            Knob::new(&p.overdrive.lows, "LOWS", "The dry bass under the drive, below about 150 Hz, so the fundamental stays solid. At 0 the drive takes the whole bass", 0.0),
+            Knob::new(&p.overdrive.level, "LEVEL", "The level of the overdrive", p.overdrive.level.preview_normalized(0.0)),
+        ]);
+        bass_od_display(ui, display, p);
+        let thin = p.overdrive.thin.value();
+        if footer_switch(ui, display, if thin { "THIN" } else { "FULL" }, p.overdrive.on.value(), "Thin drives the mids harder, as an op-amp's mid hump, for a tighter, more cutting top. Full is the flat drive. Click to switch") {
+            set(setter, &p.overdrive.thin, !thin);
+        }
         }
         Kind::Gate => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "NOISE GATE", color: GATE, on: &p.gate.on, hover: "Silences hum and noise between notes" });
@@ -2270,6 +2287,30 @@ fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     }
     painter.line_segment([to_pos(0.0, 0.0), to_pos(1.0, 0.0)], Stroke::new(1.0, GRID));
     painter.add(Path::line(points, Stroke::new(2.0, color)));
+}
+
+/// The overdrive's clipping curve for its drive and voice, with the dry low band under it.
+fn bass_od_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
+    let (painter, color) = screen(ui, rect, BASS_OD, p.overdrive.on.value());
+    caption(&painter, rect, "CLIPPING");
+    let gain = crate::pedals::drive_gain(p.overdrive.drive.value());
+    let thin = p.overdrive.thin.value();
+    value_text(&painter, rect, format!("x{gain:.0}"), color);
+    let plot = Rect::from_center_size(rect.center() + Vec2::new(0.0, 8.0), Vec2::splat((rect.height() - 22.0).min(rect.width() - 16.0)));
+    if plot.height() < 12.0 {
+        return;
+    }
+    let to_pos = |x: f32, y: f32| Pos2::new(plot.center().x + x * plot.width() * 0.5, plot.center().y - y.clamp(-1.0, 1.0) * plot.height() * 0.5);
+    painter.line_segment([to_pos(-1.0, 0.0), to_pos(1.0, 0.0)], Stroke::new(1.0, GRID));
+    painter.line_segment([to_pos(0.0, -1.0), to_pos(0.0, 1.0)], Stroke::new(1.0, GRID));
+    let curve: Vec<Pos2> = (0..=100)
+        .map(|i| {
+            let x = -1.0 + i as f32 / 50.0;
+            let y = if thin { (x * 0.3 * gain).tanh() } else { crate::pedals::drive_curve(x * 0.3 * gain) };
+            to_pos(x, y)
+        })
+        .collect();
+    painter.add(Path::line(curve, Stroke::new(2.0, color)));
 }
 
 /// The fuzz's clipping curve for its Fuzz setting.

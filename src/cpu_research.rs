@@ -42,6 +42,7 @@ fn enable(s: &mut Settings, p: Pedal) {
         Pedal::Crush => s.bitcrusher.on = true,
         Pedal::Pitch => s.pitch.on = true,
         Pedal::Di => s.di.on = true,
+        Pedal::Overdrive => s.overdrive.on = true,
         Pedal::Cab => s.cab.on = true,
         Pedal::Nam => s.nam.on = true,
         Pedal::Split | Pedal::Merge => {}
@@ -100,7 +101,7 @@ fn cpu_board_report() {
             let baseline = percent_of_a_core(Layout::default(), &Settings::default(), sr, buf);
             println!("\n== {sr} Hz, {buf}-frame buffers (all pedals off baseline: {baseline:.2} %) ==");
             println!("{:<10} {:>14}", "pedal", "% core / slot");
-            for p in Pedal::ALL {
+            for &p in Pedal::ALL {
                 if matches!(p, Pedal::Split | Pedal::Merge) {
                     continue;
                 }

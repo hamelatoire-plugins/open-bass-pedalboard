@@ -49,7 +49,7 @@ impl Target {
 
 /// The pedals that have a footswitch to learn: every pedal but the built-in tuner, which has none.
 pub fn footswitch_pedals() -> impl Iterator<Item = Pedal> {
-    Pedal::ALL.into_iter().filter(|p| *p != Pedal::Tuner)
+    Pedal::ALL.iter().copied().filter(|p| *p != Pedal::Tuner)
 }
 
 /// The footswitch of a pedal in the settings, or `None` for a pedal without one.
@@ -79,6 +79,7 @@ pub fn footswitch(settings: &mut Settings, pedal: Pedal) -> Option<&mut bool> {
         Pedal::Nam => &mut settings.nam.on,
         Pedal::Cab => &mut settings.cab.on,
         Pedal::Pitch => &mut settings.pitch.on,
+        Pedal::Overdrive => &mut settings.overdrive.on,
     })
 }
 

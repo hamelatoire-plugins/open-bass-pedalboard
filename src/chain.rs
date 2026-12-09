@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-pub const KINDS: usize = 25;
+///
+/// The number space: one past the highest `Pedal` number. Numbers 23 and 24 are unused, so the
+/// arrays sized by it may have holes; `Pedal::ALL` lists the effects that exist.
+pub const KINDS: usize = 26;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -40,6 +43,8 @@ pub enum Pedal {
     Cab = 20,
     /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
     Crush = 21,
+    /// The bass overdrive with dry lows (ADR 0072).
+    Overdrive = 25,
     /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
     Di = 22,
     // 23 is the multiband compressor's (ADR 0056), in its own branch; until it lands, `ALL` holds
@@ -49,7 +54,8 @@ pub enum Pedal {
 }
 
 impl Pedal {
-    pub const ALL: [Pedal; KINDS] = [
+    /// Every effect that's in the number space, in order of number.
+    pub const ALL: &'static [Pedal] = &[
         Pedal::Comp,
         Pedal::Oct,
         Pedal::Drive,
@@ -78,10 +84,11 @@ impl Pedal {
         // Reserved for the multiband compressor (23): the Tuner's empty slot until it's built.
         Pedal::Tuner,
         Pedal::Pitch,
+        Pedal::Overdrive,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
-        Self::ALL.get(i as usize).copied()
+        Self::ALL.iter().copied().find(|&p| p as u8 == i)
     }
 }
 
@@ -286,6 +293,10 @@ mod tests {
         let crush: Order = [Crush, Cab, Nam, Freeze, Merge, Split, Wah];
         assert_eq!(unpack(pack(&crush.into())).order, crush);
         assert_eq!(Pedal::from_index(21), Some(Crush));
+        assert_eq!(Pedal::from_index(25), Some(Overdrive));
+        let od: Order = [Overdrive, Comp, Merge, Split, Crush, Eq, Drive];
+        assert_eq!(unpack(pack(&od.into())).order, od);
+        assert_eq!(from_indices(&to_indices(&od.into())).map(|l| l.order), Some(od));
         let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
         assert_eq!(unpack(pack(&di.into())).order, di);
         assert_eq!(Pedal::from_index(22), Some(Di));

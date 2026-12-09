@@ -8,6 +8,7 @@ use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
 pub use crate::effects::*;
+use crate::bass_overdrive::{BassOverdrive, BassOverdriveSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Trail};
 pub use crate::pitch_shift::PitchSettings;
 use crate::pitch_shift::PitchShifter;
@@ -154,6 +155,7 @@ pub struct Settings {
     pub freeze: FreezeSettings,
     pub bitcrusher: BitcrusherSettings,
     pub pitch: PitchSettings,
+    pub overdrive: BassOverdriveSettings,
     pub di: DiSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
@@ -211,6 +213,7 @@ impl Default for Settings {
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
             pitch: PitchSettings::default(),
+            overdrive: BassOverdriveSettings { on: false, drive: 0.5, tone: 0.6, lows: 1.0, level_db: 0.0, thin: false },
             di: DiSettings { on: false, blend: 0.0, drive: 0.5, valve: false, low_cut_hz: 120.0, grunt_db: 0.0, mid_db: 0.0, mid_high: false, attack_db: 0.0, presence_db: 0.0, level_db: 0.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
@@ -1420,6 +1423,7 @@ pub struct Board {
     freeze: Freeze,
     bitcrusher: Bitcrusher,
     pitch: PitchShifter,
+    overdrive: BassOverdrive,
     di: DiPreamp,
     splitter: Splitter,
     merger: Merger,
@@ -1476,6 +1480,7 @@ impl Board {
             freeze: Freeze::new(sample_rate),
             bitcrusher: Bitcrusher::new(sample_rate),
             pitch: PitchShifter::new(sample_rate),
+            overdrive: BassOverdrive::new(sample_rate),
             di: DiPreamp::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
@@ -1513,6 +1518,7 @@ impl Board {
         self.freeze.reset();
         self.bitcrusher.reset();
         self.pitch.reset();
+        self.overdrive.reset();
         self.di.reset();
         self.splitter.reset();
         self.nam.reset();
@@ -1579,12 +1585,14 @@ impl Board {
     pub fn set_block(&mut self, s: &Settings) {
         // Which pedals are fully off before this block's settings, so one that comes back on
         // starts from silence instead of replaying the buffer it stopped with.
-        let was_off: [bool; crate::chain::KINDS] = std::array::from_fn(|i| self.pedal_off(Pedal::ALL[i]));
+        // Indexed by the pedal's number; a number no effect has counts as off and is skipped.
+        let was_off: [bool; crate::chain::KINDS] = std::array::from_fn(|i| Pedal::from_index(i as u8).map_or(true, |p| self.pedal_off(p)));
         self.set_settings(s);
         for (i, &off) in was_off.iter().enumerate() {
-            let pedal = Pedal::ALL[i];
-            if off && !self.pedal_off(pedal) {
-                self.reset_pedal(pedal);
+            if let Some(pedal) = Pedal::from_index(i as u8) {
+                if off && !self.pedal_off(pedal) {
+                    self.reset_pedal(pedal);
+                }
             }
         }
     }
@@ -1613,6 +1621,7 @@ impl Board {
             Pedal::Wah => self.wah.reset(),
             Pedal::Crush => self.bitcrusher.reset(),
             Pedal::Pitch => self.pitch.reset(),
+            Pedal::Overdrive => self.overdrive.reset(),
             Pedal::Di => self.di.reset(),
             Pedal::Nam => self.nam.reset(),
             Pedal::Cab => self.cab.reset(),
@@ -1643,6 +1652,7 @@ impl Board {
         self.freeze.set(&s.freeze);
         self.bitcrusher.set(&s.bitcrusher);
         self.pitch.set(&s.pitch);
+        self.overdrive.set(&s.overdrive);
         self.di.set(&s.di);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
@@ -1699,6 +1709,7 @@ impl Board {
             // While on, it's a delay of one period whatever the note, so it's never skipped
             // with the latency reported (ADR 0057): see `latency`.
             Pedal::Pitch => self.pitch.off(),
+            Pedal::Overdrive => self.overdrive.fade.off(),
             Pedal::Di => self.di.fade.off(),
             Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
             Pedal::Cab => self.cab.fade.off(),
@@ -1747,6 +1758,7 @@ impl Board {
             Pedal::Freeze => self.freeze.process(frame, n),
             Pedal::Crush => self.bitcrusher.process(frame, n),
             Pedal::Pitch => self.pitch.process(frame, n),
+            Pedal::Overdrive => self.overdrive.process(frame, n),
             Pedal::Di => self.di.process(frame, n),
             // These run a chunk at a time, in `run_chunk`.
             Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
@@ -1983,6 +1995,7 @@ mod tests {
         s.chorus.on = true;
         s.delay.on = true;
         s.eq.on = true;
+        s.overdrive.on = true;
         s
     }
 

@@ -36,6 +36,8 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// The bass overdrive (ADR 0072): a stompbox with dry lows, beside the amp drive and the fuzz.
+pub mod bass_overdrive;
 // Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
 #[cfg(test)]
 mod oversampling_research;
@@ -59,8 +61,6 @@ mod host_tests;
 mod platforms_research;
 // Expression pedal mapping (ADR 0060): the source, the calibration and the target table.
 pub mod expression;
-#[cfg(test)]
-mod overdrive_research;
 // CPU benchmarks for ADR 0058: test-only, never in the plugin.
 #[cfg(test)]
 mod cpu_research;
@@ -81,6 +81,7 @@ pub mod midi;
 #[cfg(test)]
 mod gain_staging_research;
 
+use bass_overdrive::BassOverdriveSettings;
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
@@ -991,6 +992,23 @@ pub struct DiParams {
 }
 
 #[derive(Params)]
+pub struct BassOverdriveParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "tone"]
+    pub tone: FloatParam,
+    #[id = "lows"]
+    pub lows: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+    /// The Thin voice (ADR 0072). A new id, beside the others, so saved sessions load.
+    #[id = "thin"]
+    pub thin: BoolParam,
+}
+
+#[derive(Params)]
 pub struct BitcrusherParams {
     #[id = "on"]
     pub on: BoolParam,
@@ -1115,6 +1133,8 @@ pub struct BassPedalboardParams {
     pub bitcrusher: BitcrusherParams,
     #[nested(id_prefix = "pitch", group = "Pitch shifter")]
     pub pitch: PitchParams,
+    #[nested(id_prefix = "bod", group = "Bass overdrive")]
+    pub overdrive: BassOverdriveParams,
     #[nested(id_prefix = "di", group = "DI Preamp")]
     pub di: DiParams,
     #[nested(id_prefix = "split", group = "Split")]
@@ -1482,6 +1502,14 @@ impl Default for BassPedalboardParams {
                 mix: percent("Pitch shifter mix", d.pitch.mix),
                 level: db_param("Pitch shifter level", d.pitch.level_db, -24.0, 12.0),
             },
+            overdrive: BassOverdriveParams {
+                on: BoolParam::new("Bass overdrive", d.overdrive.on),
+                drive: percent("Bass overdrive drive", d.overdrive.drive),
+                tone: percent("Bass overdrive tone", d.overdrive.tone),
+                lows: percent("Bass overdrive lows", d.overdrive.lows),
+                level: db_param("Bass overdrive level", d.overdrive.level_db, -18.0, 12.0),
+                thin: BoolParam::new("Bass overdrive thin", d.overdrive.thin),
+            },
             di: DiParams {
                 on: BoolParam::new("DI preamp", d.di.on),
                 blend: percent("DI clean blend", d.di.blend),
@@ -1572,6 +1600,7 @@ impl BassPedalboardParams {
             P::Freeze => &self.freeze.on,
             P::Crush => &self.bitcrusher.on,
             P::Pitch => &self.pitch.on,
+            P::Overdrive => &self.overdrive.on,
             P::Di => &self.di.on,
             P::Split => &self.split.on,
             P::Merge => &self.merge.on,
@@ -1752,6 +1781,14 @@ impl BassPedalboardParams {
                 semitones: self.pitch.semitones.value(),
                 mix: self.pitch.mix.value(),
                 level_db: self.pitch.level.value(),
+            },
+            overdrive: BassOverdriveSettings {
+                on: self.overdrive.on.value(),
+                drive: self.overdrive.drive.value(),
+                tone: self.overdrive.tone.value(),
+                lows: self.overdrive.lows.value(),
+                level_db: self.overdrive.level.value(),
+                thin: self.overdrive.thin.value(),
             },
             di: DiSettings {
                 on: self.di.on.value(),
