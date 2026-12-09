@@ -1730,17 +1730,57 @@ fn io_column(
         meters_top = button.bottom() + 14.0;
     }
 
-    // The listening tools, each a switch, stacked under auto gain (ADR 0064, ADR 0065).
+    // The listening tools (ADR 0064, ADR 0065) fold into one TOOLS button under auto gain: they're
+    // set once for the room or the headphones, not played. The button lights, with how many are
+    // on, whenever one is, so a tool that changes the sound is never out of sight.
     let mut cursor = meters_top - 10.0;
-    for (param, label, hover) in toggles {
+    if !toggles.is_empty() {
+        let lit = toggles.iter().filter(|(param, _, _)| param.value()).count();
         let button = Rect::from_min_size(Pos2::new(rect.left() + 8.0, cursor), Vec2::new(rect.width() - 16.0, 18.0));
-        let on = param.value();
-        let text = egui::RichText::new(*label).size(9.0).color(if on { Color32::BLACK } else { LABEL });
-        let fill = if on { LEVEL } else { Color32::from_gray(40) };
-        // Outlined, so an off switch still reads as a button on the column, and on one line.
-        if ui.put(button, egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0, GRID)).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(*hover).clicked() {
-            set(setter, *param, !on);
+        let id = ui.scope_id().with("output-tools");
+        let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+        let text = if lit == 0 { "TOOLS".to_owned() } else { format!("TOOLS {lit}") };
+        let text = egui::RichText::new(text).size(9.0).color(if lit > 0 { Color32::BLACK } else { LABEL });
+        let fill = if lit > 0 { LEVEL } else { Color32::from_gray(40) };
+        let names: Vec<&str> = toggles.iter().filter(|(param, _, _)| param.value()).map(|(_, label, _)| *label).collect();
+        let hover = if names.is_empty() {
+            "Listening tools: rumble filter, mono lows, small speaker and headphones. All off".to_owned()
+        } else {
+            format!("Listening tools on: {}", names.join(", "))
+        };
+        let response = ui.put(button, egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0, GRID)).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(hover);
+        if response.clicked() {
+            open = !open;
         }
+        if open {
+            // The menu opens to the left of the column, over the board.
+            let area = egui::Area::new(id.with("menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(rect.left() - 6.0, button.top()))
+                .pivot(Align2::RIGHT_TOP)
+                .constrain_to(ui.ctx().content_rect().shrink(6.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).fill(Color32::from_rgb(30, 32, 38)).stroke(Stroke::new(1.0, GRID)).show(ui, |ui| {
+                        ui.set_width(260.0);
+                        ui.label(egui::RichText::new("LISTENING TOOLS").size(11.0).color(LABEL));
+                        ui.add_space(2.0);
+                        for (param, label, hover) in toggles {
+                            let mut on = param.value();
+                            if ui.checkbox(&mut on, egui::RichText::new(*label).size(11.0).color(TEXT)).changed() {
+                                set(setter, *param, on);
+                            }
+                            ui.label(egui::RichText::new(*hover).size(10.0).color(DIM));
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            let outside = ui.input(|i| i.pointer.any_click())
+                && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos) && !button.contains(pos));
+            if outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(id, open));
         cursor = button.bottom() + 4.0;
     }
     meters_top = cursor + 10.0;
