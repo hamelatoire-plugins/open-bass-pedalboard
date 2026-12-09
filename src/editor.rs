@@ -6,6 +6,8 @@ use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
 use crate::preset_menu::BoardPresets;
+use crate::ab::Slot;
+use crate::scenes::{Bank, Snapshot, SCENES};
 use crate::pedals::{
     comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
@@ -100,7 +102,15 @@ pub fn create(
         editor_state,
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
-        PedalboardEditor { presets: BoardPresets::new(params.user_preset.clone()), params, shared, gui: None, meters: Meters::default(), files },
+        PedalboardEditor {
+            presets: BoardPresets::new(params.user_preset.clone()),
+            params,
+            shared,
+            gui: None,
+            meters: Meters::default(),
+            files,
+            scenes: SceneBar::default(),
+        },
     )
 }
 
@@ -248,6 +258,26 @@ pub struct PedalboardEditor {
     /// The header's preset menu (ADR 0020).
     presets: BoardPresets,
     files: Files,
+    /// The scene bar under the header (ADR 0061).
+    scenes: SceneBar,
+}
+
+/// The scene bar's state: the bank as the session holds it, the scene the player last chose,
+/// and the scene number the host last had, so a host change is recalled once.
+#[derive(Default)]
+struct SceneBar {
+    bank: Bank,
+    selected: Option<usize>,
+    seen: i32,
+}
+
+impl SceneBar {
+    /// Saves the bank into the session's text, so it's saved with the session.
+    fn persist(&self, params: &BassPedalboardParams) {
+        if let Ok(mut text) = params.scenes.write() {
+            *text = self.bank.to_json();
+        }
+    }
 }
 
 impl NiceEguiApp for PedalboardEditor {
@@ -263,6 +293,8 @@ impl NiceEguiApp for PedalboardEditor {
         ctx.set_global_style(style);
         self.gui = Some(gui);
         self.presets.refresh();
+        let text = self.params.scenes.read().map(|t| t.clone()).unwrap_or_default();
+        self.scenes = SceneBar { bank: Bank::from_json(&text), selected: None, seen: self.params.scene.value() };
         Ok(())
     }
 
@@ -277,11 +309,21 @@ impl NiceEguiApp for PedalboardEditor {
         let setter = &gui.param_setter();
         let (params, shared) = (&*self.params, &*self.shared);
         let presets = &mut self.presets;
+        let scenes = &mut self.scenes;
         let files = &self.files;
         files.poll();
         self.meters.update(shared);
         let meters = &self.meters;
         ui.ctx().request_repaint();
+
+        // A scene the host set (automation, or a recorded scene number) is recalled once.
+        let wanted = params.scene.value();
+        if wanted != scenes.seen {
+            scenes.seen = wanted;
+            if wanted > 0 {
+                recall_scene(scenes, setter, params, wanted as usize - 1);
+            }
+        }
 
         ResizableWindow::new("resize").min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height)).show(ui, |ui| {
             let full = ui.available_rect_before_wrap().shrink(12.0);
@@ -292,7 +334,10 @@ impl NiceEguiApp for PedalboardEditor {
             let menu = Rect::from_min_size(header.min + Vec2::new(PRESET_MENU_X, 0.0), Vec2::new(PRESET_MENU_WIDTH, header.height()));
             let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(egui::Layout::left_to_right(egui::Align::Center)));
             presets.ui(&mut menu_ui, gui, params);
-            let board = Rect::from_min_max(Pos2::new(full.left(), header.bottom() + 8.0), full.max);
+            // The scene bar sits under the header, and the board under it.
+            let bar = Rect::from_min_size(Pos2::new(full.left(), header.bottom() + 4.0), Vec2::new(full.width(), SCENE_BAR_H));
+            scene_bar(ui, setter, bar, params, shared, scenes);
+            let board = Rect::from_min_max(Pos2::new(full.left(), bar.bottom() + 6.0), full.max);
             pedalboard(ui, setter, board, params, shared, meters, files);
         });
     }
@@ -350,6 +395,89 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
             p.widths.reset();
         }
     }
+}
+
+/// The scene bar's height under the header (ADR 0061, ADR 0066).
+const SCENE_BAR_H: f32 = 26.0;
+
+/// Recalls scene `n` (0 to 7) if it's filled, and selects it. An empty scene is only selected,
+/// so Save can store the board into it.
+fn recall_scene(bar: &mut SceneBar, setter: &ParamSetter, params: &BassPedalboardParams, n: usize) {
+    bar.selected = Some(n);
+    if let Some(state) = bar.bank.scenes[n].clone() {
+        state.recall(params, setter);
+    }
+}
+
+/// The scene bar: eight scene buttons and Save (ADR 0061), then the A/B switch and the copy
+/// and the loudness match (ADR 0066). Switching uses the board's own fades (`scenes.rs`, `ab.rs`).
+fn scene_bar(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &BassPedalboardParams, shared: &Shared, bar: &mut SceneBar) {
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let weak = row.visuals().weak_text_color();
+    row.label(egui::RichText::new("SCENES").size(10.0).color(LABEL));
+    let current = Snapshot::capture(params);
+    for n in 0..SCENES {
+        let stored = bar.bank.scenes[n].as_ref();
+        let edited = bar.selected == Some(n) && stored.is_some_and(|s| *s != current);
+        let label = format!("{}{}", n + 1, if edited { " •" } else { "" });
+        let hover = match stored {
+            Some(_) => format!("Recall scene {}. A dot means the board has changed since it was saved", n + 1),
+            None => format!("Scene {} is empty: select it, then Save to store the board here", n + 1),
+        };
+        let button = egui::Button::new(egui::RichText::new(label).size(11.0)).selected(bar.selected == Some(n)).min_size(Vec2::new(30.0, 20.0));
+        if row.add(button).on_hover_text(hover).clicked() {
+            // The host's scene number follows the button, and isn't recalled a second time.
+            bar.seen = (n + 1) as i32;
+            set(setter, &params.scene, (n + 1) as i32);
+            recall_scene(bar, setter, params, n);
+        }
+    }
+    let save = bar.selected.map_or("Select a scene first".to_owned(), |n| format!("Save the board into scene {}, replacing it", n + 1));
+    if row.add_enabled(bar.selected.is_some(), egui::Button::new("Save").min_size(Vec2::new(0.0, 20.0))).on_hover_text(save).clicked() {
+        if let Some(n) = bar.selected {
+            bar.bank.scenes[n] = Some(current.clone());
+            bar.persist(params);
+        }
+    }
+
+    row.add_space(10.0);
+    let mut compare = shared.compare.lock().unwrap_or_else(|e| e.into_inner());
+    let level = shared.level_db.load(Ordering::Relaxed);
+    compare.note_level(level);
+    for slot in [Slot::A, Slot::B] {
+        let name = if slot == Slot::A { "A" } else { "B" };
+        let hover = if compare.is_filled(slot) {
+            format!("Switch to state {name}, matched to the level of the state you leave")
+        } else {
+            format!("State {name} is empty: pressing it copies the board into it and keeps playing")
+        };
+        let button = egui::Button::new(egui::RichText::new(name).size(11.0)).selected(compare.active() == slot).min_size(Vec2::new(26.0, 20.0));
+        if row.add(button).on_hover_text(hover).clicked() {
+            if let Some(state) = compare.switch(slot, current.clone(), level) {
+                state.recall(params, setter);
+            }
+        }
+    }
+    let other = compare.active().other();
+    let other_name = if other == Slot::A { "A" } else { "B" };
+    if row.add(egui::Button::new(format!("Copy to {other_name}")).min_size(Vec2::new(0.0, 20.0)))
+        .on_hover_text(format!("Copy the board into state {other_name}, replacing it"))
+        .clicked()
+    {
+        compare.copy_to_other(current.clone(), level);
+    }
+    let readout = if !compare.is_filled(other) {
+        String::new()
+    } else if !compare.matched() {
+        "level not matched yet".to_owned()
+    } else if compare.trim_db().abs() < 0.5 {
+        "matched".to_owned()
+    } else {
+        format!("{:+.1} dB", compare.trim_db())
+    };
+    row.label(egui::RichText::new(readout).size(10.0).color(weak))
+        .on_hover_text("The output trim that matches the two states' loudness (ADR 0066), or that the other state hasn't been heard yet");
+    shared.match_db.store(compare.trim_db(), Ordering::Relaxed);
 }
 
 /// What a pedal looks like and what it says on hover.

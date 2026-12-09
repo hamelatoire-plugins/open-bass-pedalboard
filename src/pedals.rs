@@ -1331,6 +1331,13 @@ pub struct Readout {
     pub phaser_phase: f32,
     pub flanger_phase: f32,
     pub tremolo_phase: f32,
+    /// The output's level before the A/B trim, in dB: a 400 ms average of the audible output (ADR 0066).
+    pub level_db: f32,
+}
+
+/// A power ratio in dB, as a mean-square level.
+fn db_to_power(db: f32) -> f32 {
+    10f32.powf(db / 10.0)
 }
 
 /// What the board runs: the order and paths, and whether the Split is on (ADR 0019). A change
@@ -1382,10 +1389,28 @@ pub struct Board {
     /// fades back in, so moving a pedal doesn't click. 1 otherwise.
     swap_gain: f32,
     swap_step: f32,
+    /// The level the A/B match trims the output to, in dB (ADR 0066), set by the editor. 0 is no trim.
+    match_db: f32,
+    /// The trim as applied: it follows `match_db` over about `MATCH_MS`, so a switch doesn't step.
+    match_gain: f32,
+    match_coef: f32,
+    /// The output's level before the trim: a 400 ms average, taken only while the output is
+    /// audible (its fast envelope is above `LEVEL_GATE_DB`), and not during a swap's fade.
+    level_power: f32,
+    level_envelope: f32,
+    level_coef: f32,
+    envelope_coef: f32,
 }
 
 /// How long the output takes to fade out, and back in, when the board changes.
 pub const SWAP_FADE_MS: f32 = 5.0;
+/// How long the A/B match's trim takes to reach a new level (ADR 0066).
+pub const MATCH_MS: f32 = 250.0;
+/// The window the output level is averaged over, in ms, and the level below which it isn't.
+const LEVEL_MS: f32 = 400.0;
+const LEVEL_GATE_DB: f32 = -40.0;
+/// The trim the editor may ask for, in dB either way.
+pub const MATCH_LIMIT_DB: f32 = 24.0;
 
 impl Board {
     pub fn new(sample_rate: f32) -> Self {
@@ -1429,6 +1454,13 @@ impl Board {
             next: setup,
             swap_gain: 1.0,
             swap_step: 1.0 / (SWAP_FADE_MS * 0.001 * sample_rate),
+            match_db: 0.0,
+            match_gain: 1.0,
+            match_coef: 1.0 - (-1.0 / (MATCH_MS * 0.001 * sample_rate)).exp(),
+            level_power: 0.0,
+            level_envelope: 0.0,
+            level_coef: 1.0 - (-1.0 / (LEVEL_MS * 0.001 * sample_rate)).exp(),
+            envelope_coef: 1.0 - (-1.0 / (0.05 * sample_rate)).exp(),
         };
         board.set_block(&Settings::default());
         board
@@ -1812,9 +1844,29 @@ impl Board {
             }
             let auto = self.auto.listen_out(&frame[..n]);
             let gain = self.output * self.swap_gain * auto;
+            let mut power = 0.0;
             for x in &mut frame[..n] {
                 *x = flush(*x * gain);
+                power += *x * *x;
             }
+            // The level before the A/B trim, so the trim never feeds back into the measure (ADR 0066).
+            let power = power / n.max(1) as f32;
+            self.level_envelope += (power - self.level_envelope) * self.envelope_coef;
+            if self.swap_gain >= 1.0 && self.level_envelope > db_to_power(LEVEL_GATE_DB) {
+                self.level_power += (power - self.level_power) * self.level_coef;
+            }
+            self.match_gain += (db_to_gain(self.match_db) - self.match_gain) * self.match_coef;
+            for x in &mut frame[..n] {
+                *x *= self.match_gain;
+            }
+        }
+    }
+
+    /// Sets the level the output is trimmed to, in dB, for the A/B match (ADR 0066). It's
+    /// reached over `MATCH_MS`, so a change of state doesn't step the level.
+    pub fn set_match_db(&mut self, db: f32) {
+        if db.is_finite() {
+            self.match_db = db.clamp(-MATCH_LIMIT_DB, MATCH_LIMIT_DB);
         }
     }
 
@@ -1842,6 +1894,7 @@ impl Board {
             phaser_phase: self.phaser.phase(),
             flanger_phase: self.flanger.phase(),
             tremolo_phase: self.tremolo.phase(),
+            level_db: 10.0 * self.level_power.max(1e-12).log10(),
         }
     }
 }

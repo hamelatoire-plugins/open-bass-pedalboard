@@ -53,8 +53,6 @@ mod multiband_research;
 mod headphone_research;
 #[cfg(test)]
 mod listening_research;
-#[cfg(test)]
-mod ab_research;
 // Host compatibility research (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
 mod hosts_research;
@@ -76,8 +74,8 @@ mod cpu_research;
 #[cfg(test)]
 mod accessibility_research;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
-#[cfg(test)]
-pub mod scenes_research;
+pub mod scenes;
+pub mod ab;
 #[cfg(test)]
 mod chain_order_research;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
@@ -129,6 +127,12 @@ pub struct Shared {
     pub gate_level_db: AtomicF32,
     pub freeze_holding: AtomicBool,
     pub auto_gain_db: AtomicF32,
+    /// The output level before the A/B trim, in dB, at the end of the last block (ADR 0066).
+    pub level_db: AtomicF32,
+    /// The A/B match's trim the editor asks for, in dB (ADR 0066).
+    pub match_db: AtomicF32,
+    /// The A/B states, held here so they survive closing the window. Only the editor locks it.
+    pub compare: Mutex<ab::Compare>,
 }
 
 impl Default for Shared {
@@ -147,6 +151,9 @@ impl Default for Shared {
             gate_level_db: AtomicF32::new(FLOOR_DB),
             freeze_holding: AtomicBool::new(false),
             auto_gain_db: AtomicF32::new(0.0),
+            level_db: AtomicF32::new(FLOOR_DB),
+            match_db: AtomicF32::new(0.0),
+            compare: Mutex::new(ab::Compare::default()),
         }
     }
 }
@@ -961,6 +968,14 @@ pub struct BassPedalboardParams {
     pub nam_path: Arc<Mutex<String>>,
     #[persist = "ir-path"]
     pub ir_path: Arc<Mutex<String>>,
+    /// The eight scenes, as JSON, saved with the session (ADR 0061). Read and written by the
+    /// editor only; the audio thread never reads it.
+    #[persist = "scenes"]
+    pub scenes: Arc<RwLock<String>>,
+    /// The scene the host or the header last recalled, 1 to 8, or 0 for none (ADR 0061). A
+    /// change recalls that scene while the editor is open; the audio thread doesn't read it.
+    #[id = "scene"]
+    pub scene: IntParam,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -1109,6 +1124,8 @@ impl Default for BassPedalboardParams {
             user_preset: Arc::new(RwLock::new(String::new())),
             nam_path: Arc::new(Mutex::new(String::new())),
             ir_path: Arc::new(Mutex::new(String::new())),
+            scenes: Arc::new(RwLock::new(String::new())),
+            scene: IntParam::new("Scene", 0, IntRange::Linear { min: 0, max: 8 }),
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             auto_gain: BoolParam::new("Auto gain", d.auto_gain),
@@ -1746,6 +1763,7 @@ impl Plugin for OpenBassPedalboard {
         board.set_tempo(context.transport().tempo);
         board.set_block(&self.params.settings());
         board.set_order(&self.params.order.layout());
+        board.set_match_db(shared.match_db.load(Ordering::Relaxed));
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
@@ -1793,6 +1811,7 @@ impl Plugin for OpenBassPedalboard {
         shared.gate_level_db.store(readout.gate_level_db, Ordering::Relaxed);
         shared.freeze_holding.store(readout.freeze_holding, Ordering::Relaxed);
         shared.auto_gain_db.store(readout.auto_gain_db, Ordering::Relaxed);
+        shared.level_db.store(readout.level_db, Ordering::Relaxed);
         ProcessStatus::Normal
     }
 }
