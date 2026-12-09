@@ -196,6 +196,8 @@ mod tests {
             Pedal::Nam => "nam_on",
             Pedal::Cab => "cab_on",
             Pedal::Crush => "crush_on",
+            Pedal::Di => "di_on",
+            Pedal::Pitch => "pitch_on",
             Pedal::Tuner | Pedal::Split | Pedal::Merge => return None,
         })
     }
