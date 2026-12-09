@@ -1,7 +1,7 @@
 //! The window: the seven pedals as stompboxes on a board, wired by a cable from the input
 //! jack to the output jack in signal order, each with a live display of what it does.
 
-use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind, CATEGORIES, SLOTS};
+use crate::chain::{category_of, moved, paths_of, toggled, with, Layout, Order, Pedal as Kind, CATEGORIES, SLOTS};
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
@@ -982,11 +982,23 @@ fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: 
         }
         // The name strip, short of the light.
         let strip = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 30.0, rect.top() + 34.0));
+        let hover = match category_of(order[slot]) {
+            Some(category) => format!("{}, {}. Click to choose another effect for this slot. Drag to move this pedal along the chain", pedal_name(order[slot]), category.to_lowercase()),
+            None => "Click to choose an effect for this slot".to_owned(),
+        };
         let response = ui
             .interact(strip, ui.scope_id().with(("strip", slot)), Sense::click_and_drag())
-            .on_hover_text("Click to choose another effect for this slot. Drag to move this pedal along the chain")
+            .on_hover_text(hover)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.clicked() {
+        // An empty slot has nothing else on it, so all of it opens the list.
+        let body_clicked = order[slot] == Kind::Tuner && {
+            let body = Rect::from_min_max(Pos2::new(rect.left(), strip.bottom()), rect.max);
+            ui.interact(body, ui.scope_id().with(("empty", slot)), Sense::click())
+                .on_hover_text("Click to choose an effect for this slot")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        };
+        if response.clicked() || body_clicked {
             let picker = ui.scope_id().with("picker");
             let open: Option<usize> = ui.data(|d| d.get_temp(picker));
             ui.data_mut(|d| d.insert_temp(picker, if open == Some(slot) { usize::MAX } else { slot }));
@@ -1036,52 +1048,47 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
     let order = &layout.order;
     let picker = ui.scope_id().with("picker");
     let Some(slot) = ui.data(|d| d.get_temp::<usize>(picker)).filter(|&s| s < SLOTS && on_page(&slots[s])) else {
+        ui.data_mut(|d| d.remove::<usize>(picker.with("focused")));
         return;
     };
     let anchor = slots[slot].left_top() + Vec2::new(8.0, 34.0);
+    // Focus goes to the effect in the slot on the frame the list opens, so the arrow keys, Space
+    // and Enter work from the start (ADR 0068).
+    let focused_once = picker.with("focused");
+    let focus_now = ui.data(|d| d.get_temp::<usize>(focused_once)) != Some(slot);
+    ui.data_mut(|d| d.insert_temp(focused_once, slot));
     let mut chosen = None;
-    let area = egui::Area::new(picker.with("area")).order(egui::Order::Foreground).fixed_pos(anchor).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).fill(Color32::from_rgb(30, 32, 38)).show(ui, |ui| {
-            ui.set_min_width(190.0);
-            ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).size(10.0).color(DIM));
+    let area = egui::Area::new(picker.with("area")).order(egui::Order::Foreground).fixed_pos(anchor).constrain(true).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).fill(Color32::from_rgb(30, 32, 38)).stroke(Stroke::new(1.0, GRID)).show(ui, |ui| {
+            let heading = match order[slot] {
+                Kind::Tuner => format!("SLOT {}: CHOOSE AN EFFECT", slot + 1),
+                kind => format!("SLOT {}: {}", slot + 1, pedal_name(kind)),
+            };
+            ui.label(egui::RichText::new(heading).size(11.0).color(LABEL));
+            ui.add_space(2.0);
             // By category, in two columns so the list fits the minimum window; the tuner is built
             // into the input (ADR 0026), so it's in none.
-            let half = CATEGORIES.len().div_ceil(2);
             ui.horizontal_top(|ui| {
-            for column in CATEGORIES.chunks(half) {
-            ui.vertical(|ui| {
-            for (i, &(category, kinds)) in column.iter().enumerate() {
-            if i > 0 {
-                ui.add_space(4.0);
-            }
-            ui.label(egui::RichText::new(category).size(9.0).color(DIM));
-            for &kind in kinds {
-                let place = order.iter().position(|&k| k == kind);
-                let current = place == Some(slot);
-                ui.horizontal(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.0, pedal_color(kind));
-                    let mut text = egui::RichText::new(pedal_name(kind)).size(12.0);
-                    if current {
-                        text = text.strong().color(TEXT);
-                    }
-                    let response = ui.add(egui::Button::selectable(current, text).min_size(Vec2::new(120.0, 18.0)));
-                    if let Some(other) = place.filter(|&o| o != slot) {
-                        ui.label(egui::RichText::new(format!("in {}", other + 1)).size(10.0).color(DIM));
-                    }
-                    let response = response.on_hover_text(match place {
-                        Some(o) if o == slot => "In this slot now".to_owned(),
-                        Some(o) => format!("On the board in slot {}: picking it swaps the two", o + 1),
-                        None => "Not on the board: picking it replaces this slot's effect".to_owned(),
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for column in picker_columns() {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (i, &(category, kinds)) in column.iter().enumerate() {
+                            ui.add_space(if i > 0 { 8.0 } else { 4.0 });
+                            category_heading(ui, category);
+                            for &kind in kinds {
+                                let place = order.iter().position(|&k| k == kind);
+                                let response = picker_row(ui, kind, place, slot);
+                                if focus_now && place == Some(slot) {
+                                    response.request_focus();
+                                }
+                                if response.clicked() {
+                                    chosen = Some(kind);
+                                }
+                            }
+                        }
                     });
-                    if response.clicked() {
-                        chosen = Some(kind);
-                    }
-                });
-            }
-            }
-            });
-            }
+                }
             });
         });
     });
@@ -1093,6 +1100,74 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
     if chosen.is_some() || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         ui.data_mut(|d| d.insert_temp(picker, usize::MAX));
     }
+}
+
+/// The picker's categories in two columns, split where the effects (not the categories) are
+/// closest to half, so neither column runs much longer than the other.
+fn picker_columns() -> [&'static [(&'static str, &'static [Kind])]; 2] {
+    let total: usize = CATEGORIES.iter().map(|(_, kinds)| kinds.len()).sum();
+    let mut best = (usize::MAX, 1);
+    let mut before = 0;
+    for split in 1..CATEGORIES.len() {
+        before += CATEGORIES[split - 1].1.len();
+        let off = before.abs_diff(total - before);
+        if off < best.0 {
+            best = (off, split);
+        }
+    }
+    let (left, right) = CATEGORIES.split_at(best.1);
+    [left, right]
+}
+
+/// A category's name over a hairline, the width of the column.
+fn category_heading(ui: &mut egui::Ui, category: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(PICKER_ROW_WIDTH, 16.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(rect.left_center() + Vec2::new(2.0, -1.0), Align2::LEFT_CENTER, category, FontId::proportional(10.0), DIM);
+    painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, GRID));
+}
+
+const PICKER_ROW_WIDTH: f32 = 178.0;
+
+/// One effect in the picker: its colour, its name and, when it's elsewhere on the board, the
+/// slot it's in. The whole row is the button, so hover and focus light it from edge to edge.
+fn picker_row(ui: &mut egui::Ui, kind: Kind, place: Option<usize>, slot: usize) -> egui::Response {
+    let current = place == Some(slot);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(PICKER_ROW_WIDTH, 22.0), Sense::click());
+    let color = pedal_color(kind);
+    let painter = ui.painter();
+    if current {
+        painter.rect_filled(rect, 4.0, mix(Color32::from_rgb(30, 32, 38), color, 0.28));
+    } else if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 4.0, Color32::from_gray(52));
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect, 4.0, Stroke::new(1.5, LABEL), StrokeKind::Inside);
+    }
+    painter.circle_filled(rect.left_center() + Vec2::new(10.0, 0.0), 4.5, color);
+    let name = if current || response.hovered() { TEXT } else { LABEL };
+    painter.text(rect.left_center() + Vec2::new(22.0, 0.0), Align2::LEFT_CENTER, pedal_name(kind), FontId::proportional(12.0), name);
+    if current {
+        painter.text(rect.right_center() - Vec2::new(8.0, 0.0), Align2::RIGHT_CENTER, "HERE", FontId::proportional(9.5), TEXT);
+    } else if let Some(other) = place {
+        // A chip with the slot it's in: picking it swaps the two.
+        let label = painter.layout_no_wrap(format!("SLOT {}", other + 1), FontId::proportional(9.5), LABEL);
+        let chip = Rect::from_min_size(rect.right_center() - Vec2::new(label.size().x + 14.0, label.size().y / 2.0 + 2.0), label.size() + Vec2::new(8.0, 4.0));
+        painter.rect_stroke(chip, 3.0, Stroke::new(1.0, GRID), StrokeKind::Inside);
+        painter.galley(chip.min + Vec2::new(4.0, 2.0), label, LABEL);
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(match place {
+        Some(o) if o == slot => "In this slot now".to_owned(),
+        Some(o) => format!("On the board in slot {}: picking it swaps the two", o + 1),
+        None => "Not on the board: picking it replaces this slot's effect".to_owned(),
+    });
+    let state = match place {
+        Some(o) if o == slot => " (in this slot)".to_owned(),
+        Some(o) => format!(" (in slot {})", o + 1),
+        None => String::new(),
+    };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, format!("{}{state}", pedal_name(kind))));
+    response
 }
 
 fn pedal_name(kind: Kind) -> &'static str {
@@ -2289,7 +2364,19 @@ fn empty_slot(ui: &egui::Ui, rect: Rect, number: usize) {
     let name = painter.text(badge + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "EMPTY SLOT", FontId::proportional(13.0), LABEL);
     let tip = Pos2::new(name.right() + 8.0, name.center().y + 2.0);
     painter.add(Path::convex_polygon(vec![tip + Vec2::new(-4.0, -3.0), tip + Vec2::new(4.0, -3.0), tip + Vec2::new(0.0, 2.0)], LABEL, Stroke::NONE));
-    painter.text(rect.center(), Align2::CENTER_CENTER, "Click the name to choose an effect", FontId::proportional(11.0), DIM);
+    // A plus in a dashed ring, and the hint under it: the whole slot opens the list.
+    let hovered = ui.rect_contains_pointer(rect);
+    let ink = if hovered { TEXT } else { LABEL };
+    let centre = rect.center() - Vec2::new(0.0, 12.0);
+    let dashes = 24;
+    for i in (0..dashes).step_by(2) {
+        let a = |k: usize| k as f32 / dashes as f32 * std::f32::consts::TAU;
+        let at = |t: f32| centre + Vec2::angled(t) * 20.0;
+        painter.line_segment([at(a(i)), at(a(i + 1))], Stroke::new(1.5, ink));
+    }
+    painter.line_segment([centre - Vec2::new(8.0, 0.0), centre + Vec2::new(8.0, 0.0)], Stroke::new(2.0, ink));
+    painter.line_segment([centre - Vec2::new(0.0, 8.0), centre + Vec2::new(0.0, 8.0)], Stroke::new(2.0, ink));
+    painter.text(centre + Vec2::new(0.0, 34.0), Align2::CENTER_CENTER, "Click to choose an effect", FontId::proportional(11.0), if hovered { LABEL } else { DIM });
 }
 
 /// The built-in tuner, in the Input column (ADR 0026): the note and how far off it is, the TUNE

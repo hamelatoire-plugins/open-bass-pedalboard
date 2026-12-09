@@ -101,6 +101,11 @@ pub const CATEGORIES: &[(&str, &[Pedal])] = &[
     ("PATHS", &[Pedal::Split, Pedal::Merge]),
 ];
 
+/// The picker category an effect is in; none for the built-in tuner (an empty slot).
+pub fn category_of(pedal: Pedal) -> Option<&'static str> {
+    CATEGORIES.iter().find(|(_, ps)| ps.contains(&pedal)).map(|&(name, _)| name)
+}
+
 /// Which effect is in each slot, first to last.
 pub type Order = [Pedal; SLOTS];
 
@@ -296,6 +301,7 @@ mod tests {
             let n = CATEGORIES.iter().flat_map(|(_, ps)| ps.iter()).filter(|&&q| q == p).count();
             let want = if p == Tuner { 0 } else { 1 };
             assert_eq!(n, want, "{p:?} is in {n} categories");
+            assert_eq!(category_of(p).is_some(), p != Tuner);
         }
     }
 
