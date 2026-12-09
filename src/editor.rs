@@ -10,6 +10,7 @@ use crate::midi::{self, Target};
 use crate::preset_menu::BoardPresets;
 use crate::ab::Slot;
 use crate::scenes::{Bank, Snapshot, SCENES};
+use crate::update_check::{self, Notice, Updates};
 use crate::pedals::{
     comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
@@ -82,6 +83,9 @@ const DI: Color32 = Color32::from_rgb(130, 200, 240);
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
 const PRESET_MENU_WIDTH: f32 = 300.0;
+/// The update menu (ADR 0051) sits just after the preset menu, before the pedal lights.
+const UPDATE_MENU_X: f32 = PRESET_MENU_X + PRESET_MENU_WIDTH + 8.0 + 64.0 + 8.0;
+const UPDATE_MENU_WIDTH: f32 = 110.0;
 
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(1120.0, 700.0);
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 600.0);
@@ -112,6 +116,7 @@ pub fn create(
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
         PedalboardEditor {
             presets: BoardPresets::new(params.user_preset.clone()),
+            updates: Updates::new(),
             params,
             shared,
             gui: None,
@@ -368,6 +373,8 @@ pub struct PedalboardEditor {
     meters: Meters,
     /// The header's preset menu (ADR 0020).
     presets: BoardPresets,
+    /// The header's update menu and the opt-in check (ADR 0051).
+    updates: Updates,
     files: Files,
     /// The scene bar under the header (ADR 0061).
     scenes: SceneBar,
@@ -406,6 +413,8 @@ impl NiceEguiApp for PedalboardEditor {
         self.presets.refresh();
         let text = self.params.scenes.read().map(|t| t.clone()).unwrap_or_default();
         self.scenes = SceneBar { bank: Bank::from_json(&text), selected: None, seen: self.params.scene.value() };
+        // Only does anything if the player has turned the update check on (ADR 0051).
+        self.updates.start();
         Ok(())
     }
 
@@ -421,6 +430,7 @@ impl NiceEguiApp for PedalboardEditor {
         let (params, shared) = (&*self.params, &*self.shared);
         let presets = &mut self.presets;
         let scenes = &mut self.scenes;
+        let updates = &mut self.updates;
         let files = &self.files;
         files.poll();
         self.meters.update(shared);
@@ -459,6 +469,10 @@ impl NiceEguiApp for PedalboardEditor {
             if ui.put(midi_button, egui::Button::new("MIDI")).clicked() {
                 midi.open = !midi.open;
             }
+            // The update menu (ADR 0051) comes after the MIDI button.
+            let update_rect = Rect::from_min_size(header.min + Vec2::new(UPDATE_MENU_X, 0.0), Vec2::new(UPDATE_MENU_WIDTH, header.height()));
+            let mut update_ui = ui.new_child(egui::UiBuilder::new().max_rect(update_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            update_menu(&mut update_ui, updates);
             let board = Rect::from_min_max(Pos2::new(full.left(), bar.bottom() + 6.0), full.max);
             pedalboard(ui, setter, board, params, shared, meters, files);
         });
@@ -466,6 +480,33 @@ impl NiceEguiApp for PedalboardEditor {
             midi_window(ui.ctx(), midi, params, shared, setter);
         }
     }
+}
+
+/// The header's update menu (ADR 0051): the notice when a newer release is out, and the opt-in
+/// setting. The text says exactly what is sent. Nothing is downloaded or installed.
+fn update_menu(ui: &mut egui::Ui, updates: &mut Updates) {
+    let notice: Option<Notice> = updates.visible();
+    let label = if notice.is_some() { "New version" } else { "Updates" };
+    egui::ComboBox::from_id_salt("update-menu").width(UPDATE_MENU_WIDTH).selected_text(label).show_ui(ui, |ui| {
+        if let Some(n) = &notice {
+            ui.label(format!("{} is out.", n.tag));
+            if ui.button("Open release page").clicked() {
+                update_check::open_release_page(&n.url);
+            }
+            if ui.button("Skip this version").clicked() {
+                updates.skip(&n.tag);
+            }
+            if ui.button("Dismiss").clicked() {
+                updates.dismiss();
+            }
+            ui.separator();
+        }
+        let mut on = updates.state.enabled;
+        if ui.checkbox(&mut on, "Check for updates").changed() {
+            updates.set_enabled(on);
+        }
+        ui.label(egui::RichText::new("Off by default. When on, at most once a day, it asks GitHub for the latest release. Sent: your IP address and this plugin's version. Nothing is downloaded or installed.").small());
+    });
 }
 
 fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
