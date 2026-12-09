@@ -41,6 +41,7 @@ fn enable(s: &mut Settings, p: Pedal) {
         Pedal::Freeze => s.freeze.on = true,
         Pedal::Crush => s.bitcrusher.on = true,
         Pedal::Overdrive => s.overdrive.on = true,
+        Pedal::Di => s.di.on = true,
         Pedal::Cab => s.cab.on = true,
         Pedal::Nam => s.nam.on = true,
         Pedal::Split | Pedal::Merge => {}

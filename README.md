@@ -61,6 +61,10 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 - **Bitcrusher:** Bits, Rate, Lows, Mix, Level and an AA 4TH / AA 8TH anti-alias switch. Bit depth and sample rate, with
   the clean lows kept under the crush so the fundamental stays solid. The split is 4th order, and the 8th-order
   anti-alias cuts the alias harder, off by default ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md), [ADR 0048](docs/adr/0048-bitcrusher-for-bass.md)).
+- **DI preamp:** Drive, Blend, Grunt, Mid, Attack, Presence and Level, with a Valve / Tight voicing switch, a 500 / 800 Hz
+  Mid switch and a low cut before the clipper (off, 90, 120 or 160 Hz). Valve is an asymmetric clipper with even harmonics;
+  Tight is symmetric. The Blend control mixes the clean bass back in, and at full Blend the bass passes untouched
+  ([ADR 0055](docs/adr/0055-bass-di-preamp-pedal.md)).
 
 The amp drive and fuzz clippers use anti-aliasing with no added latency
 ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).

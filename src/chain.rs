@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-/// The number space: one past the highest `Pedal` number. Numbers 22 to 24 are left free for
-/// the effects being added beside this one, so the arrays sized by it may have holes.
+///
+/// The number space: one past the highest `Pedal` number. Numbers 23 and 24 are unused, so the
+/// arrays sized by it may have holes; `Pedal::ALL` lists the effects that exist.
 pub const KINDS: usize = 26;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
@@ -44,6 +45,8 @@ pub enum Pedal {
     Crush = 21,
     /// The bass overdrive with dry lows (ADR 0072).
     Overdrive = 25,
+    /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
+    Di = 22,
 }
 
 impl Pedal {
@@ -74,6 +77,7 @@ impl Pedal {
         Pedal::Cab,
         Pedal::Crush,
         Pedal::Overdrive,
+        Pedal::Di,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
@@ -287,6 +291,9 @@ mod tests {
         let od: Order = [Overdrive, Comp, Merge, Split, Crush, Eq, Drive];
         assert_eq!(unpack(pack(&od.into())).order, od);
         assert_eq!(from_indices(&to_indices(&od.into())).map(|l| l.order), Some(od));
+        let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
+        assert_eq!(unpack(pack(&di.into())).order, di);
+        assert_eq!(Pedal::from_index(22), Some(Di));
         let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
         assert_eq!(unpack(pack(&split.into())).order, split);
     }
