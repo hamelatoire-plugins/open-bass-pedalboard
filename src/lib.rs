@@ -59,6 +59,9 @@ mod spillover_research;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
+// Expression pedal mapping research (ADR 0060): test-only, nothing here ships.
+#[cfg(test)]
+mod expression_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
