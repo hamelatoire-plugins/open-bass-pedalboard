@@ -175,6 +175,24 @@ so they stay where they are when one loads. Loading fades the board, so it doesn
 
 <img src="docs/screenshots/preset-menu.png" alt="The header with the preset menu open, listing the presets Dub, Slap and Synth bass, with Save, Delete and Folder beside it">
 
+## MIDI and expression
+
+The plugin now listens to MIDI control changes and program change ([ADR 0059](docs/adr/0059-midi-control.md)).
+Open the **MIDI** window from the header:
+
+- **Footswitch CCs:** Learn a CC for any pedal's footswitch. Each rising edge of the CC (a value of 64 or
+  more) toggles the pedal. A target has one CC, so learning it again moves it.
+- **Program change:** program N loads the Nth user preset in the preset menu (1 is the first). This needs
+  the editor open, since the preset is loaded there.
+- **Expression pedal** ([ADR 0060](docs/adr/0060-expression-pedal-mapping.md)): pick a target (wah position,
+  synth blend, octaver sub, reverb mix or delay feedback), then set the heel, toe, curve and invert. The
+  source is the host's Expression parameter, or a CC you learn to it. Prefer a 14-bit controller: a 7-bit CC
+  steps the wah sweep by about 30 cents, which can be heard on a slow sweep.
+
+The mapping is saved with the session, under `midi-map`. The plugin reads MIDI in VST3, CLAP and the
+standalone (`--midi-input <device>`, with an empty name listing the devices). In VST3 each CC appears as a
+host parameter, so the host's own list grows.
+
 ## Auto gain
 
 **AUTO**, under the Output level, keeps the board as loud as the bass going into it, so switching a drive, the NAM

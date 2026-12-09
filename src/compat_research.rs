@@ -8,7 +8,7 @@ use nice_plug::prelude::*;
 
 /// Every key a session holds outside the parameters, as v0.6.0 saves them. A key renamed or
 /// dropped by a later change fails here before it silently loses a user's board.
-const SESSION_KEYS: [&str; 6] = ["board-page", "ir-path", "nam-path", "order", "user-preset", "widths"];
+const SESSION_KEYS: [&str; 7] = ["board-page", "ir-path", "midi-map", "nam-path", "order", "user-preset", "widths"];
 
 #[test]
 fn the_session_keys_are_pinned() {

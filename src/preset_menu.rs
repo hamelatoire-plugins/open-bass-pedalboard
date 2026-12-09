@@ -160,6 +160,18 @@ impl BoardPresets {
         self.selected_preset().filter(|p| p.matches(params, &KEPT) && board_matches(p, params)).map(|p| p.name.clone())
     }
 
+    /// Loads the preset at `index` in the menu's list, for a MIDI program change (ADR 0059). An
+    /// index past the end does nothing.
+    pub fn load_index(&mut self, index: usize, gui: &GuiContext, params: &BassPedalboardParams) {
+        self.refresh();
+        if let Some(p) = self.presets.get(index).cloned() {
+            p.apply(params, gui, &KEPT);
+            apply_board(&p, params);
+            self.select(&p.name);
+            self.error = None;
+        }
+    }
+
     /// The menu and its buttons, laid out left to right.
     pub fn ui(&mut self, ui: &mut egui::Ui, gui: &GuiContext, params: &BassPedalboardParams) {
         let current = self.current_name(params);
