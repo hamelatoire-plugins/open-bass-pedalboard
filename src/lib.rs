@@ -43,6 +43,8 @@ pub mod cabinet;
 #[cfg(test)]
 mod oversampling_research;
 #[cfg(test)]
+mod compat_research;
+#[cfg(test)]
 mod ab_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
