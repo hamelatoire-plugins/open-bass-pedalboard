@@ -160,6 +160,30 @@ jobs:
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           auval -v aufx Bpdl Hmlt
 
+      # The AUv3 (ADR 0073): the same CLAP as an app extension inside a host app. It needs
+      # Xcode, which the macOS runner has.
+      - name: Build the AUv3
+        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        run: ./au/build-auv3.sh
+
+      # macOS registers an AUv3 from its host app, so register the app's extension before auval.
+      - name: Validate the AUv3
+        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        run: |
+          app=$(ls -d target/bundled/*" AUv3.app")
+          cp -R "$app" /Applications/
+          installed="/Applications/$(basename "$app")"
+          pluginkit -a "$installed"/Contents/PlugIns/*.appex
+          open -g "$installed" && sleep 5 && osascript -e "quit app \"$installed\"" || true
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          for attempt in 1 2 3; do
+            auval -v aufx Bpd3 Hmlt && exit 0
+            echo "auval attempt $attempt failed; waiting for the registration"
+            sleep 10
+          done
+          pluginkit -mv -p com.apple.AudioUnit-UI -p com.apple.AudioUnit
+          exit 1
+
       - uses: actions/upload-artifact@v4
         if: needs.version.outputs.build == 'true'
         with:

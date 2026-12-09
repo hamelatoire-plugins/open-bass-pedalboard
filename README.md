@@ -295,6 +295,8 @@ The builds aren't signed, so macOS blocks them at first. Clear the quarantine fl
 
 The Audio Unit is the CLAP wrapped with [clap-wrapper](https://github.com/free-audio/clap-wrapper), for
 Logic, GarageBand and other hosts that only load Audio Units ([ADR 0008](docs/adr/0008-audio-unit-through-clap-wrapper.md)).
+`OpenBassPedalboard AUv3.app` carries the same plugin as an AUv3 extension: copy it to `/Applications` and open it
+once so macOS registers the extension ([ADR 0073](docs/adr/0073-auv3-through-clap-wrapper.md)).
 
 ### Linux
 
@@ -323,7 +325,8 @@ This writes `target/bundled/OpenBassPedalboard.vst3` and `OpenBassPedalboard.cla
 `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP`, or use the installer.
 
 On macOS, `cargo xtask bundle-universal bass-pedalboard --release` builds the universal bundles. Run
-`./au/build.sh` after it to make the Audio Unit `OpenBassPedalboard.component`.
+`./au/build.sh` after it to make the Audio Unit `OpenBassPedalboard.component`, and `./au/build-auv3.sh` (needs
+Xcode) to make the AUv3 host app `OpenBassPedalboard AUv3.app`.
 
 To build the Linux packages, bundle the plugin, then run `./installer/linux/build.sh`. It builds whichever of
 `dpkg-deb`, `rpmbuild` and `makepkg` is installed, and writes to `target/installer/`. Run `makepkg` as a normal user.

@@ -42,3 +42,42 @@ target_add_auv2_wrapper(
 
     MACOS_EMBEDDED_CLAP_LOCATION "${PLUGIN_CLAP}"
 )
+
+# The AUv3 (ADR 0073): an app extension inside a small host app, for hosts that load only
+# AUv3 and for sandboxed, out-of-process loading. clap-wrapper can only link an appex with the
+# Xcode generator, so au/build-auv3.sh configures this file with -G Xcode and builds the app.
+if (CMAKE_GENERATOR STREQUAL "Xcode")
+    add_executable(bass_pedalboard_auv3)
+    target_add_auv3_wrapper(
+        TARGET bass_pedalboard_auv3
+        OUTPUT_NAME "${PLUGIN_NAME}"
+        # The appex's identifier must be the host app's plus a suffix.
+        BUNDLE_IDENTIFIER "com.hamelatoire.bass-pedalboard-auv3.extension"
+        BUNDLE_VERSION "${PLUGIN_VERSION}"
+
+        # Its own subtype, never the AUv2's: with the same codes the system would pick one of
+        # the two for every saved project, and the sandboxed AUv3 can't reopen a NAM capture
+        # or IR from a saved path. Like the AUv2's codes, never change these.
+        INSTRUMENT_TYPE "aufx"
+        MANUFACTURER_NAME "Hamelatoire"
+        MANUFACTURER_CODE "Hmlt"
+        SUBTYPE_CODE "Bpd3"
+
+        ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/auv3.entitlements"
+        MACOS_EMBEDDED_CLAP_LOCATION "${PLUGIN_CLAP}"
+    )
+
+    # The host app the system registers the extension from. Opening it once registers the AUv3;
+    # it also plays the plugin on its own.
+    add_executable(bass_pedalboard_auv3_app)
+    target_add_auv3_standalone_wrapper(
+        TARGET bass_pedalboard_auv3_app
+        OUTPUT_NAME "${PLUGIN_NAME} AUv3"
+        BUNDLE_IDENTIFIER "com.hamelatoire.bass-pedalboard-auv3"
+        BUNDLE_VERSION "${PLUGIN_VERSION}"
+        AUV3_TARGET bass_pedalboard_auv3
+        AU_TYPE "aufx"
+        AU_SUBTYPE "Bpd3"
+        AU_MANUFACTURER "Hmlt"
+    )
+endif()
