@@ -72,9 +72,8 @@ mod overdrive_research;
 // CPU benchmarks for ADR 0058: test-only, never in the plugin.
 #[cfg(test)]
 mod cpu_research;
-// Test-only prototypes for ADR 0068 (accessibility). Not shipped.
-#[cfg(test)]
-mod accessibility_research;
+// Keyboard control and contrast arithmetic for the editor (ADR 0068).
+pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
 #[cfg(test)]
 pub mod scenes_research;

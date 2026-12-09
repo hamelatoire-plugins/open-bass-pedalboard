@@ -23,6 +23,10 @@ envelope filter, chorus, delay and graphic EQ ([ADR 0018](docs/adr/0018-seventee
   Pedals start off, and with every pedal off the sound passes through bit for bit unchanged
   ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
 - **Knobs:** drag up or down to turn a knob, hold Shift for fine steps, double-click to reset it.
+- **Keyboard:** Tab moves focus across the knobs, sliders and footswitches, which show a ring when focused.
+  The arrow keys turn a focused knob or slider a little, Page Up and Page Down turn it further, and Shift
+  makes the steps finer. Space or Enter switches a focused footswitch ([ADR 0068](docs/adr/0068-accessibility.md)).
+  Screen readers can't read the editor yet.
 - **Displays:** each pedal has a screen that shows what it's doing as you play, such as the compressor's
   curve, the octaver's output wave or the delay's echoes.
 - **Input and Output:** the Input column holds the tuner and the input level. The Output column holds
