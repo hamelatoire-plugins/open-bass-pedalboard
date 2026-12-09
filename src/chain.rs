@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-pub const KINDS: usize = 22;
+pub const KINDS: usize = 25;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -40,6 +40,10 @@ pub enum Pedal {
     Cab = 20,
     /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
     Crush = 21,
+    // 22 and 23 are taken by the DI preamp and the multiband compressor (ADR 0055, ADR 0056) in
+    // their own branches; until those land, the numbers hold the Tuner's empty slot.
+    /// A tracker-guided pitch shifter: octave, fifth and drop tuning (ADR 0057).
+    Pitch = 24,
 }
 
 impl Pedal {
@@ -68,6 +72,11 @@ impl Pedal {
         Pedal::Nam,
         Pedal::Cab,
         Pedal::Crush,
+        // Reserved for the DI preamp (22) and the multiband compressor (23): the Tuner's empty slot
+        // until they're built.
+        Pedal::Tuner,
+        Pedal::Tuner,
+        Pedal::Pitch,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
@@ -276,6 +285,10 @@ mod tests {
         let crush: Order = [Crush, Cab, Nam, Freeze, Merge, Split, Wah];
         assert_eq!(unpack(pack(&crush.into())).order, crush);
         assert_eq!(Pedal::from_index(21), Some(Crush));
+        assert_eq!(Pedal::from_index(24), Some(Pitch));
+        // The shifter's number loads in a saved board, on path A and on path B.
+        assert!(from_indices(&[24u8, 1, 2, 3, 4, 5, 6]).is_some());
+        assert!(from_indices(&[2u8, 24 + 32, 1, 2, 3, 4, 5, 6]).is_some());
         let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
         assert_eq!(unpack(pack(&split.into())).order, split);
     }

@@ -68,6 +68,7 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const PITCH: Color32 = Color32::from_rgb(130, 200, 255);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
@@ -803,6 +804,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Pitch => "PITCH SHIFTER",
     }
 }
 
@@ -830,6 +832,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Pitch => PITCH,
     }
 }
 
@@ -1165,6 +1168,15 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         if footer_switch(ui, display, if alias { "AA 8TH" } else { "AA 4TH" }, p.bitcrusher.on.value(), "The anti-alias before the held samples. 8TH cuts the alias harder, about 40 dB more, and darkens the top above about 2.7 kHz. 4TH is the crusher's own. Click to switch") {
             set(setter, &p.bitcrusher.alias, !alias);
         }
+        }
+        Kind::Pitch => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "PITCH SHIFTER", color: PITCH, on: &p.pitch.on, hover: "Shifts the bass up or down by up to an octave, following the note: +12 an octave up, +7 a fifth, -2 drop tuning" });
+        knobs(ui, setter, r, PITCH, &[
+            Knob::new(&p.pitch.semitones, "SHIFT", "The shift in semitones: +12 an octave up, +7 a fifth, -2 drop tuning", p.pitch.semitones.preview_normalized(0.0)),
+            Knob::new(&p.pitch.mix, "MIX", "The shifted bass against the dry bass", p.pitch.mix.preview_normalized(0.0)),
+            Knob::new(&p.pitch.level, "LEVEL", "The level of the shifted bass", p.pitch.level.preview_normalized(0.0)),
+        ]);
+        pitch_display(ui, display, p);
         }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
@@ -1956,6 +1968,22 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
             set(setter, &p.synth.voice, SynthVoice::from_index(next));
         }
     }
+}
+
+/// The pitch shifter's interval, named for the usual ones (ADR 0057).
+fn pitch_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
+    let (painter, color) = screen(ui, rect, PITCH, p.pitch.on.value());
+    let semis = p.pitch.semitones.value();
+    let name = match semis.round() as i32 {
+        _ if (semis - semis.round()).abs() > 0.05 => format!("{semis:+.1} ST"),
+        12 => "OCTAVE UP".to_string(),
+        -12 => "OCTAVE DOWN".to_string(),
+        7 => "FIFTH UP".to_string(),
+        -2 => "DROP".to_string(),
+        n => format!("{n:+} ST"),
+    };
+    caption(&painter, rect, "INTERVAL");
+    value_text(&painter, rect, name, color);
 }
 
 /// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
