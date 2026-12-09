@@ -33,6 +33,7 @@
     "delay_mod_rate": 0.5,
     "delay_mode": 1.0,
     "delay_on": 1.0,
+    "delay_trails": 1.0,
     "delay_sync": 0.0,
     "delay_time": 380.0,
     "delay_wobble": 1.0,
@@ -41,6 +42,7 @@
     "reverb_low_cut": 0.7,
     "reverb_mix": 0.35,
     "reverb_on": 1.0,
+    "reverb_trails": 1.0,
     "reverb_tone": 0.5
   }
 }
