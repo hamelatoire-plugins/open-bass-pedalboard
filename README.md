@@ -114,10 +114,10 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Time
 
-- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)).
+- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)). Trails, on that second row, lets the repeats ring out for up to six seconds after the footswitch goes off, instead of stopping ([ADR 0062](docs/adr/0062-spillover-trails.md)).
 - **Reverb:** Decay (0.5 to 8 s), Tone, Low Cut, Mix and Duck, on a dense eight-line network. The Low Cut on its input,
   about 190 Hz by default, keeps the reverb from muddying the bass, and Duck dips the reverb while you play
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)).
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)). Its tail rings out after the footswitch goes off, as the delay's does, for up to six seconds ([ADR 0062](docs/adr/0062-spillover-trails.md)); a host parameter for now.
 
 ### Utility
 
@@ -228,6 +228,17 @@ Nothing on the board adds latency except the NAM Amp. Its capture is resampled w
 different sample rate from the session's, which adds a few samples. The plugin reports that to the host. At
 the capture's own rate there's none ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). On a split board,
 the other path is delayed to match.
+
+## Updates and privacy
+
+The plugin makes **no network request** unless you turn on **Check for updates** in the header's **Updates** menu.
+It's off by default. When it's on, the plugin asks GitHub for the latest release at most once a day, with a
+five-second timeout, in the background, so it never slows the audio or the window. The request sends your IP address
+(which GitHub sees, as with any download) and the plugin's version in its User-Agent. Nothing else: no identifiers,
+no DAW or OS details, no telemetry. The project receives nothing. If a newer release is out, the menu shows it and
+links to the release page. The plugin never downloads or installs anything. Skip this version or Dismiss hides the
+notice. The only thing it stores is `update.json` in your per-user data folder, with the setting, the last check
+time and the version you skipped ([ADR 0051](docs/adr/0051-update-notice-for-new-versions.md)).
 
 ## Installing
 

@@ -296,6 +296,11 @@ impl Fade {
         self.value == 0.0 && self.target == 0.0
     }
 
+    /// True when the footswitch is on (the fade is heading for full level).
+    pub fn wants_on(&self) -> bool {
+        self.target == 1.0
+    }
+
     #[inline]
     pub fn next(&mut self) -> f32 {
         if self.value < self.target {
@@ -304,6 +309,45 @@ impl Fade {
             self.value = (self.value - self.step).max(self.target);
         }
         self.value
+    }
+}
+
+/// Below this level (-80 dB) a tail counts as silent.
+pub const TRAIL_PARK_LEVEL: f32 = 1e-4;
+/// How long a tail must stay below `TRAIL_PARK_LEVEL` before the pedal parks, in seconds.
+pub const TRAIL_QUIET_S: f32 = 0.1;
+/// The most a tail rings on after its footswitch goes off, in seconds (ADR 0062).
+pub const TRAIL_CAP_S: f32 = 6.0;
+
+/// A pedal's tail after its footswitch goes off (ADR 0062): the pedal keeps running, with its
+/// input faded out, until the tail parks. Parked, the pedal is bypassed and its memory is
+/// cleared the next time it's switched on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Trail {
+    /// True while the pedal keeps running for its tail.
+    pub active: bool,
+    quiet: u32,
+    age: u32,
+}
+
+impl Trail {
+    pub fn start(&mut self) {
+        *self = Self { active: true, quiet: 0, age: 0 };
+    }
+
+    pub fn stop(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Counts one frame whose tail peaks at `level`, and parks the trail once it's been quiet
+    /// for `TRAIL_QUIET_S` or has run for `TRAIL_CAP_S`. Allocation free.
+    #[inline]
+    pub fn step(&mut self, level: f32, sr: f32) {
+        self.age = self.age.saturating_add(1);
+        self.quiet = if level < TRAIL_PARK_LEVEL { self.quiet.saturating_add(1) } else { 0 };
+        if self.quiet as f32 >= TRAIL_QUIET_S * sr || self.age as f32 >= TRAIL_CAP_S * sr {
+            self.stop();
+        }
     }
 }
 

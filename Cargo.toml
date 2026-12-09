@@ -32,6 +32,8 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
+# The update notice (ADR 0051): one GET of a small file on GitHub, only if the player turns it on. MIT or Apache-2.0.
+ureq = "3"
 
 [dev-dependencies]
 # The allocator nice-plug's `assert_process_allocs` installs, so tests can make the same check.
