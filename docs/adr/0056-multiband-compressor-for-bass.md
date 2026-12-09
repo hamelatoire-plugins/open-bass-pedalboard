@@ -16,7 +16,7 @@ The two-band layout (option B) is built as the Multiband pedal, number 23 (`Peda
 - **Balance** (`multiband_balance`, -1 to 1, default 0): the low band's threshold moves 3 dB up and the high band's 3 dB down at 1, the other way at -1. So the spread is up to 6 dB.
 - **Blend** (`multiband_blend`, default 100 %) and **Output** (`multiband_output`, default 6 dB) work as the compressor's do. The ratio is fixed at 4:1.
 - **Meter:** each band's applied gain reduction is read back (`multiband_reduction_db`), so the display matches what the listener hears.
-- **Saved identities:** the pedal is number 23, and its parameters are the new nested group `multiband_*`. Number 22 is held by a placeholder, `Pedal::Reserved22`, for the DI preamp (ADR 0055), which takes it when it lands. It's never offered in a slot, like the Tuner.
+- **Saved identities:** the pedal is number 23, and its parameters are the new nested group `multiband_*`. Number 22 is the DI preamp's (ADR 0055), which landed first; the two are numbered apart so neither renumbers the other.
 
 **Still open:** the crossover dip with unequal gains, and whether the slap pump is audible on a real bass. Both need listening, not the tests. The release-mode timings were not recorded.
 

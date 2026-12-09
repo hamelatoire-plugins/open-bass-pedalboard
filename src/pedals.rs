@@ -152,6 +152,7 @@ pub struct Settings {
     pub freeze: FreezeSettings,
     pub bitcrusher: BitcrusherSettings,
     pub multiband: MultibandSettings,
+    pub di: DiSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
     pub nam: NamSettings,
@@ -207,6 +208,7 @@ impl Default for Settings {
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
             multiband: MultibandSettings { on: false, amount_db: 6.0, balance: 0.0, blend: 1.0, output_db: 6.0 },
+            di: DiSettings { on: false, blend: 0.0, drive: 0.5, valve: false, low_cut_hz: 120.0, grunt_db: 0.0, mid_db: 0.0, mid_high: false, attack_db: 0.0, presence_db: 0.0, level_db: 0.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
             nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, crossover_hz: NAM_DEFAULT_HZ, normalize: true },
@@ -1373,6 +1375,7 @@ pub struct Board {
     freeze: Freeze,
     bitcrusher: Bitcrusher,
     multiband: Multiband,
+    di: DiPreamp,
     splitter: Splitter,
     merger: Merger,
     nam: NamPedal,
@@ -1426,6 +1429,7 @@ impl Board {
             freeze: Freeze::new(sample_rate),
             bitcrusher: Bitcrusher::new(sample_rate),
             multiband: Multiband::new(sample_rate),
+            di: DiPreamp::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
             nam: NamPedal::new(sample_rate),
@@ -1462,6 +1466,7 @@ impl Board {
         self.freeze.reset();
         self.bitcrusher.reset();
         self.multiband.reset();
+        self.di.reset();
         self.splitter.reset();
         self.nam.reset();
         self.cab.reset();
@@ -1539,9 +1544,10 @@ impl Board {
             Pedal::Wah => self.wah.reset(),
             Pedal::Crush => self.bitcrusher.reset(),
             Pedal::Multiband => self.multiband.reset(),
+            Pedal::Di => self.di.reset(),
             Pedal::Nam => self.nam.reset(),
             Pedal::Cab => self.cab.reset(),
-            Pedal::Freeze | Pedal::Tuner | Pedal::Reserved22 | Pedal::Split | Pedal::Merge => {}
+            Pedal::Freeze | Pedal::Tuner | Pedal::Split | Pedal::Merge => {}
         }
     }
 
@@ -1568,6 +1574,7 @@ impl Board {
         self.freeze.set(&s.freeze);
         self.bitcrusher.set(&s.bitcrusher);
         self.multiband.set(&s.multiband);
+        self.di.set(&s.di);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
         self.auto.set(s.auto_gain);
@@ -1609,7 +1616,7 @@ impl Board {
             Pedal::Delay => self.delay.fade.off(),
             Pedal::Eq => self.eq.fade.off(),
             // The tuner is built in, before the slots (ADR 0026); in a slot it's an empty slot.
-            Pedal::Tuner | Pedal::Reserved22 => true,
+            Pedal::Tuner => true,
             Pedal::Synth => self.synth.fade.off(),
             Pedal::Fuzz => self.fuzz.fade.off(),
             Pedal::Gate => self.gate.fade.off(),
@@ -1621,6 +1628,7 @@ impl Board {
             Pedal::Freeze => self.freeze.fade.off(),
             Pedal::Crush => self.bitcrusher.fade.off(),
             Pedal::Multiband => self.multiband.fade.off(),
+            Pedal::Di => self.di.fade.off(),
             Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
             Pedal::Cab => self.cab.fade.off(),
             Pedal::Split | Pedal::Merge => true,
@@ -1645,7 +1653,7 @@ impl Board {
             Pedal::Chorus => self.chorus.process(frame, n),
             Pedal::Delay => self.delay.process(frame, n),
             Pedal::Eq => self.eq.process(frame, n),
-            Pedal::Tuner | Pedal::Reserved22 => {}
+            Pedal::Tuner => {}
             Pedal::Synth => self.synth.process(frame, n),
             Pedal::Fuzz => self.fuzz.process(frame, n),
             Pedal::Gate => self.gate.process(frame, n),
@@ -1657,6 +1665,7 @@ impl Board {
             Pedal::Freeze => self.freeze.process(frame, n),
             Pedal::Crush => self.bitcrusher.process(frame, n),
             Pedal::Multiband => self.multiband.process(frame, n),
+            Pedal::Di => self.di.process(frame, n),
             // These run a chunk at a time, in `run_chunk`.
             Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
         }

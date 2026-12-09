@@ -80,8 +80,6 @@ pub mod scenes_research;
 mod chain_order_research;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
 #[cfg(test)]
-mod di_preamp_research;
-#[cfg(test)]
 mod low_end_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
@@ -92,7 +90,7 @@ mod gain_staging_research;
 
 use pedals::{
     Board, CabSettings, MultibandSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
-    BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
+    BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
     COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
 };
@@ -940,6 +938,69 @@ pub struct MultibandParams {
     pub output: FloatParam,
 }
 
+/// The DI preamp's low cut before the clipper, in Hz (ADR 0055). The variant ids are saved in sessions;
+/// add new ones at the end.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiLowCutParam {
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    #[id = "90"]
+    #[name = "90 Hz"]
+    Hz90,
+    #[id = "120"]
+    #[name = "120 Hz"]
+    Hz120,
+    #[id = "160"]
+    #[name = "160 Hz"]
+    Hz160,
+}
+
+impl DiLowCutParam {
+    pub fn hz(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Hz90 => 90.0,
+            Self::Hz120 => 120.0,
+            Self::Hz160 => 160.0,
+        }
+    }
+
+    /// The nearest choice to a cut in Hz; anything at or below zero is off.
+    pub fn nearest(hz: f32) -> Self {
+        [Self::Off, Self::Hz90, Self::Hz120, Self::Hz160]
+            .into_iter()
+            .min_by(|a, b| (a.hz() - hz).abs().total_cmp(&(b.hz() - hz).abs()))
+            .unwrap_or(Self::Off)
+    }
+}
+
+#[derive(Params)]
+pub struct DiParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "valve"]
+    pub valve: BoolParam,
+    #[id = "low_cut"]
+    pub low_cut: EnumParam<DiLowCutParam>,
+    #[id = "grunt"]
+    pub grunt: FloatParam,
+    #[id = "mid"]
+    pub mid: FloatParam,
+    #[id = "mid_high"]
+    pub mid_high: BoolParam,
+    #[id = "attack"]
+    pub attack: FloatParam,
+    #[id = "presence"]
+    pub presence: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
 #[derive(Params)]
 pub struct BitcrusherParams {
     #[id = "on"]
@@ -1025,6 +1086,8 @@ pub struct BassPedalboardParams {
     pub bitcrusher: BitcrusherParams,
     #[nested(id_prefix = "multiband", group = "Multiband")]
     pub multiband: MultibandParams,
+    #[nested(id_prefix = "di", group = "DI Preamp")]
+    pub di: DiParams,
     #[nested(id_prefix = "split", group = "Split")]
     pub split: SplitParams,
     #[nested(id_prefix = "merge", group = "Merge")]
@@ -1371,6 +1434,19 @@ impl Default for BassPedalboardParams {
                 blend: percent("Multiband blend", d.multiband.blend),
                 output: db_param("Multiband output", d.multiband.output_db, -24.0, 12.0),
             },
+            di: DiParams {
+                on: BoolParam::new("DI preamp", d.di.on),
+                blend: percent("DI clean blend", d.di.blend),
+                drive: percent("DI drive", d.di.drive),
+                valve: BoolParam::new("DI valve voicing", d.di.valve),
+                low_cut: EnumParam::new("DI low cut", DiLowCutParam::nearest(d.di.low_cut_hz)),
+                grunt: db_param("DI grunt", d.di.grunt_db, -12.0, 12.0),
+                mid: db_param("DI mid", d.di.mid_db, -12.0, 12.0),
+                mid_high: BoolParam::new("DI mid at 800 Hz", d.di.mid_high),
+                attack: db_param("DI attack", d.di.attack_db, -12.0, 12.0),
+                presence: db_param("DI presence", d.di.presence_db, -12.0, 12.0),
+                level: db_param("DI level", d.di.level_db, -24.0, 12.0),
+            },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
                 crossover: BoolParam::new("Split crossover", d.split.crossover),
@@ -1436,7 +1512,7 @@ impl BassPedalboardParams {
             P::Chorus => &self.chorus.on,
             P::Delay => &self.delay.on,
             P::Eq => &self.eq.on,
-            P::Tuner | P::Reserved22 => &self.tuner.on,
+            P::Tuner => &self.tuner.on,
             P::Multiband => &self.multiband.on,
             P::Synth => &self.synth.on,
             P::Fuzz => &self.fuzz.on,
@@ -1448,6 +1524,7 @@ impl BassPedalboardParams {
             P::Wah => &self.wah.on,
             P::Freeze => &self.freeze.on,
             P::Crush => &self.bitcrusher.on,
+            P::Di => &self.di.on,
             P::Split => &self.split.on,
             P::Merge => &self.merge.on,
             P::Nam => &self.nam.on,
@@ -1619,6 +1696,19 @@ impl BassPedalboardParams {
                 swell_ms: self.freeze.swell.value(),
                 octave: self.freeze.octave.value(),
                 octave_up: self.freeze.octave_up.value(),
+            },
+            di: DiSettings {
+                on: self.di.on.value(),
+                blend: self.di.blend.value(),
+                drive: self.di.drive.value(),
+                valve: self.di.valve.value(),
+                low_cut_hz: self.di.low_cut.value().hz(),
+                grunt_db: self.di.grunt.value(),
+                mid_db: self.di.mid.value(),
+                mid_high: self.di.mid_high.value(),
+                attack_db: self.di.attack.value(),
+                presence_db: self.di.presence.value(),
+                level_db: self.di.level.value(),
             },
             bitcrusher: BitcrusherSettings {
                 on: self.bitcrusher.on.value(),

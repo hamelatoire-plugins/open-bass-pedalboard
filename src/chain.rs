@@ -40,9 +40,8 @@ pub enum Pedal {
     Cab = 20,
     /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
     Crush = 21,
-    /// Held for the DI preamp (ADR 0055) until that lands: never offered for a slot, and a saved
-    /// board that has it loads with that slot empty, as the Tuner's number does.
-    Reserved22 = 22,
+    /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
+    Di = 22,
     /// A two-band compressor: the lows and the top each have their own detector (ADR 0056).
     Multiband = 23,
 }
@@ -73,7 +72,7 @@ impl Pedal {
         Pedal::Nam,
         Pedal::Cab,
         Pedal::Crush,
-        Pedal::Reserved22,
+        Pedal::Di,
         Pedal::Multiband,
     ];
 
@@ -288,6 +287,9 @@ mod tests {
         let multiband: Order = [Multiband, Cab, Nam, Freeze, Merge, Split, Wah];
         assert_eq!(unpack(pack(&multiband.into())).order, multiband);
         assert_eq!(from_indices(&[23, 20, 19, 16, 18, 17, 15]).map(|l| l.order), Some(multiband));
+        let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
+        assert_eq!(unpack(pack(&di.into())).order, di);
+        assert_eq!(Pedal::from_index(22), Some(Di));
         let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
         assert_eq!(unpack(pack(&split.into())).order, split);
     }
