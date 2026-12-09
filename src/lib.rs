@@ -3,6 +3,9 @@ use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+// The update check's research prototype (ADR 0051): test-only, no network calls.
+#[cfg(test)]
+mod update_check_research;
 mod editor;
 pub mod amp;
 pub mod analogue;
@@ -33,6 +36,9 @@ pub mod cabinet;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
 #[cfg(test)]
 mod di_preamp_research;
+// MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
+#[cfg(test)]
+pub mod midi_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
