@@ -1052,13 +1052,14 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
         return;
     };
     let anchor = slots[slot].left_top() + Vec2::new(8.0, 34.0);
-    // Focus goes to the effect in the slot on the frame the list opens, so the arrow keys, Space
-    // and Enter work from the start (ADR 0068).
+    // Focus goes to the effect in the slot (the first effect for an empty slot) when the list
+    // opens, so the arrow keys, Space and Enter work from the start (ADR 0068). It's asked for
+    // until it takes, since the click that opened the list can clear it on that frame.
     let focused_once = picker.with("focused");
     let focus_now = ui.data(|d| d.get_temp::<usize>(focused_once)) != Some(slot);
-    ui.data_mut(|d| d.insert_temp(focused_once, slot));
+    let target = if order[slot] == Kind::Tuner { CATEGORIES[0].1[0] } else { order[slot] };
     let mut chosen = None;
-    let area = egui::Area::new(picker.with("area")).order(egui::Order::Foreground).fixed_pos(anchor).constrain(true).show(ui.ctx(), |ui| {
+    let area = egui::Area::new(picker.with("area")).order(egui::Order::Foreground).fixed_pos(anchor).constrain_to(ui.ctx().content_rect().shrink(6.0)).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).fill(Color32::from_rgb(30, 32, 38)).stroke(Stroke::new(1.0, GRID)).show(ui, |ui| {
             let heading = match order[slot] {
                 Kind::Tuner => format!("SLOT {}: CHOOSE AN EFFECT", slot + 1),
@@ -1074,13 +1075,17 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         for (i, &(category, kinds)) in column.iter().enumerate() {
-                            ui.add_space(if i > 0 { 8.0 } else { 4.0 });
+                            ui.add_space(if i > 0 { 6.0 } else { 2.0 });
                             category_heading(ui, category);
                             for &kind in kinds {
                                 let place = order.iter().position(|&k| k == kind);
                                 let response = picker_row(ui, kind, place, slot);
-                                if focus_now && place == Some(slot) {
-                                    response.request_focus();
+                                if focus_now && kind == target {
+                                    if response.has_focus() {
+                                        ui.data_mut(|d| d.insert_temp(focused_once, slot));
+                                    } else {
+                                        response.request_focus();
+                                    }
                                 }
                                 if response.clicked() {
                                     chosen = Some(kind);
@@ -1133,7 +1138,7 @@ const PICKER_ROW_WIDTH: f32 = 178.0;
 /// slot it's in. The whole row is the button, so hover and focus light it from edge to edge.
 fn picker_row(ui: &mut egui::Ui, kind: Kind, place: Option<usize>, slot: usize) -> egui::Response {
     let current = place == Some(slot);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(PICKER_ROW_WIDTH, 22.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(PICKER_ROW_WIDTH, 20.0), Sense::click());
     let color = pedal_color(kind);
     let painter = ui.painter();
     if current {
