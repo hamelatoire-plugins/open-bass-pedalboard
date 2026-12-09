@@ -78,6 +78,7 @@ pub fn footswitch(settings: &mut Settings, pedal: Pedal) -> Option<&mut bool> {
         Pedal::Merge => &mut settings.merge.on,
         Pedal::Nam => &mut settings.nam.on,
         Pedal::Cab => &mut settings.cab.on,
+        Pedal::Pitch => &mut settings.pitch.on,
     })
 }
 
