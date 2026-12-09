@@ -1494,6 +1494,48 @@ impl Board {
 
     /// Applies the controls for the next block. Cheap, and allocation free.
     pub fn set_block(&mut self, s: &Settings) {
+        // Which pedals are fully off before this block's settings, so one that comes back on
+        // starts from silence instead of replaying the buffer it stopped with.
+        let was_off: [bool; crate::chain::KINDS] = std::array::from_fn(|i| self.pedal_off(Pedal::ALL[i]));
+        self.set_settings(s);
+        for (i, &off) in was_off.iter().enumerate() {
+            let pedal = Pedal::ALL[i];
+            if off && !self.pedal_off(pedal) {
+                self.reset_pedal(pedal);
+            }
+        }
+    }
+
+    /// Clears one pedal's memory (filters, delay lines, reverb network), so it starts from
+    /// silence. While a pedal is off it doesn't run, so its delay line or reverb still holds
+    /// the sound from when it was switched off; without this, switching it back on replays that
+    /// sound about 30 dB above the tail it should be (ADR 0062). The freeze is left alone: it
+    /// listens while it's off, so what it holds is what was just played.
+    fn reset_pedal(&mut self, pedal: Pedal) {
+        match pedal {
+            Pedal::Comp => self.comp.reset(),
+            Pedal::Oct => self.oct.reset(),
+            Pedal::Drive => self.drive.reset(),
+            Pedal::Filter => self.filter.reset(),
+            Pedal::Chorus => self.chorus.reset(),
+            Pedal::Delay => self.delay.reset(),
+            Pedal::Eq => self.eq.reset(),
+            Pedal::Synth => self.synth.reset(),
+            Pedal::Fuzz => self.fuzz.reset(),
+            Pedal::Gate => self.gate.reset(),
+            Pedal::Phaser => self.phaser.reset(),
+            Pedal::Flanger => self.flanger.reset(),
+            Pedal::Tremolo => self.tremolo.reset(),
+            Pedal::Reverb => self.reverb.reset(),
+            Pedal::Wah => self.wah.reset(),
+            Pedal::Crush => self.bitcrusher.reset(),
+            Pedal::Nam => self.nam.reset(),
+            Pedal::Cab => self.cab.reset(),
+            Pedal::Freeze | Pedal::Tuner | Pedal::Split | Pedal::Merge => {}
+        }
+    }
+
+    fn set_settings(&mut self, s: &Settings) {
         let sr = self.sample_rate;
         self.input = db_to_gain(s.input_db);
         self.output = db_to_gain(s.output_db);
@@ -1706,6 +1748,44 @@ impl Board {
         // old ones go back to be freed.
         self.nam.swap(&self.engines);
         self.cab.swap(&self.engines);
+        // A pending change is made on the frame the fade-out reaches silence, not at the end of
+        // the chunk, so the gap is the same however the host cuts its blocks (ADR 0069).
+        let mut start = 0;
+        while start < len {
+            let end = if self.next != self.active && self.swap_step > 0.0 {
+                let (mut gain, mut k) = (self.swap_gain, 0);
+                while gain > 0.0 {
+                    gain = (gain - self.swap_step).max(0.0);
+                    k += 1;
+                }
+                (start + k).min(len)
+            } else {
+                len
+            };
+            if end > start {
+                self.run_frames(&mut frames[start..end], n);
+            }
+            if self.next != self.active && self.swap_gain == 0.0 {
+                self.make_change();
+            }
+            start = end;
+        }
+    }
+
+    /// Makes the pending change. A pedal that joins the chain wasn't running, so it starts
+    /// from silence rather than from the state it was left in.
+    fn make_change(&mut self) {
+        let old = self.active.layout.order;
+        self.active = self.next;
+        for pedal in self.active.layout.order {
+            if !old.contains(&pedal) {
+                self.reset_pedal(pedal);
+            }
+        }
+    }
+
+    /// Runs the board on `frames`, all with the current order.
+    fn run_frames(&mut self, frames: &mut [Frame], n: usize) {
         for frame in frames.iter_mut() {
             for x in &mut frame[..n] {
                 *x = if x.is_finite() { *x * self.input } else { 0.0 };
@@ -1724,8 +1804,7 @@ impl Board {
             }
         }
         for frame in frames.iter_mut() {
-            // Fade out to a pending change, make it, and fade back in. A change is made at the
-            // end of a chunk, so the silence between can be up to a chunk long.
+            // Fade out to a pending change, make it, and fade back in.
             if self.next != self.active {
                 self.swap_gain = (self.swap_gain - self.swap_step).max(0.0);
             } else if self.swap_gain < 1.0 {
@@ -1736,9 +1815,6 @@ impl Board {
             for x in &mut frame[..n] {
                 *x = flush(*x * gain);
             }
-        }
-        if self.next != self.active && self.swap_gain == 0.0 {
-            self.active = self.next;
         }
     }
 
@@ -1794,6 +1870,71 @@ mod tests {
     fn note(i: usize, freq: f32) -> f32 {
         let t = i as f32 / SR;
         (0.5 * (TAU * freq * t).sin() + 0.2 * (TAU * 2.0 * freq * t).sin()) * (-t * 2.0).exp()
+    }
+
+    /// Runs `input` (stereo frames) through `board` in host blocks of `block` frames, each
+    /// cut into chunks as the plugin does.
+    fn run_blocks(board: &mut Board, input: &[Frame], block: usize) -> Vec<Frame> {
+        let mut out = input.to_vec();
+        for host in out.chunks_mut(block) {
+            for piece in host.chunks_mut(CHUNK) {
+                board.process_chunk(piece, 2);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_host_block_size_does_not_change_the_sound() {
+        // A board that changes order at the start (the fade out and in), with a pedal of every
+        // kind of memory on. Every block size must give exactly the same output (ADR 0069).
+        let input: Vec<Frame> = (0..SR as usize).map(|i| [note(i, 55.0), note(i, 55.5)]).collect();
+        let mut s = Settings::default();
+        s.comp.on = true;
+        s.drive.on = true;
+        s.delay.on = true;
+        s.eq.on = true;
+        s.reverb.on = true;
+        let layout: Layout =
+            [Pedal::Eq, Pedal::Comp, Pedal::Drive, Pedal::Delay, Pedal::Reverb, Pedal::Chorus, Pedal::Oct].into();
+        let fresh = || {
+            let mut b = Board::new(SR);
+            b.set_block(&s);
+            b.set_order(&layout);
+            b
+        };
+        let reference = run_blocks(&mut fresh(), &input, input.len());
+        for block in [1, 7, 63, 100, 512] {
+            let out = run_blocks(&mut fresh(), &input, block);
+            assert_eq!(out, reference, "host block {block} changed the output");
+        }
+    }
+
+    #[test]
+    fn a_pedal_switched_back_on_does_not_replay_its_old_sound() {
+        // A burst through the delay and the reverb, switched off at its end, then back on two
+        // seconds later with nothing playing: nothing from before may come back (ADR 0062).
+        for which in ["delay", "reverb"] {
+            let mut s = Settings::default();
+            let set = |s: &mut Settings, on: bool| match which {
+                "delay" => s.delay.on = on,
+                _ => s.reverb.on = on,
+            };
+            set(&mut s, true);
+            let mut board = Board::new(SR);
+            board.set_block(&s);
+            let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+            run_blocks(&mut board, &burst, 256);
+            set(&mut s, false);
+            board.set_block(&s);
+            let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 2.0) as usize];
+            run_blocks(&mut board, &silence, 256);
+            set(&mut s, true);
+            board.set_block(&s);
+            let after = run_blocks(&mut board, &silence[..(SR * 0.5) as usize], 256);
+            let peak = after.iter().flat_map(|f| f.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak < 1e-6, "{which} replayed its old buffer: peak {peak}");
+        }
     }
 
     fn run(board: &mut Board, seconds: f32, freq: f32) -> Vec<f32> {
