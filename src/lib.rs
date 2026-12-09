@@ -30,6 +30,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
+#[cfg(test)]
+mod oversampling_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
