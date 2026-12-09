@@ -6,7 +6,7 @@
 use crate::analogue::{ln_cosh, Adaa};
 use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
-use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
+use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2, Trail};
 use crate::pedals::{drive_gain, Frame, MAX_CHANNELS};
 use crate::stretch_fit::StretchFit;
 use nice_plug::prelude::Enum;
@@ -1458,6 +1458,8 @@ pub struct ReverbSettings {
     pub mix: f32,
     /// How far the wet level dips while the bass plays, 0 to 1. 0 is off (ADR 0032).
     pub duck: f32,
+    /// The tail rings out after the footswitch goes off, instead of stopping (ADR 0062).
+    pub trails: bool,
 }
 
 /// The reverb's network. The variant ids are saved in sessions and presets, so the old id stays
@@ -1631,6 +1633,11 @@ pub struct Reverb {
     duck_env: f32,
     attack: f32,
     release: f32,
+    /// The tail after the footswitch goes off (ADR 0062), whether a switch-off starts one, and
+    /// whether the pedal is off the chain (moved out).
+    pub(crate) trail: Trail,
+    trails: bool,
+    out: bool,
 }
 
 impl Reverb {
@@ -1645,11 +1652,19 @@ impl Reverb {
             duck_env: 0.0,
             attack: (-1.0 / (0.010 * sr)).exp(),
             release: (-1.0 / (0.250 * sr)).exp(),
+            trail: Trail::default(),
+            trails: true,
+            out: false,
         }
     }
 
     pub fn set(&mut self, s: &ReverbSettings) {
-        self.fade.set(s.on);
+        let on = s.on && !self.out;
+        if self.fade.wants_on() && !on && s.trails {
+            self.trail.start();
+        }
+        self.fade.set(on);
+        self.trails = s.trails;
         self.dense.set(dense_t60(s.decay), (1.0 - s.tone.clamp(0.0, 1.0)) * 0.8);
         self.mix = s.mix;
         self.duck = s.duck.clamp(0.0, 1.0);
@@ -1669,18 +1684,29 @@ impl Reverb {
     }
 
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
-        let fade = self.fade.next();
-        if fade == 0.0 {
+        // As the delay: the footswitch's fade feeds the input, and a tail keeps the wet at full
+        // level until it parks (ADR 0062).
+        let send = self.fade.next();
+        if self.fade.wants_on() && send == 1.0 {
+            self.trail.stop();
+        }
+        if send == 0.0 && !self.trail.active {
             return;
         }
+        let wet_level = if self.trail.active { 1.0 } else { send };
         let dry = mono(frame, n);
         let duck = self.duck_gain(dry);
-        let input = self.low_cut.process(dry);
+        let input = self.low_cut.process(dry * send);
         let wet = self.dense.frame(input);
+        let mut level = 0.0f32;
         for c in 0..n {
             let x = &mut frame[c];
-            let out = *x + wet[c] * self.mix * DENSE_OUT * duck;
-            *x += (out - *x) * fade;
+            let tail = wet[c] * self.mix * DENSE_OUT * duck;
+            level = level.max(tail.abs());
+            *x += tail * wet_level;
+        }
+        if self.trail.active && !self.fade.wants_on() {
+            self.trail.step(level, self.sr);
         }
     }
 
@@ -1688,6 +1714,25 @@ impl Reverb {
         self.dense.reset();
         self.duck_env = 0.0;
         self.low_cut.reset();
+        self.trail.stop();
+    }
+
+    /// Off, and with no tail left to ring out: the board can bypass it (ADR 0062).
+    pub(crate) fn idle(&self) -> bool {
+        self.fade.off() && !self.trail.active
+    }
+
+    /// Moved off the chain: a pedal that was on trails out, as if switched off.
+    pub(crate) fn leave(&mut self) {
+        if self.fade.wants_on() && self.trails {
+            self.trail.start();
+        }
+        self.out = true;
+        self.fade.set(false);
+    }
+
+    pub(crate) fn join(&mut self) {
+        self.out = false;
     }
 }
 
@@ -3080,7 +3125,7 @@ mod tests {
     #[test]
     fn reverb_has_a_tail_that_dies_away() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, duck: 0.0 });
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.3, mix: 1.0, duck: 0.0, trails: true });
         let out = run(96_000, |i| if i < 4_800 { sine(i, 220.0, 0.5) } else { 0.0 }, |f| rv.process(f, 1));
         let tail = rms(&out[9_600..19_200]);
         assert!(tail > 1e-3, "{tail}");
@@ -3153,7 +3198,7 @@ mod tests {
     #[test]
     fn dense_stays_bounded_and_decays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, duck: 0.0 });
+        rv.set(&ReverbSettings { on: true, decay: 1.0, tone: 0.0, low_cut: 0.0, mix: 1.0, duck: 0.0, trails: true });
         let out = run(6 * 44_100, |i| if i < 4_800 { sine(i, 41.2, 0.9) } else { 0.0 }, |f| rv.process(f, 2));
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 10.0));
         assert!(rms(&out[5 * 44_100..]) < 1e-2);
@@ -3162,7 +3207,7 @@ mod tests {
     #[test]
     fn ducking_pulls_the_wet_down_while_the_bass_plays() {
         let mut rv = Reverb::new(SR);
-        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, duck: 1.0 });
+        rv.set(&ReverbSettings { on: true, decay: 0.5, tone: 0.5, low_cut: 0.0, mix: 1.0, duck: 1.0, trails: true });
         for _ in 0..4_800 {
             rv.duck_gain(0.5);
         }

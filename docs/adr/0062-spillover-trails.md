@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Spillover: let delay and reverb tails ring out when a pedal goes off
 
-When a pedal's footswitch goes off, the board stops running it and crossfades to dry over 10 ms, so a delay's repeats or a reverb's tail stop almost at once. The same happens when a pedal leaves the chain. This research measures that, compares three ways to let a tail ring out, and checks how a trail sits with the everything-off bit-exact bypass (ADR 0003) and the no-click order-change fade. Its recommendation: a per-pedal TRAILS switch, implemented as an input fade with the pedal kept running until its tail parks, on for Delay and Reverb only. Nothing in the plugin is changed by this ADR; the measurements are test-only in `src/spillover_research.rs`.
+When a pedal's footswitch goes off, the board stops running it and crossfades to dry over 10 ms, so a delay's repeats or a reverb's tail stop almost at once. The same happens when a pedal leaves the chain. This research measures that, compares three ways to let a tail ring out, and checks how a trail sits with the everything-off bit-exact bypass (ADR 0003) and the no-click order-change fade. Its recommendation: a per-pedal TRAILS switch, implemented as an input fade with the pedal kept running until its tail parks, on for Delay and Reverb only. Built: the delay and the reverb trail (see What was built). The prototype's measurements are now tests in the plugin.
 
 ## Method
 
@@ -71,10 +71,17 @@ This needs a prototype before the plugin changes: the trail is a few lines in `D
 
 ## Consequences
 
-- No parameter or saved identity changes until a follow-up PR decides TRAILS. If a TRAILS switch is added, it is a new `_trails` parameter beside the old ones (ADR 0013, ADR 0014), and the parameter-default test is updated.
+- Two parameters were added, `delay_trails` and `reverb_trails`, new ids beside the old ones (ADR 0013, ADR 0014), both on by default. No existing id changed.
 - The ghost is a bug in today's code, independent of TRAILS. Fixing it changes sound on re-enable and should be its own ADR-backed PR.
-- The measurements are reproducible with `cargo test --lib spillover_research -- --nocapture`. The prototype only reads the board; it changes nothing.
+- The measurements are now tests: `cargo test --lib pedals::tests`. The prototype is gone.
 
 ## What was built
 
-- `src/spillover_research.rs`: test-only, registered in `src/lib.rs` directly above its `mod` line with `#[cfg(test)]`. Three tests: `switch_off_cuts_the_tail_today` (delay, reverb, chorus), `coming_back_on_replays_the_old_tail` (delay, reverb), `order_change_gap_is_measured` (delay). They print the numbers above and assert that the output stays finite. No plugin code or sound changes.
+- **Trail state.** `Trail` in `src/dsp.rs`: a pedal's tail is on while it rings, and parks once its output has been below −80 dB (`TRAIL_PARK_LEVEL`) for 100 ms, or after 6 s (`TRAIL_CAP_S`), whichever comes first.
+- **Delay and Reverb.** A switch-off with TRAILS on starts a tail. The footswitch's 10 ms fade now feeds the input, so the new sound stops at once, and the wet level stays at full while the tail rings. A parked pedal is bypassed as before. `Delay::process` (`src/pedals.rs`) and `Reverb::process` (`src/effects.rs`) do this.
+- **Switches.** `delay_trails` and `reverb_trails` are host parameters, on by default. The delay's TRAILS switch is on its second page (click the echoes, beside SYNC and REL). Reverb has no switch on its screen yet; it's a host parameter only.
+- **Board.** `all_off` counts a ringing tail as sound, so the board is a bit-exact bypass only once the last tail has parked. A pedal moved off the chain is switched off: its tail rings out after the chain, and a pedal that joins the chain again starts from silence (`make_change`, `reset_pedal`). Moves within the chain keep the state.
+- **Ghost fix.** `Board::reset_pedal` (clears a pedal's memory when it comes back on) was already on this branch, so it was used as-is.
+- **Tests.** The prototype's measurements are now tests in `src/pedals.rs`: `a_delay_and_a_reverb_ring_out_then_park_into_a_bit_exact_bypass`, `a_tail_rings_out_after_its_pedal_is_moved_off_the_chain` and `a_tail_that_comes_back_to_the_chain_starts_from_silence`. `the_host_block_size_does_not_change_the_sound` and `every_pedal_off_is_a_bit_exact_bypass` are unchanged and pass.
+- **One test changed.** `a_pedal_switched_back_on_does_not_replay_its_old_sound` now waits 7 s after the switch-off, longer than the 6 s cap, before the pedal comes back on. With trails, a tail is still ringing after the 2 s the test used to wait, so the test would have caught the trail rather than the ghost. The test also now sets the chain first: the reverb wasn't in the default chain, so the reverb half had been testing nothing.
+- **Not heard yet.** The park threshold and the 6 s cap come from the ADR's measurements; the tests check levels, not how a ring-out sounds on a real bass. Listen to the delay and the reverb with the switch on and off.

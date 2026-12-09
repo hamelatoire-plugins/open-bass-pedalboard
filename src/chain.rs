@@ -47,6 +47,8 @@ pub enum Pedal {
     Overdrive = 25,
     /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
     Di = 22,
+    /// A two-band compressor: the lows and the top each have their own detector (ADR 0056).
+    Multiband = 23,
 }
 
 impl Pedal {
@@ -78,6 +80,7 @@ impl Pedal {
         Pedal::Crush,
         Pedal::Overdrive,
         Pedal::Di,
+        Pedal::Multiband,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
@@ -291,6 +294,11 @@ mod tests {
         let od: Order = [Overdrive, Comp, Merge, Split, Crush, Eq, Drive];
         assert_eq!(unpack(pack(&od.into())).order, od);
         assert_eq!(from_indices(&to_indices(&od.into())).map(|l| l.order), Some(od));
+        // The multiband compressor is 23 (ADR 0056), and it loads from a saved board.
+        assert_eq!(Pedal::from_index(23), Some(Multiband));
+        let multiband: Order = [Multiband, Cab, Nam, Freeze, Merge, Split, Wah];
+        assert_eq!(unpack(pack(&multiband.into())).order, multiband);
+        assert_eq!(from_indices(&[23, 20, 19, 16, 18, 17, 15]).map(|l| l.order), Some(multiband));
         let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
         assert_eq!(unpack(pack(&di.into())).order, di);
         assert_eq!(Pedal::from_index(22), Some(Di));
