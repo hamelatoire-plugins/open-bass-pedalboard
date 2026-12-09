@@ -56,6 +56,9 @@ mod hosts_research;
 // Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
 #[cfg(test)]
 mod spillover_research;
+// Other-platforms measurements (ADR 0071): test-only, nothing here ships.
+#[cfg(test)]
+mod platforms_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
