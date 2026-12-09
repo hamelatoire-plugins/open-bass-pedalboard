@@ -67,6 +67,9 @@ mod platforms_research;
 mod expression_research;
 #[cfg(test)]
 mod overdrive_research;
+// CPU benchmarks for ADR 0058: test-only, never in the plugin.
+#[cfg(test)]
+mod cpu_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
