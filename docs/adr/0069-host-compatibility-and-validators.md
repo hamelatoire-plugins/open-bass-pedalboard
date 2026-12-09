@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Host compatibility: block size is the one measured fault, and validators should run in CI
@@ -112,3 +112,12 @@ Keep the three job names `Build windows`, `Build linux` and `Build macos-univers
 - The web results were thin and mostly about other plugin frameworks. No host claim here is verified.
 - The block-size difference is measured, not heard. It is about 0.02 of full scale at most; its audibility has not been tested.
 - The prototype runs the board in a debug test build. Timing was not measured.
+
+## What was built
+
+- **The block-size fault is already fixed on main (v0.6.2).** The prototype's checks now run as real tests in `src/host_tests.rs`: host blocks of 1, 7, 64, 100, 441, 480, 512, 1024 and 4096 frames give the same output as one block, stereo and mono, each effect alone and the busy chain, and the same for five sample rates. They assert, and they pass. The bisect in recommendation 1 wasn't needed, so no board code changed.
+- **Validators, as a new job `validate` in `.github/workflows/build.yml`.** It is not in the ruleset and has `continue-on-error`, so a failure shows on the pull request without blocking a merge. It runs `clap-validator` 0.4.1 (pinned) on the CLAP bundle on Windows and Linux, and `pluginval` v1.0.4 (pinned) at strictness 5 on the VST3 bundle on Windows. The `pluginval` flags come from its README; `clap-validator validate <plugin>` comes from its README. Neither was run here, so the first CI run is the first check of the steps.
+- The three required jobs keep their names. `auval` stays. The test step also runs `cargo test --example listen` (ADR 0067).
+- The hand-run matrix above is unchanged: Logic, Reaper and Bitwig still need a person to run it before the next release.
+- Prototype `src/hosts_research.rs` deleted.
+

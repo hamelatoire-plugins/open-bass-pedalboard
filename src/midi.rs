@@ -63,6 +63,7 @@ pub fn footswitch(settings: &mut Settings, pedal: Pedal) -> Option<&mut bool> {
         Pedal::Delay => &mut settings.delay.on,
         Pedal::Eq => &mut settings.eq.on,
         Pedal::Tuner => return None,
+        Pedal::Di => &mut settings.di.on,
         Pedal::Synth => &mut settings.synth.on,
         Pedal::Fuzz => &mut settings.fuzz.on,
         Pedal::Gate => &mut settings.gate.on,
