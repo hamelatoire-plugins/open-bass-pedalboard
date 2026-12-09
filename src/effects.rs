@@ -7,7 +7,7 @@ use crate::analogue::{ln_cosh, Adaa};
 use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2};
-use crate::pedals::{Frame, MAX_CHANNELS};
+use crate::pedals::{drive_gain, Frame, MAX_CHANNELS};
 use crate::stretch_fit::StretchFit;
 use nice_plug::prelude::Enum;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -2211,6 +2211,152 @@ impl Bitcrusher {
     }
 }
 
+// ------------------------------------------------------------------ DI preamp
+
+/// The bass DI preamp's controls (ADR 0055, Pedal 22).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiSettings {
+    pub on: bool,
+    /// The clean bass mixed back in after the tone, 0 to 1: at 1 the bass is untouched.
+    pub blend: f32,
+    /// Drive into the clipper, 0 to 1, through `drive_gain`.
+    pub drive: f32,
+    /// Valve: an asymmetric clipper, so even harmonics. Off is Tight: a symmetric clipper.
+    pub valve: bool,
+    /// A high-pass before the clipper, in Hz; 0 is off.
+    pub low_cut_hz: f32,
+    pub grunt_db: f32,
+    pub mid_db: f32,
+    /// The Mid band at 800 Hz instead of 500 Hz.
+    pub mid_high: bool,
+    pub attack_db: f32,
+    pub presence_db: f32,
+    pub level_db: f32,
+}
+
+/// The Valve clipper's bias: it makes the curve lopsided, so it adds even harmonics (ADR 0055).
+pub const DI_VALVE_BIAS: f32 = 0.3;
+/// The cabinet stand-in's low-pass after the clipper.
+pub const DI_CAB_HZ: f32 = 6_000.0;
+pub const DI_GRUNT_HZ: f32 = 100.0;
+pub const DI_MID_HZ: f32 = 500.0;
+pub const DI_MID_HIGH_HZ: f32 = 800.0;
+pub const DI_ATTACK_HZ: f32 = 1_800.0;
+pub const DI_PRESENCE_HZ: f32 = 3_000.0;
+
+fn di_bias(valve: bool) -> f32 {
+    if valve {
+        DI_VALVE_BIAS
+    } else {
+        0.0
+    }
+}
+
+/// The clipper: a `tanh` with a bias, zero at zero input.
+fn di_curve(x: f32, bias: f32) -> f32 {
+    (x + bias).tanh() - bias.tanh()
+}
+
+/// An antiderivative of `di_curve` that is 0 at 0, for anti-aliasing (ADR 0025).
+fn di_antiderivative(x: f32, bias: f32) -> f32 {
+    ln_cosh(x + bias) - ln_cosh(bias) - x * bias.tanh()
+}
+
+/// The four tone bands after the clipper: grunt (low shelf), mid (peak), attack (peak), presence
+/// (high shelf).
+pub fn di_tone_stack(sample_rate: f32, s: &DiSettings) -> [Coeffs; 4] {
+    [
+        Coeffs::low_shelf(sample_rate, DI_GRUNT_HZ, s.grunt_db),
+        Coeffs::peaking(sample_rate, if s.mid_high { DI_MID_HIGH_HZ } else { DI_MID_HZ }, 0.9, s.mid_db),
+        Coeffs::peaking(sample_rate, DI_ATTACK_HZ, 1.2, s.attack_db),
+        Coeffs::high_shelf(sample_rate, DI_PRESENCE_HZ, s.presence_db),
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct DiChannel {
+    /// The low cut before the clipper.
+    cut: Biquad,
+    cab: Biquad,
+    dc: Biquad,
+    tone: [Biquad; 4],
+    /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
+    adaa: Adaa,
+}
+
+/// A bass DI preamp: an optional low cut, a clipper (symmetric Tight or biased Valve), a DC
+/// block and a cabinet stand-in, then the tone bands, with the clean bass blended back in
+/// (ADR 0055). No latency, and all memory is allocated in `new`.
+pub struct DiPreamp {
+    pub(crate) fade: Fade,
+    sample_rate: f32,
+    channels: [DiChannel; MAX_CHANNELS],
+    gain: f32,
+    bias: f32,
+    blend: f32,
+    level: f32,
+}
+
+impl DiPreamp {
+    pub fn new(sample_rate: f32) -> Self {
+        let c = DiChannel {
+            cut: Biquad::new(Coeffs::PASS),
+            cab: Biquad::new(Coeffs::lowpass(sample_rate, DI_CAB_HZ, 0.707)),
+            dc: Biquad::new(Coeffs::highpass(sample_rate, 25.0, 0.707)),
+            tone: [Biquad::new(Coeffs::PASS); 4],
+            adaa: Adaa::default(),
+        };
+        Self { fade: Fade::new(false, sample_rate), sample_rate, channels: [c; MAX_CHANNELS], gain: drive_gain(0.5), bias: 0.0, blend: 0.0, level: 1.0 }
+    }
+
+    pub fn set(&mut self, s: &DiSettings) {
+        self.fade.set(s.on);
+        self.gain = drive_gain(s.drive);
+        self.bias = di_bias(s.valve);
+        self.blend = s.blend.clamp(0.0, 1.0);
+        self.level = db_to_gain(s.level_db);
+        let sr = self.sample_rate;
+        let cut = if s.low_cut_hz > 0.0 { Coeffs::highpass(sr, s.low_cut_hz, 0.707) } else { Coeffs::PASS };
+        let stack = di_tone_stack(sr, s);
+        for c in &mut self.channels {
+            c.cut.set(cut);
+            for (b, k) in c.tone.iter_mut().zip(stack) {
+                b.set(k);
+            }
+        }
+    }
+
+    pub fn process(&mut self, frame: &mut Frame, n: usize) {
+        let fade = self.fade.next();
+        if fade == 0.0 {
+            return;
+        }
+        let bias = self.bias;
+        for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
+            let dry = *x;
+            let driven = c.cut.process(dry) * self.gain;
+            let clipped = c.adaa.process(driven, |v| di_curve(v, bias), |v| di_antiderivative(v, bias));
+            let shaped = c.cab.process(c.dc.process(clipped));
+            let toned = c.tone.iter_mut().fold(shaped, |v, b| b.process(v));
+            // Blend at 1 returns the dry bass exactly.
+            let wet = (1.0 - self.blend) * (toned * self.level) + self.blend * dry;
+            *x += (wet - *x) * fade;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for c in &mut self.channels {
+            c.cut.reset();
+            c.cab.reset();
+            c.dc.reset();
+            c.adaa.reset();
+            for b in &mut c.tone {
+                b.reset();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3377,6 +3523,137 @@ mod tests {
             bc.level = db_to_gain(level);
             let out = run(20_000, |i| (if i % 97 < 48 { 1.0 } else { -1.0 }) * (i as f32 * 0.01).sin(), |f| bc.process(f, 1));
             assert!(out.iter().all(|v| v.is_finite()), "{bits} {rate} {lows} {mix} {level}");
+        }
+    }
+}
+
+/// The DI preamp's tests (ADR 0055): ported from the research prototype, run on the real pedal.
+#[cfg(test)]
+mod di_tests {
+    use super::*;
+
+    const SR: f32 = 48_000.0;
+    const LEN: usize = 96_000;
+    const SETTLE: usize = 24_000;
+
+    fn flat(valve: bool) -> DiSettings {
+        DiSettings { on: true, blend: 0.0, drive: 0.5, valve, low_cut_hz: 0.0, grunt_db: 0.0, mid_db: 0.0, mid_high: false, attack_db: 0.0, presence_db: 0.0, level_db: 0.0 }
+    }
+
+    fn sines(parts: &[(f32, f32)], n: usize) -> Vec<f32> {
+        (0..n).map(|i| parts.iter().map(|&(f, a)| a * (TAU * f * i as f32 / SR).sin()).sum()).collect()
+    }
+
+    fn run(s: DiSettings, input: &[f32]) -> Vec<f32> {
+        let mut d = DiPreamp::new(SR);
+        d.set(&s);
+        input
+            .iter()
+            .map(|&x| {
+                let mut f = [x, 0.0];
+                d.process(&mut f, 1);
+                f[0]
+            })
+            .collect()
+    }
+
+    /// The amplitude of one frequency in a Hann-windowed block, by a single-bin DFT.
+    fn amp_at(y: &[f32], freq: f32) -> f32 {
+        let n = y.len();
+        let (mut re, mut im, mut wsum) = (0f64, 0f64, 0f64);
+        for (i, &s) in y.iter().enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+            let ph = 2.0 * std::f64::consts::PI * freq as f64 * i as f64 / SR as f64;
+            re += s as f64 * w * ph.cos();
+            im += s as f64 * w * ph.sin();
+            wsum += w;
+        }
+        (2.0 * (re * re + im * im).sqrt() / wsum) as f32
+    }
+
+    /// Harmonics 2, 3 and 4 in dB relative to the fundamental.
+    fn harmonics(s: DiSettings, f0: f32, amp: f32) -> (f32, f32, f32) {
+        let y = run(s, &sines(&[(f0, amp)], LEN));
+        let y = &y[SETTLE..];
+        let fund = amp_at(y, f0);
+        let db = |a: f32| 20.0 * (a / fund).log10();
+        (db(amp_at(y, 2.0 * f0)), db(amp_at(y, 3.0 * f0)), db(amp_at(y, 4.0 * f0)))
+    }
+
+    /// The 27, 28, 109 and 137 Hz products of a 55 and 82 Hz pair at 0.15 each, in dB relative to 0.15.
+    fn intermod(s: DiSettings) -> [f32; 4] {
+        let a = 0.15;
+        let y = run(s, &sines(&[(55.0, a), (82.0, a)], LEN));
+        let y = &y[SETTLE..];
+        [27.0, 28.0, 109.0, 137.0].map(|f| 20.0 * (amp_at(y, f) / a).max(1e-9).log10())
+    }
+
+    fn tone_db(s: &DiSettings, freq: f32) -> f32 {
+        di_tone_stack(SR, s).iter().map(|c| c.magnitude_db(SR, freq)).sum()
+    }
+
+    #[test]
+    fn full_blend_is_the_bass_untouched() {
+        // Blend at 1 returns the input bit for bit, whatever the other controls are.
+        let s = DiSettings { blend: 1.0, drive: 1.0, grunt_db: 12.0, mid_db: -12.0, presence_db: 9.0, low_cut_hz: 160.0, valve: true, ..flat(true) };
+        let input = sines(&[(55.0, 0.2), (220.0, 0.05)], 4_096);
+        assert_eq!(run(s, &input), input);
+    }
+
+    #[test]
+    fn valve_is_the_even_harmonic_voicing() {
+        let (valve_h2, _, _) = harmonics(DiSettings { drive: 0.3, ..flat(true) }, 55.0, 0.15);
+        let (tight_h2, tight_h3, _) = harmonics(DiSettings { drive: 0.3, ..flat(false) }, 55.0, 0.15);
+        assert!(valve_h2 > tight_h2 + 5.0, "valve H2 {valve_h2} vs tight H2 {tight_h2}");
+        assert!(tight_h3 > tight_h2, "tight should be odd-dominated: H2 {tight_h2}, H3 {tight_h3}");
+    }
+
+    #[test]
+    fn the_low_cut_takes_the_109_hz_product_down() {
+        // Absolute levels: the cut also lowers the fundamentals linearly (ADR 0055), so this only
+        // checks that the product falls by more than 3 dB.
+        let open = intermod(DiSettings { drive: 0.7, ..flat(false) });
+        let cut = intermod(DiSettings { drive: 0.7, low_cut_hz: 120.0, ..flat(false) });
+        assert!(cut[2] < open[2] - 3.0, "109 Hz open {} dB, with the cut {} dB", open[2], cut[2]);
+    }
+
+    #[test]
+    fn the_mid_switch_moves_the_mid_band() {
+        let off = DiSettings { mid_db: 6.0, ..flat(false) };
+        let high = DiSettings { mid_db: 6.0, mid_high: true, ..flat(false) };
+        assert!(tone_db(&off, 500.0) > tone_db(&high, 500.0) + 2.0);
+        assert!(tone_db(&high, 800.0) > tone_db(&off, 800.0) + 2.0);
+    }
+
+    #[test]
+    fn every_control_at_its_extremes_stays_finite() {
+        for valve in [false, true] {
+            for low_cut in [0.0, 200.0] {
+                let s = DiSettings {
+                    on: true,
+                    blend: 0.0,
+                    drive: 1.0,
+                    valve,
+                    low_cut_hz: low_cut,
+                    grunt_db: 12.0,
+                    mid_db: 12.0,
+                    mid_high: true,
+                    attack_db: 12.0,
+                    presence_db: 12.0,
+                    level_db: 12.0,
+                };
+                let out = run(s, &sines(&[(27.0, 1.0), (1_000.0, 1.0)], 20_000));
+                assert!(out.iter().all(|v| v.is_finite()), "valve {valve} cut {low_cut} produced a non-finite sample");
+            }
+        }
+    }
+
+    #[test]
+    fn off_is_a_bit_exact_bypass() {
+        let input = sines(&[(110.0, 0.4)], 4_800);
+        let out = run(DiSettings { on: false, drive: 1.0, valve: true, ..flat(false) }, &input);
+        for (y, x) in out.iter().zip(&input) {
+            assert_eq!(y.to_bits(), x.to_bits());
         }
     }
 }
