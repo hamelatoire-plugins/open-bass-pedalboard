@@ -42,8 +42,9 @@ pub mod cabinet;
 // Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
 #[cfg(test)]
 mod oversampling_research;
+// Sessions and presets across versions (ADR 0070): test-only checks, nothing here ships.
 #[cfg(test)]
-mod compat_research;
+mod session_tests;
 // Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
 #[cfg(test)]
 mod multiband_research;
@@ -52,12 +53,10 @@ mod multiband_research;
 #[cfg(test)]
 mod headphone_research;
 #[cfg(test)]
-mod listening_research;
-#[cfg(test)]
 mod ab_research;
-// Host compatibility research (ADR 0069): test-only, not part of the plugin.
+// Host compatibility checks (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
-mod hosts_research;
+mod host_tests;
 // Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
 #[cfg(test)]
 mod spillover_research;
@@ -77,8 +76,9 @@ pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
 #[cfg(test)]
 pub mod scenes_research;
+// The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
-mod chain_order_research;
+mod starting_board_tests;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
 #[cfg(test)]
 mod low_end_research;
