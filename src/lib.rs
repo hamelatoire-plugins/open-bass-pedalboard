@@ -30,6 +30,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
+#[cfg(test)]
+mod multiband_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
