@@ -1,10 +1,24 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Multiband compressor for bass: crossover, controls and detection
 
 The compressor is one band (ADR 0011, ADR 0026): a bass note's low fundamental and a slap's top click drive the same gain reduction, so a slap pumps the lows. This ADR asks whether a multiband compressor fixes that without adding latency, and what its controls should be. It is research only. The prototype is test-only (`src/multiband_research.rs`); the plugin's code and sound don't change. Measured with `cargo test --lib multiband_research -- --nocapture`.
+
+## What was built
+
+The two-band layout (option B) is built as the Multiband pedal, number 23 (`Pedal::Multiband`), beside the compressor, which is unchanged. Its code is in `src/multiband.rs`, and the prototype `src/multiband_research.rs` is removed. Its checks moved into that module's tests: the flat two-band crossover, the zero-amount and off bypasses, the steady lows through a slap, the balance, and no NaNs at the extremes.
+
+- **Crossover:** the Split's fourth-order Linkwitz-Riley filter at 150 Hz (`MB_CROSSOVER_HZ`), two bands, zero latency, flat at unity. Three bands were not built.
+- **Detection:** one detector per band, each a 20 ms mean square with the compressor's calibration (`COMP_RMS_CAL_DB`). Each band's gain reduction has the compressor's two-stage release, with fixed times: a 5 ms attack, a 50 ms fast stage and a 400 ms build into a 200 ms slow stage. These are not the compressor's Attack and Release knobs.
+- **Comp** (`multiband_amount`, 0 to 24 dB, default 6): how far over the fixed threshold the bass goes, added to both bands' detector levels. At 0 the pedal is a bit-exact bypass, whatever the footswitch says.
+- **Balance** (`multiband_balance`, -1 to 1, default 0): the low band's threshold moves 3 dB up and the high band's 3 dB down at 1, the other way at -1. So the spread is up to 6 dB.
+- **Blend** (`multiband_blend`, default 100 %) and **Output** (`multiband_output`, default 6 dB) work as the compressor's do. The ratio is fixed at 4:1.
+- **Meter:** each band's applied gain reduction is read back (`multiband_reduction_db`), so the display matches what the listener hears.
+- **Saved identities:** the pedal is number 23, and its parameters are the new nested group `multiband_*`. Number 22 is held by a placeholder, `Pedal::Reserved22`, for the DI preamp (ADR 0055), which takes it when it lands. It's never offered in a slot, like the Tuner.
+
+**Still open:** the crossover dip with unequal gains, and whether the slap pump is audible on a real bass. Both need listening, not the tests. The release-mode timings were not recorded.
 
 ## Findings
 

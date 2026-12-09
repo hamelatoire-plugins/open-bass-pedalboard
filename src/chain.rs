@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-pub const KINDS: usize = 22;
+pub const KINDS: usize = 24;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -40,6 +40,11 @@ pub enum Pedal {
     Cab = 20,
     /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
     Crush = 21,
+    /// Held for the DI preamp (ADR 0055) until that lands: never offered for a slot, and a saved
+    /// board that has it loads with that slot empty, as the Tuner's number does.
+    Reserved22 = 22,
+    /// A two-band compressor: the lows and the top each have their own detector (ADR 0056).
+    Multiband = 23,
 }
 
 impl Pedal {
@@ -68,6 +73,8 @@ impl Pedal {
         Pedal::Nam,
         Pedal::Cab,
         Pedal::Crush,
+        Pedal::Reserved22,
+        Pedal::Multiband,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
@@ -276,6 +283,11 @@ mod tests {
         let crush: Order = [Crush, Cab, Nam, Freeze, Merge, Split, Wah];
         assert_eq!(unpack(pack(&crush.into())).order, crush);
         assert_eq!(Pedal::from_index(21), Some(Crush));
+        // The multiband compressor is 23 (ADR 0056), and it loads from a saved board.
+        assert_eq!(Pedal::from_index(23), Some(Multiband));
+        let multiband: Order = [Multiband, Cab, Nam, Freeze, Merge, Split, Wah];
+        assert_eq!(unpack(pack(&multiband.into())).order, multiband);
+        assert_eq!(from_indices(&[23, 20, 19, 16, 18, 17, 15]).map(|l| l.order), Some(multiband));
         let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
         assert_eq!(unpack(pack(&split.into())).order, split);
     }

@@ -2,7 +2,7 @@
 
 A bass pedalboard plugin in VST3 and CLAP (and Audio Unit on macOS), written in Rust with
 [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui. A built-in tuner sits first in the
-chain. Then seven slots, each holding one of nineteen bass-voiced effects, or a Split and Merge that
+chain. Then seven slots, each holding one of twenty bass-voiced effects, or a Split and Merge that
 send the chain down two paths and join it again. Every effect keeps the low end solid. Free software
 under the GPL-3.0-or-later.
 
@@ -43,6 +43,11 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
   gently from a long note. Blend mixes the uncompressed bass back in for parallel compression. A ladder of lights
   shows the gain reduction you hear on its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md),
   [ADR 0026](docs/adr/0026-compressor-detector-and-release-research.md)).
+- **Multiband compressor:** Comp, Balance, Blend and Output. The bass splits at 150 Hz, and the low end and the top each
+  have their own detector and gain reduction, so a slap's top click doesn't pump the lows. Comp sets how far over the
+  threshold the bass goes, and at 0 the pedal is a bypass. Balance moves the threshold of one band against the other,
+  so you choose how hard the top is squashed against the lows. The ratio is fixed at 4:1, and the split is zero latency
+  ([ADR 0056](docs/adr/0056-multiband-compressor-for-bass.md)).
 - **Noise gate:** Threshold, Release, Range (how far a closed gate drops; all the way is silence), Hold (how long it stays open after a note falls away) and a Hum setting (Off, 50 Hz or 60 Hz) that filters mains hum out of the gate's detector only. Its detector looks back 25 ms and has 6 dB of hysteresis, so it doesn't chatter on a dying note
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 

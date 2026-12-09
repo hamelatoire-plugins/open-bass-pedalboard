@@ -42,6 +42,8 @@ fn enable(s: &mut Settings, p: Pedal) {
         Pedal::Crush => s.bitcrusher.on = true,
         Pedal::Cab => s.cab.on = true,
         Pedal::Nam => s.nam.on = true,
+        Pedal::Multiband => s.multiband.on = true,
+        Pedal::Reserved22 => {}
         Pedal::Split | Pedal::Merge => {}
     }
 }

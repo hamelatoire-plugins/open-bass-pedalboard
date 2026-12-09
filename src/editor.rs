@@ -68,6 +68,7 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const MULTIBAND: Color32 = Color32::from_rgb(120, 225, 200);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
@@ -324,7 +325,7 @@ fn header_bar(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let order = layout.order;
     let on_of = |kind: Kind| p.on(kind);
     // An empty slot (the old Tuner kind, ADR 0026) is never on.
-    let lit = |kind: Kind| kind != Kind::Tuner && on_of(kind).value();
+    let lit = |kind: Kind| kind != Kind::Tuner && kind != Kind::Reserved22 && on_of(kind).value();
     let count = order.iter().filter(|&&k| lit(k)).count();
     // A row of lights, one per pedal in chain order, and how many are on.
     let mut x = rect.right();
@@ -742,7 +743,7 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
             ui.set_min_width(190.0);
             ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).size(10.0).color(DIM));
             // The tuner is built into the input (ADR 0026), so it's not a slot's effect.
-            for kind in Kind::ALL.into_iter().filter(|&k| k != Kind::Tuner) {
+            for kind in Kind::ALL.into_iter().filter(|&k| k != Kind::Tuner && k != Kind::Reserved22) {
                 let place = order.iter().position(|&k| k == kind);
                 let current = place == Some(slot);
                 ui.horizontal(|ui| {
@@ -788,7 +789,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Delay => "DELAY",
         Kind::Eq => "GRAPHIC EQ",
         // The tuner is built into the input now (ADR 0026): in a slot, it's an empty slot.
-        Kind::Tuner => "EMPTY SLOT",
+        Kind::Tuner | Kind::Reserved22 => "EMPTY SLOT",
         Kind::Synth => "SYNTH",
         Kind::Fuzz => "FUZZ",
         Kind::Gate => "NOISE GATE",
@@ -803,6 +804,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Multiband => "MULTIBAND",
     }
 }
 
@@ -815,7 +817,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Chorus => CHORUS,
         Kind::Delay => DELAY,
         Kind::Eq => EQ,
-        Kind::Tuner => Color32::from_gray(95),
+        Kind::Tuner | Kind::Reserved22 => Color32::from_gray(95),
         Kind::Synth => SYNTH,
         Kind::Fuzz => FUZZ,
         Kind::Gate => GATE,
@@ -830,6 +832,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Multiband => MULTIBAND,
     }
 }
 
@@ -956,7 +959,7 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         pedal(ui, setter, r, &Pedal { number, name: "GRAPHIC EQ", color: EQ, on: &p.eq.on, hover: "Seven bands for bass, 15 dB up or down each, and a level" });
         eq_panel(ui, setter, r, p);
         }
-        Kind::Tuner => empty_slot(ui, r, number),
+        Kind::Tuner | Kind::Reserved22 => empty_slot(ui, r, number),
         Kind::Synth => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "SYNTH", color: SYNTH, on: &p.synth.on, hover: "A monophonic bass synth that follows the note you play" });
         knobs(ui, setter, r, SYNTH, &[
@@ -1165,6 +1168,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
         if footer_switch(ui, display, if alias { "AA 8TH" } else { "AA 4TH" }, p.bitcrusher.on.value(), "The anti-alias before the held samples. 8TH cuts the alias harder, about 40 dB more, and darkens the top above about 2.7 kHz. 4TH is the crusher's own. Click to switch") {
             set(setter, &p.bitcrusher.alias, !alias);
         }
+        }
+        Kind::Multiband => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "MULTIBAND", color: MULTIBAND, on: &p.multiband.on, hover: "Splits the bass at 150 Hz and compresses the lows and the top on their own detectors, so a slap doesn't pump the lows" });
+        knobs(ui, setter, r, MULTIBAND, &[
+            Knob::new(&p.multiband.amount, "COMP", "How far over the threshold the bass goes. At 0 the pedal is a bypass", p.multiband.amount.preview_normalized(6.0)),
+            Knob::new(&p.multiband.balance, "BALANCE", "Lows against highs: right squashes the top harder, left the lows", p.multiband.balance.preview_normalized(0.0)).short("BAL"),
+            Knob::new(&p.multiband.blend, "BLEND", "How much compressed sound is mixed with the note. 100% is full compression", p.multiband.blend.preview_normalized(1.0)).short("BLND"),
+            Knob::new(&p.multiband.output, "OUTPUT", "The level out of the pedal, to make up what the compression takes off", p.multiband.output.preview_normalized(6.0)).short("OUT"),
+        ]);
+        multiband_display(ui, display, p, shared);
         }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
@@ -1960,6 +1973,15 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
 
 /// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
 /// engine uses: one cycle of a sine, held and rounded to the bit depth.
+/// The two bands' gain reduction at the end of the last block (ADR 0056), the low band first.
+fn multiband_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {
+    let on = p.multiband.on.value();
+    let (painter, color) = screen(ui, rect, MULTIBAND, on);
+    let [low, high] = [0, 1].map(|band| if on { shared.multiband_reduction_db[band].load(Ordering::Relaxed) } else { 0.0 });
+    caption(&painter, rect, "REDUCTION");
+    value_text(&painter, rect, format!("LOW {low:.1}  HIGH {high:.1} dB"), color);
+}
+
 fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, CRUSH, p.bitcrusher.on.value());
     let bits = p.bitcrusher.bits.value();

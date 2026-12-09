@@ -2,6 +2,8 @@
 //! compressor, octaver, overdrive, envelope filter, chorus, delay, EQ (ADR 0003).
 
 use crate::chain::{Layout, Order, Pedal};
+pub use crate::multiband::MultibandSettings;
+use crate::multiband::Multiband;
 pub use crate::amp::*;
 use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble, BBD_TONE_HZ};
 use crate::auto_gain::AutoGain;
@@ -149,6 +151,7 @@ pub struct Settings {
     pub wah: WahSettings,
     pub freeze: FreezeSettings,
     pub bitcrusher: BitcrusherSettings,
+    pub multiband: MultibandSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
     pub nam: NamSettings,
@@ -203,6 +206,7 @@ impl Default for Settings {
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
+            multiband: MultibandSettings { on: false, amount_db: 6.0, balance: 0.0, blend: 1.0, output_db: 6.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
             nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, crossover_hz: NAM_DEFAULT_HZ, normalize: true },
@@ -1316,6 +1320,8 @@ pub struct Readout {
     /// The gain auto gain is applying, in dB.
     pub auto_gain_db: f32,
     pub comp_reduction_db: f32,
+    /// The multiband compressor's gain reduction for its low band and high band, in dB (ADR 0056).
+    pub multiband_reduction_db: [f32; 2],
     pub filter_cutoff_hz: f32,
     /// The tuner's note in Hz, or 0 with none.
     pub tuner_hz: f32,
@@ -1366,6 +1372,7 @@ pub struct Board {
     wah: Wah,
     freeze: Freeze,
     bitcrusher: Bitcrusher,
+    multiband: Multiband,
     splitter: Splitter,
     merger: Merger,
     nam: NamPedal,
@@ -1418,6 +1425,7 @@ impl Board {
             wah: Wah::new(sample_rate),
             freeze: Freeze::new(sample_rate),
             bitcrusher: Bitcrusher::new(sample_rate),
+            multiband: Multiband::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
             nam: NamPedal::new(sample_rate),
@@ -1453,6 +1461,7 @@ impl Board {
         self.wah.reset();
         self.freeze.reset();
         self.bitcrusher.reset();
+        self.multiband.reset();
         self.splitter.reset();
         self.nam.reset();
         self.cab.reset();
@@ -1529,9 +1538,10 @@ impl Board {
             Pedal::Reverb => self.reverb.reset(),
             Pedal::Wah => self.wah.reset(),
             Pedal::Crush => self.bitcrusher.reset(),
+            Pedal::Multiband => self.multiband.reset(),
             Pedal::Nam => self.nam.reset(),
             Pedal::Cab => self.cab.reset(),
-            Pedal::Freeze | Pedal::Tuner | Pedal::Split | Pedal::Merge => {}
+            Pedal::Freeze | Pedal::Tuner | Pedal::Reserved22 | Pedal::Split | Pedal::Merge => {}
         }
     }
 
@@ -1557,6 +1567,7 @@ impl Board {
         self.wah.set(&s.wah);
         self.freeze.set(&s.freeze);
         self.bitcrusher.set(&s.bitcrusher);
+        self.multiband.set(&s.multiband);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
         self.auto.set(s.auto_gain);
@@ -1598,7 +1609,7 @@ impl Board {
             Pedal::Delay => self.delay.fade.off(),
             Pedal::Eq => self.eq.fade.off(),
             // The tuner is built in, before the slots (ADR 0026); in a slot it's an empty slot.
-            Pedal::Tuner => true,
+            Pedal::Tuner | Pedal::Reserved22 => true,
             Pedal::Synth => self.synth.fade.off(),
             Pedal::Fuzz => self.fuzz.fade.off(),
             Pedal::Gate => self.gate.fade.off(),
@@ -1609,6 +1620,7 @@ impl Board {
             Pedal::Wah => self.wah.fade.off(),
             Pedal::Freeze => self.freeze.fade.off(),
             Pedal::Crush => self.bitcrusher.fade.off(),
+            Pedal::Multiband => self.multiband.fade.off(),
             Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
             Pedal::Cab => self.cab.fade.off(),
             Pedal::Split | Pedal::Merge => true,
@@ -1633,7 +1645,7 @@ impl Board {
             Pedal::Chorus => self.chorus.process(frame, n),
             Pedal::Delay => self.delay.process(frame, n),
             Pedal::Eq => self.eq.process(frame, n),
-            Pedal::Tuner => {}
+            Pedal::Tuner | Pedal::Reserved22 => {}
             Pedal::Synth => self.synth.process(frame, n),
             Pedal::Fuzz => self.fuzz.process(frame, n),
             Pedal::Gate => self.gate.process(frame, n),
@@ -1644,6 +1656,7 @@ impl Board {
             Pedal::Wah => self.wah.process(frame, n),
             Pedal::Freeze => self.freeze.process(frame, n),
             Pedal::Crush => self.bitcrusher.process(frame, n),
+            Pedal::Multiband => self.multiband.process(frame, n),
             // These run a chunk at a time, in `run_chunk`.
             Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
         }
@@ -1831,6 +1844,7 @@ impl Board {
         Readout {
             auto_gain_db: self.auto.gain_db(),
             comp_reduction_db: self.comp.reduction_db,
+            multiband_reduction_db: self.multiband.reduction_db,
             filter_cutoff_hz: self.filter.cutoff,
             tuner_hz: self.tuner.freq(),
             tuner_fit_hz: self.tuner.fit_hz(),

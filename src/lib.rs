@@ -19,6 +19,7 @@ pub mod nam;
 pub mod resample;
 pub mod chain;
 pub mod effects;
+pub mod multiband;
 pub mod pitch;
 // Test-only pitch shifter research (ADR 0057); not part of the plugin.
 #[cfg(test)]
@@ -44,9 +45,6 @@ pub mod cabinet;
 mod oversampling_research;
 #[cfg(test)]
 mod compat_research;
-// Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
-#[cfg(test)]
-mod multiband_research;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
 // Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
 #[cfg(test)]
@@ -93,7 +91,7 @@ pub mod midi_research;
 mod gain_staging_research;
 
 use pedals::{
-    Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
+    Board, CabSettings, MultibandSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
     SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
     COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
@@ -117,6 +115,8 @@ pub struct Shared {
     pub output_peak: [AtomicF32; MAX_CHANNELS],
     /// The compressor's gain reduction at the end of the last block, in dB (0 or below).
     pub comp_reduction_db: AtomicF32,
+    /// The multiband compressor's low and high band reduction, in dB (ADR 0056).
+    pub multiband_reduction_db: [AtomicF32; 2],
     /// The envelope filter's cutoff at the end of the last block, in Hz.
     pub filter_cutoff_hz: AtomicF32,
     pub channels: AtomicUsize,
@@ -137,6 +137,7 @@ impl Default for Shared {
             input_peak: std::array::from_fn(|_| AtomicF32::new(FLOOR_DB)),
             output_peak: std::array::from_fn(|_| AtomicF32::new(FLOOR_DB)),
             comp_reduction_db: AtomicF32::new(0.0),
+            multiband_reduction_db: std::array::from_fn(|_| AtomicF32::new(0.0)),
             filter_cutoff_hz: AtomicF32::new(0.0),
             channels: AtomicUsize::new(2),
             tuner_hz: AtomicF32::new(0.0),
@@ -921,6 +922,24 @@ pub struct FreezeParams {
     pub octave_up: BoolParam,
 }
 
+/// The multiband compressor's controls (ADR 0056): new ids, so the saved sessions and presets
+/// that come before it load unchanged.
+#[derive(Params)]
+pub struct MultibandParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    /// How far over the fixed threshold the bass goes, 0 to 24 dB; 0 is a bit-exact bypass.
+    #[id = "amount"]
+    pub amount: FloatParam,
+    /// Lows against Highs: -1 to 1, 0 is equal.
+    #[id = "balance"]
+    pub balance: FloatParam,
+    #[id = "blend"]
+    pub blend: FloatParam,
+    #[id = "output"]
+    pub output: FloatParam,
+}
+
 #[derive(Params)]
 pub struct BitcrusherParams {
     #[id = "on"]
@@ -1004,6 +1023,8 @@ pub struct BassPedalboardParams {
     pub freeze: FreezeParams,
     #[nested(id_prefix = "crush", group = "Bitcrusher")]
     pub bitcrusher: BitcrusherParams,
+    #[nested(id_prefix = "multiband", group = "Multiband")]
+    pub multiband: MultibandParams,
     #[nested(id_prefix = "split", group = "Split")]
     pub split: SplitParams,
     #[nested(id_prefix = "merge", group = "Merge")]
@@ -1341,6 +1362,15 @@ impl Default for BassPedalboardParams {
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
                 alias: BoolParam::new("Bitcrusher alias filter", d.bitcrusher.alias),
             },
+            multiband: MultibandParams {
+                on: BoolParam::new("Multiband", d.multiband.on),
+                amount: db_param("Multiband amount", d.multiband.amount_db, 0.0, 24.0),
+                balance: FloatParam::new("Multiband balance", d.multiband.balance, FloatRange::Linear { min: -1.0, max: 1.0 })
+                    .with_smoother(SmoothingStyle::Linear(30.0))
+                    .with_value_to_string(Arc::new(|v| format!("{v:+.2}"))),
+                blend: percent("Multiband blend", d.multiband.blend),
+                output: db_param("Multiband output", d.multiband.output_db, -24.0, 12.0),
+            },
             split: SplitParams {
                 on: BoolParam::new("Split", d.split.on),
                 crossover: BoolParam::new("Split crossover", d.split.crossover),
@@ -1406,7 +1436,8 @@ impl BassPedalboardParams {
             P::Chorus => &self.chorus.on,
             P::Delay => &self.delay.on,
             P::Eq => &self.eq.on,
-            P::Tuner => &self.tuner.on,
+            P::Tuner | P::Reserved22 => &self.tuner.on,
+            P::Multiband => &self.multiband.on,
             P::Synth => &self.synth.on,
             P::Fuzz => &self.fuzz.on,
             P::Gate => &self.gate.on,
@@ -1598,6 +1629,13 @@ impl BassPedalboardParams {
                 level_db: self.bitcrusher.level.value(),
                 alias: self.bitcrusher.alias.value(),
             },
+            multiband: MultibandSettings {
+                on: self.multiband.on.value(),
+                amount_db: self.multiband.amount.value(),
+                balance: self.multiband.balance.value(),
+                blend: self.multiband.blend.value(),
+                output_db: self.multiband.output.value(),
+            },
             split: SplitSettings {
                 on: self.split.on.value(),
                 crossover: self.split.crossover.value(),
@@ -1784,6 +1822,9 @@ impl Plugin for OpenBassPedalboard {
         }
         let readout = board.readout();
         shared.comp_reduction_db.store(readout.comp_reduction_db, Ordering::Relaxed);
+        for (store, &db) in shared.multiband_reduction_db.iter().zip(&readout.multiband_reduction_db) {
+            store.store(db, Ordering::Relaxed);
+        }
         shared.filter_cutoff_hz.store(readout.filter_cutoff_hz, Ordering::Relaxed);
         shared.tuner_hz.store(readout.tuner_hz, Ordering::Relaxed);
         shared.tuner_fit_hz.store(readout.tuner_fit_hz, Ordering::Relaxed);
