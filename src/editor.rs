@@ -1335,8 +1335,15 @@ fn pedal(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, pedal: &Pedal) -> 
     let label_color = if on { mix(color, Color32::WHITE, 0.5) } else { DIM };
     painter.text(Pos2::new(rect.left() + 14.0, centre.y), Align2::LEFT_CENTER, if on { "ON" } else { "OFF" }, FontId::proportional(11.0), label_color);
 
-    Rect::from_min_max(Pos2::new(rect.left() + 10.0, rect.top() + 120.0), Pos2::new(rect.right() - 10.0, rect.bottom() - 60.0))
+    // The display ends above the footswitch's top edge, leaving room for two rows of footer switches.
+    Rect::from_min_max(Pos2::new(rect.left() + 10.0, rect.top() + 120.0), Pos2::new(rect.right() - 10.0, rect.bottom() - FOOTER_BOTTOM))
 }
+
+/// Where a pedal's display ends, leaving room under it for the footer (two rows at most) above the footswitch.
+const FOOTER_BOTTOM: f32 = 100.0;
+/// The footer's first row sits this far under the display, and each switch is 18 pixels high.
+const FOOTER_TOP: f32 = 4.0;
+const FOOTER_ROW_GAP: f32 = 2.0;
 
 struct Knob<'a> {
     param: &'a FloatParam,
@@ -1566,17 +1573,37 @@ fn filter_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassP
 /// Returns true when clicked.
 /// Several footer switches in a row under the display, right-aligned. Returns the one clicked, if any.
 fn footer_row(ui: &mut egui::Ui, display: Rect, items: &[(&str, bool, &str)], on: bool) -> Option<usize> {
-    let mut right = display.right();
-    let mut clicked = None;
-    for (i, (text, value, hover)) in items.iter().enumerate().rev() {
-        let width = (text.chars().count() as f32 * 7.0 + 18.0).max(42.0);
-        let button = Rect::from_min_size(Pos2::new(right - width, display.bottom() + 21.0), Vec2::new(width, 18.0));
-        let color = if on && *value { TEXT } else { LABEL };
-        let text = egui::RichText::new(*text).size(10.0).color(color);
-        if ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(*hover).clicked() {
-            clicked = Some(i);
+    // Fill the rows left to right; a switch that wouldn't fit the display's width starts the second row.
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut used = 0.0f32;
+    for (i, (text, _, _)) in items.iter().enumerate() {
+        let width = footer_width(text);
+        let empty = rows.last().is_none_or(|row| row.is_empty());
+        if empty || used + 4.0 + width <= display.width() {
+            used += if empty { width } else { 4.0 + width };
+            if let Some(row) = rows.last_mut() {
+                row.push(i);
+            }
+        } else {
+            rows.push(vec![i]);
+            used = width;
         }
-        right = button.left() - 4.0;
+    }
+    let mut clicked = None;
+    for (r, row) in rows.iter().enumerate() {
+        let y = display.bottom() + FOOTER_TOP + r as f32 * (18.0 + FOOTER_ROW_GAP);
+        let mut right = display.right();
+        for &i in row.iter().rev() {
+            let (text, value, hover) = items[i];
+            let width = footer_width(text);
+            let button = Rect::from_min_size(Pos2::new(right - width, y), Vec2::new(width, 18.0));
+            let color = if on && value { TEXT } else { LABEL };
+            let label = egui::RichText::new(text).size(10.0).color(color);
+            if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(40))).on_hover_text(hover).clicked() {
+                clicked = Some(i);
+            }
+            right = button.left() - 4.0;
+        }
     }
     clicked
 }
@@ -1589,7 +1616,7 @@ fn footer_switch_at(ui: &mut egui::Ui, display: Rect, right: bool, text: &str, o
     // 42 pixels is enough for the usual words; a longer one (X-OVER) gets the room it needs.
     let width = footer_width(text);
     let x = if right { display.right() - width } else { display.left() };
-    let button = Rect::from_min_size(Pos2::new(x, display.bottom() + 21.0), Vec2::new(width, 18.0));
+    let button = Rect::from_min_size(Pos2::new(x, display.bottom() + FOOTER_TOP), Vec2::new(width, 18.0));
     let text = egui::RichText::new(text).size(10.0).color(if on { TEXT } else { LABEL });
     ui.put(button, egui::Button::new(text).fill(Color32::from_gray(40))).on_hover_text(hover).clicked()
 }
@@ -2242,41 +2269,41 @@ fn cab_display(ui: &mut egui::Ui, rect: Rect, p: &BassPedalboardParams, files: &
     };
     painter.add(Path::line(points, Stroke::new(2.0, color)));
     if built_in {
-        painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, "BUILT-IN", FontId::proportional(9.0), DIM);
+        display_tag(&painter, plot, "BUILT-IN");
     } else {
-        painter.text(plot.right_bottom(), Align2::RIGHT_BOTTOM, format!("{:.0} ms", status.seconds * 1000.0), FontId::proportional(9.0), DIM);
+        display_tag(&painter, plot, &format!("{:.0} ms", status.seconds * 1000.0));
     }
 }
 
+/// A small label at the top of a display, on a dark pill so the cut-off shading's edges and the
+/// curve don't run through it.
+fn display_tag(painter: &egui::Painter, plot: Rect, text: &str) {
+    let size = painter.layout_no_wrap(text.to_owned(), FontId::proportional(9.0), DIM).size();
+    let pill = Rect::from_center_size(Pos2::new(plot.center().x, plot.top() + 3.0 + size.y / 2.0 + 1.0), size + Vec2::new(8.0, 2.0));
+    painter.rect_filled(pill, 3.0, Color32::from_black_alpha(170));
+    painter.text(pill.center(), Align2::CENTER_CENTER, text, FontId::proportional(9.0), DIM);
+}
+
 /// The built-in cabinet's speaker, enclosure and mic (ADR 0040), each clicked to the next one.
-/// They sit under the display, as the other pedals' footer switches do.
+/// They sit in the pedal's footer, as the other pedals' footer switches do.
 fn cab_selectors(ui: &mut egui::Ui, setter: &ParamSetter, display: Rect, p: &BassPedalboardParams) {
     const SPEAKERS: [&str; cabinet::TYPES] = ["8x10", "4x10", "1x15", "2x12"];
     const ENCLOSURES: [&str; cabinet::ENCLOSURES] = ["PORTED", "SEALED"];
     const MICS: [&str; cabinet::MICS] = ["ON NEAR", "ON FAR", "OFF NEAR", "OFF FAR"];
     let on = p.cab.on.value();
-    let y = display.bottom() + 21.0;
-    let mut x = display.left();
     let speaker = p.cab.cab_type.value() as usize;
     let enclosure = p.cab.enclosure.value() as usize;
     let mic = p.cab.mic.value() as usize;
     let items = [
-        (SPEAKERS[speaker], "The built-in cabinet's speaker: a small one is brighter, a big one darker. Click for the next one"),
-        (ENCLOSURES[enclosure], "Ported: a vented box, tighter at the tuning with a bass bump. Sealed: a softer, tighter bottom. Click to switch"),
-        (MICS[mic], "The mic: on the cone's axis or off it, and near the grille (a bass lift) or far. Click for the next one"),
+        (SPEAKERS[speaker], true, "The built-in cabinet's speaker: a small one is brighter, a big one darker. Click for the next one"),
+        (ENCLOSURES[enclosure], true, "Ported: a vented box, tighter at the tuning with a bass bump. Sealed: a softer, tighter bottom. Click to switch"),
+        (MICS[mic], true, "The mic: on the cone's axis or off it, and near the grille (a bass lift) or far. Click for the next one"),
     ];
-    for (i, (text, hover)) in items.into_iter().enumerate() {
-        let width = (text.chars().count() as f32 * 6.5 + 14.0).max(34.0);
-        let button = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 18.0));
-        let label = egui::RichText::new(text).size(9.5).color(if on { TEXT } else { LABEL });
-        if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(40))).on_hover_text(hover).clicked() {
-            match i {
-                0 => set(setter, &p.cab.cab_type, CabTypeParam::from_index((speaker + 1) % cabinet::TYPES)),
-                1 => set(setter, &p.cab.enclosure, CabEnclosureParam::from_index((enclosure + 1) % cabinet::ENCLOSURES)),
-                _ => set(setter, &p.cab.mic, CabMicParam::from_index((mic + 1) % cabinet::MICS)),
-            }
-        }
-        x += width + 4.0;
+    match footer_row(ui, display, &items, on) {
+        Some(0) => set(setter, &p.cab.cab_type, CabTypeParam::from_index((speaker + 1) % cabinet::TYPES)),
+        Some(1) => set(setter, &p.cab.enclosure, CabEnclosureParam::from_index((enclosure + 1) % cabinet::ENCLOSURES)),
+        Some(_) => set(setter, &p.cab.mic, CabMicParam::from_index((mic + 1) % cabinet::MICS)),
+        None => {}
     }
 }
 

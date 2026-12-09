@@ -3,6 +3,9 @@ use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+// The update check's research prototype (ADR 0051): test-only, no network calls.
+#[cfg(test)]
+mod update_check_research;
 mod editor;
 pub mod amp;
 pub mod analogue;
@@ -17,6 +20,9 @@ pub mod resample;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
+// Test-only pitch shifter research (ADR 0057); not part of the plugin.
+#[cfg(test)]
+pub mod pitch_shift_research;
 // The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
 pub mod stretch_fit;
 pub mod layout;
@@ -25,6 +31,9 @@ pub mod dsp;
 pub mod pedals;
 pub mod preset_menu;
 pub mod user_presets;
+// The factory presets research (ADR 0063): test-only, nothing here ships.
+#[cfg(test)]
+pub mod factory_presets_research;
 // The bitcrusher's DSP (ADR 0025), copied unchanged from Open Bitcrusher.
 pub mod crusher;
 pub mod filter;
@@ -32,6 +41,14 @@ pub mod quantize;
 pub mod cabinet;
 #[cfg(test)]
 mod listening_research;
+#[cfg(test)]
+mod ab_research;
+// Test-only prototypes for ADR 0068 (accessibility). Not shipped.
+#[cfg(test)]
+mod accessibility_research;
+// MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
+#[cfg(test)]
+pub mod midi_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
