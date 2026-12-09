@@ -925,13 +925,14 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             let labels = [
                 (format!("SYNC {}", DelayDivisionParam::variants()[division as usize]), p.delay.sync.value(), "Click for the next note length. It applies when Sync is on"),
                 (format!("REL {:.1} s", release), true, "How long the repeats take to come back after the bass stops. Click for the next setting"),
+                (String::from("TRAILS"), p.delay.trails.value(), "The repeats ring out after the footswitch goes off, instead of stopping (ADR 0062). Click to switch"),
             ];
             let items: Vec<(&str, bool, &str)> = labels.iter().map(|(t, v, h)| (t.as_str(), *v, *h)).collect();
             if let Some(i) = footer_row(ui, display, &items, p.delay.on.value()) {
-                if i == 0 {
-                    set(setter, &p.delay.division, next_division);
-                } else {
-                    set(setter, &p.delay.duck_release, next_release);
+                match i {
+                    0 => set(setter, &p.delay.division, next_division),
+                    1 => set(setter, &p.delay.duck_release, next_release),
+                    _ => set(setter, &p.delay.trails, !p.delay.trails.value()),
                 }
             }
         } else {

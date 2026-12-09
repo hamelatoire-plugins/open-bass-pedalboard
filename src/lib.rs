@@ -58,9 +58,6 @@ mod ab_research;
 // Host compatibility research (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
 mod hosts_research;
-// Test-only spillover (trails) measurements for ADR 0062; nothing here runs in the plugin.
-#[cfg(test)]
-mod spillover_research;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
@@ -478,6 +475,9 @@ pub struct DelayParams {
     pub duck_depth: FloatParam,
     #[id = "duck_release"]
     pub duck_release: FloatParam,
+    /// The repeats ring out after the footswitch goes off. A new id (ADR 0062).
+    #[id = "trails"]
+    pub trails: BoolParam,
     #[id = "sync"]
     pub sync: BoolParam,
     #[id = "division"]
@@ -847,6 +847,9 @@ pub struct ReverbParams {
     pub legacy_engine: EnumParam<effects::ReverbEngine>,
     #[id = "duck"]
     pub duck: FloatParam,
+    /// The tail rings out after the footswitch goes off. A new id (ADR 0062).
+    #[id = "trails"]
+    pub trails: BoolParam,
 }
 
 /// The wah's ranges (ADR 0037). The variant ids are saved in sessions; add new ones at the end,
@@ -1200,6 +1203,7 @@ impl Default for BassPedalboardParams {
                 duck_release: FloatParam::new("Duck release", d.delay.duck_release_s, FloatRange::Linear { min: 0.05, max: 2.0 })
                     .with_unit(" s")
                     .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                trails: BoolParam::new("Delay trails", d.delay.trails),
                 sync: BoolParam::new("Delay sync", d.delay.sync),
                 division: EnumParam::new("Delay division", DelayDivisionParam::nearest(d.delay.sync_beats)),
                 mod_depth: FloatParam::new("Delay mod depth", d.delay.mod_ms, FloatRange::Linear { min: 0.0, max: 2.0 })
@@ -1305,6 +1309,7 @@ impl Default for BassPedalboardParams {
                 mix: percent("Reverb mix", d.reverb.mix),
                 legacy_engine: EnumParam::new("Reverb network (v1)", effects::ReverbEngine::Dense).hide(),
                 duck: percent("Reverb duck", d.reverb.duck),
+                trails: BoolParam::new("Reverb trails", d.reverb.trails),
             },
             wah: WahParams {
                 on: BoolParam::new("Wah", d.wah.on),
@@ -1491,6 +1496,7 @@ impl BassPedalboardParams {
                 sync_beats: self.delay.division.value().beats(),
                 mod_ms: self.delay.mod_depth.value(),
                 mod_hz: self.delay.mod_rate.value(),
+                trails: self.delay.trails.value(),
             },
             eq: EqSettings { on: self.eq.on.value(), bands_db: self.eq.bands().map(|b| b.value()), level_db: self.eq.level.value() },
             tuner: TunerSettings { on: self.tuner.on.value(), mute: self.tuner.mute.value(), reference_hz: self.tuner.reference.value() },
@@ -1571,6 +1577,7 @@ impl BassPedalboardParams {
                 low_cut: self.reverb.low_cut.value(),
                 mix: self.reverb.mix.value(),
                 duck: self.reverb.duck.value(),
+                trails: self.reverb.trails.value(),
             },
             wah: WahSettings {
                 on: self.wah.on.value(),

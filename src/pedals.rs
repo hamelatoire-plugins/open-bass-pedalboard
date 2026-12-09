@@ -8,7 +8,7 @@ use crate::auto_gain::AutoGain;
 use crate::loading::Engines;
 use std::sync::Arc;
 pub use crate::effects::*;
-use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
+use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Trail};
 use std::f32::consts::TAU;
 
 pub const MAX_CHANNELS: usize = 2;
@@ -112,6 +112,8 @@ pub struct DelaySettings {
     /// A sine on the delay time: depth in ms and rate in Hz.
     pub mod_ms: f32,
     pub mod_hz: f32,
+    /// The repeats ring out after the footswitch goes off, instead of stopping (ADR 0062).
+    pub trails: bool,
 }
 
 /// The delay's extra controls, where they're off or at the old sound's values (ADR 0042).
@@ -181,6 +183,7 @@ impl Default for Settings {
                 sync_beats: 0.75,
                 mod_ms: 0.0,
                 mod_hz: 0.5,
+                trails: true,
             },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
             tuner: TunerSettings { on: false, mute: true, reference_hz: 440.0 },
@@ -199,7 +202,7 @@ impl Default for Settings {
                 sync: TremoloSync::Free,
             },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end. The Dense network is the default (ADR 0032).
-            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0 },
+            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0, trails: true },
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
@@ -912,6 +915,11 @@ struct Delay {
     glide: f64,
     feedback: f32,
     mix: f32,
+    /// The tail after the footswitch goes off (ADR 0062), and whether a switch-off starts one.
+    trail: Trail,
+    trails: bool,
+    /// Set while the pedal is off the chain (moved out): it trails out and doesn't take the footswitch.
+    out: bool,
 }
 
 pub const MAX_DELAY_MS: f32 = 2000.0;
@@ -966,13 +974,22 @@ impl Delay {
             glide: one_pole(sr, 0.05) as f64,
             feedback: 0.3,
             mix: 0.25,
+            trail: Trail::default(),
+            trails: true,
+            out: false,
         }
     }
 
     /// The controls for the next block. Coefficients change in place, so a moving knob doesn't
     /// click, and nothing here allocates.
     fn set(&mut self, s: &DelaySettings, tempo: Option<f32>) {
-        self.fade.set(s.on);
+        let on = s.on && !self.out;
+        // A switch-off with trails on starts the tail (ADR 0062): the pedal keeps running.
+        if self.fade.wants_on() && !on && s.trails {
+            self.trail.start();
+        }
+        self.fade.set(on);
+        self.trails = s.trails;
         self.tempo = tempo;
         self.time_ms = s.time_ms.clamp(1.0, MAX_DELAY_MS);
         self.sync = s.sync;
@@ -1015,10 +1032,17 @@ impl Delay {
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
-        let fade = self.fade.next();
-        if fade == 0.0 {
+        // The footswitch's fade feeds the input, so the repeats die out with it, while a tail
+        // keeps the wet at full level until it parks (ADR 0062).
+        let send = self.fade.next();
+        if self.fade.wants_on() && send == 1.0 {
+            self.trail.stop();
+        }
+        if send == 0.0 && !self.trail.active {
             return;
         }
+        let wet_level = if self.trail.active { 1.0 } else { send };
+        let mut level = 0.0f32;
         self.current += (self.target - self.current) * self.glide;
         // The transport wobbles once per sample, for both channels, and so does the modulation.
         let wobble = self.wobble.next(self.sr) * self.wobble_scale;
@@ -1058,7 +1082,7 @@ impl Delay {
                 fb = self.low_cut[c].process(fb);
             }
             // The tape loop rounds off the loud repeats; quiet ones pass at unity.
-            let mut write = *x + tape_saturate(fb * self.feedback);
+            let mut write = *x * send + tape_saturate(fb * self.feedback);
             if self.bbd {
                 let aa = self.bbd_in[c].process(write);
                 if clock {
@@ -1067,8 +1091,12 @@ impl Delay {
                 write = self.bbd_hold[c];
             }
             line.push(write);
-            let out = *x + echo * self.mix * gain;
-            *x += (out - *x) * fade;
+            let wet = echo * self.mix * gain;
+            level = level.max(wet.abs());
+            *x += wet * wet_level;
+        }
+        if self.trail.active && !self.fade.wants_on() {
+            self.trail.step(level, self.sr);
         }
     }
 
@@ -1084,6 +1112,25 @@ impl Delay {
         self.duck_env = 0.0;
         self.mod_phase = 0.0;
         self.wobble.reset();
+        self.trail.stop();
+    }
+
+    /// Off, and with no tail left to ring out: the board can bypass it (ADR 0062).
+    fn idle(&self) -> bool {
+        self.fade.off() && !self.trail.active
+    }
+
+    /// Moved off the chain: a pedal that was on trails out, as if switched off.
+    fn leave(&mut self) {
+        if self.fade.wants_on() && self.trails {
+            self.trail.start();
+        }
+        self.out = true;
+        self.fade.set(false);
+    }
+
+    fn join(&mut self) {
+        self.out = false;
     }
 }
 
@@ -1386,6 +1433,8 @@ pub struct Board {
 
 /// How long the output takes to fade out, and back in, when the board changes.
 pub const SWAP_FADE_MS: f32 = 5.0;
+/// The pedals whose tails ring out after they're switched off (ADR 0062).
+const TRAILING: [Pedal; 2] = [Pedal::Delay, Pedal::Reverb];
 
 impl Board {
     pub fn new(sample_rate: f32) -> Self {
@@ -1595,7 +1644,7 @@ impl Board {
             Pedal::Drive => self.drive.fade.off(),
             Pedal::Filter => self.filter.fade.off(),
             Pedal::Chorus => self.chorus.fade.off(),
-            Pedal::Delay => self.delay.fade.off(),
+            Pedal::Delay => self.delay.idle(),
             Pedal::Eq => self.eq.fade.off(),
             // The tuner is built in, before the slots (ADR 0026); in a slot it's an empty slot.
             Pedal::Tuner => true,
@@ -1605,7 +1654,7 @@ impl Board {
             Pedal::Phaser => self.phaser.fade.off(),
             Pedal::Flanger => self.flanger.fade.off(),
             Pedal::Tremolo => self.tremolo.fade.off(),
-            Pedal::Reverb => self.reverb.fade.off(),
+            Pedal::Reverb => self.reverb.idle(),
             Pedal::Wah => self.wah.fade.off(),
             Pedal::Freeze => self.freeze.fade.off(),
             Pedal::Crush => self.bitcrusher.fade.off(),
@@ -1615,12 +1664,23 @@ impl Board {
         }
     }
 
-    /// True when nothing on the board or about to be on it would change the sound.
+    /// True when nothing on the board or about to be on it would change the sound. A tail
+    /// still ringing out, in the chain or moved off it, counts as sound (ADR 0062).
     fn all_off(&self) -> bool {
         self.tuner.fade.off()
             && !self.active.split
             && !self.next.split
+            && !TRAILING.iter().any(|&p| self.trailing(p))
             && self.active.layout.order.iter().chain(&self.next.layout.order).all(|&p| self.pedal_off(p))
+    }
+
+    /// Whether `pedal` is still ringing out its tail (ADR 0062).
+    fn trailing(&self, pedal: Pedal) -> bool {
+        match pedal {
+            Pedal::Delay => self.delay.trail.active,
+            Pedal::Reverb => self.reverb.trail.active,
+            _ => false,
+        }
     }
 
     /// Runs one pedal on `frame`. Split and Merge do nothing here; `run_paths` handles them.
@@ -1773,12 +1833,27 @@ impl Board {
     }
 
     /// Makes the pending change. A pedal that joins the chain wasn't running, so it starts
-    /// from silence rather than from the state it was left in.
+    /// from silence rather than from the state it was left in. A pedal that leaves the chain
+    /// is switched off, so a tail that was on rings out (ADR 0062).
     fn make_change(&mut self) {
         let old = self.active.layout.order;
         self.active = self.next;
+        for pedal in old {
+            if !self.active.layout.order.contains(&pedal) {
+                match pedal {
+                    Pedal::Delay => self.delay.leave(),
+                    Pedal::Reverb => self.reverb.leave(),
+                    _ => {}
+                }
+            }
+        }
         for pedal in self.active.layout.order {
             if !old.contains(&pedal) {
+                match pedal {
+                    Pedal::Delay => self.delay.join(),
+                    Pedal::Reverb => self.reverb.join(),
+                    _ => {}
+                }
                 self.reset_pedal(pedal);
             }
         }
@@ -1800,6 +1875,12 @@ impl Board {
             self.run_paths(&setup.layout, frames, n);
         } else {
             for pedal in setup.layout.order {
+                self.run_chunk(pedal, frames, n);
+            }
+        }
+        // A pedal moved off the chain rings out its tail after the chain (ADR 0062).
+        for pedal in TRAILING {
+            if self.trailing(pedal) && !setup.layout.order.contains(&pedal) {
                 self.run_chunk(pedal, frames, n);
             }
         }
@@ -1910,31 +1991,119 @@ mod tests {
         }
     }
 
+    /// The chain with only `pedal` in slot 0; the other slots are empty (the Tuner, ADR 0026).
+    fn only(pedal: Pedal) -> Layout {
+        let mut order = [Pedal::Tuner; 7];
+        order[0] = pedal;
+        order.into()
+    }
+
+    fn set_pedal(s: &mut Settings, pedal: Pedal, on: bool) {
+        match pedal {
+            Pedal::Delay => s.delay.on = on,
+            Pedal::Reverb => s.reverb.on = on,
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn a_pedal_switched_back_on_does_not_replay_its_old_sound() {
-        // A burst through the delay and the reverb, switched off at its end, then back on two
-        // seconds later with nothing playing: nothing from before may come back (ADR 0062).
-        for which in ["delay", "reverb"] {
+        // A burst through the delay and the reverb, switched off at its end, then back on with
+        // nothing playing: nothing from before may come back (ADR 0062). The tail rings out for up
+        // to six seconds before the pedal parks, so the silence is longer than that: the memory
+        // is cleared only once the pedal has parked.
+        for pedal in [Pedal::Delay, Pedal::Reverb] {
             let mut s = Settings::default();
-            let set = |s: &mut Settings, on: bool| match which {
-                "delay" => s.delay.on = on,
-                _ => s.reverb.on = on,
-            };
-            set(&mut s, true);
+            set_pedal(&mut s, pedal, true);
             let mut board = Board::new(SR);
+            board.set_order(&only(pedal));
             board.set_block(&s);
             let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
             run_blocks(&mut board, &burst, 256);
-            set(&mut s, false);
+            set_pedal(&mut s, pedal, false);
             board.set_block(&s);
-            let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 2.0) as usize];
+            let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 7.0) as usize];
             run_blocks(&mut board, &silence, 256);
-            set(&mut s, true);
+            set_pedal(&mut s, pedal, true);
             board.set_block(&s);
             let after = run_blocks(&mut board, &silence[..(SR * 0.5) as usize], 256);
             let peak = after.iter().flat_map(|f| f.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
-            assert!(peak < 1e-6, "{which} replayed its old buffer: peak {peak}");
+            assert!(peak < 1e-6, "{pedal:?} replayed its old buffer: peak {peak}");
         }
+    }
+
+    #[test]
+    fn a_delay_and_a_reverb_ring_out_then_park_into_a_bit_exact_bypass() {
+        // Switched off the moment its input stops, the tail is still there for half a second
+        // and more, and after the six-second cap the pedal is parked and the board is bypassed.
+        for pedal in [Pedal::Delay, Pedal::Reverb] {
+            let mut s = Settings::default();
+            set_pedal(&mut s, pedal, true);
+            s.delay.feedback = 0.6;
+            s.delay.mix = 0.5;
+            s.delay.time_ms = 300.0;
+            s.reverb.mix = 0.5;
+            s.reverb.decay = 0.8;
+            let mut board = Board::new(SR);
+            board.set_order(&only(pedal));
+            board.set_block(&s);
+            let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+            run_blocks(&mut board, &burst, 256);
+            set_pedal(&mut s, pedal, false);
+            board.set_block(&s);
+            let tail = run_blocks(&mut board, &vec![[0.0f32; MAX_CHANNELS]; (SR * 2.0) as usize], 256);
+            let level = rms(&tail[..(SR * 2.0) as usize].iter().map(|f| f[0]).collect::<Vec<_>>());
+            assert!(level > 1e-3, "{pedal:?} cut its tail: rms {level}");
+            run_blocks(&mut board, &vec![[0.0f32; MAX_CHANNELS]; (SR * 5.0) as usize], 256);
+            let x: Vec<Frame> = (0..4_800).map(|i| [note(i, 55.0), -note(i, 55.0)]).collect();
+            let y = run_blocks(&mut board, &x, 256);
+            assert_eq!(y, x, "{pedal:?} is parked but the board isn't a bit-exact bypass");
+        }
+    }
+
+    #[test]
+    fn a_tail_rings_out_after_its_pedal_is_moved_off_the_chain() {
+        // ADR 0062: a pedal moved off the chain is switched off, so its tail rings out.
+        let mut s = Settings::default();
+        s.delay.on = true;
+        s.delay.feedback = 0.6;
+        s.delay.mix = 0.5;
+        s.delay.time_ms = 300.0;
+        let mut board = Board::new(SR);
+        board.set_order(&only(Pedal::Delay));
+        board.set_block(&s);
+        let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+        run_blocks(&mut board, &burst, 256);
+        board.set_order(&only(Pedal::Tuner));
+        let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 1.0) as usize];
+        let tail = run_blocks(&mut board, &silence, 256);
+        let level = rms(&tail[(SR * 0.2) as usize..].iter().map(|f| f[0]).collect::<Vec<_>>());
+        assert!(level > 1e-3, "the delay moved off the chain cut its tail: rms {level}");
+    }
+
+    #[test]
+    fn a_tail_that_comes_back_to_the_chain_starts_from_silence() {
+        // Moved back in while it rings, the pedal joins the chain fresh: its memory is cleared (the
+        // join resets it), so no old repeats come back (ADR 0062).
+        let mut s = Settings::default();
+        s.delay.on = true;
+        s.delay.feedback = 0.6;
+        s.delay.mix = 0.5;
+        s.delay.time_ms = 300.0;
+        let mut board = Board::new(SR);
+        board.set_order(&only(Pedal::Delay));
+        board.set_block(&s);
+        let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+        run_blocks(&mut board, &burst, 256);
+        board.set_order(&only(Pedal::Tuner));
+        run_blocks(&mut board, &vec![[0.0f32; MAX_CHANNELS]; (SR * 0.3) as usize], 256);
+        board.set_order(&only(Pedal::Delay));
+        board.set_block(&s);
+        let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 0.5) as usize];
+        let after = run_blocks(&mut board, &silence, 256);
+        // The output fades out over the change's 5 ms, so the tail is heard until then, and not after.
+        let peak = after[(SR * 0.02) as usize..].iter().flat_map(|f| f.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak < 1e-6, "the delay came back with its old repeats: peak {peak}");
     }
 
     fn run(board: &mut Board, seconds: f32, freq: f32) -> Vec<f32> {
