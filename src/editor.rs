@@ -10,7 +10,7 @@ use crate::pedals::{
     comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, DelayDivisionParam, DelayModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
+use crate::{BassPedalboardParams, CabEnclosureParam, DiLowCutParam, CabMicParam, CabTypeParam, DelayDivisionParam, DelayModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::cabinet;
 use crate::ir::response_frequency;
@@ -68,6 +68,7 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const DI: Color32 = Color32::from_rgb(130, 200, 240);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
@@ -803,6 +804,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Di => "DI PREAMP",
     }
 }
 
@@ -830,6 +832,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Di => DI,
     }
 }
 
@@ -1166,6 +1169,35 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             set(setter, &p.bitcrusher.alias, !alias);
         }
         }
+        Kind::Di => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "DI PREAMP", color: DI, on: &p.di.on, hover: "A bass DI preamp: a clipper in Valve or Tight voicing, with a clean blend that keeps the bass untouched" });
+        knobs(ui, setter, r, DI, &[
+            Knob::new(&p.di.grunt, "GRUNT", "Low shelf at 100 Hz: the body under the note", p.di.grunt.preview_normalized(0.0)).short("GRNT"),
+            Knob::new(&p.di.mid, "MID", "Mid peak, at 500 Hz or 800 Hz with the switch above, for a bass to cut through a mix", p.di.mid.preview_normalized(0.0)),
+            Knob::new(&p.di.attack, "ATTACK", "Peak at 1.8 kHz: pick attack and definition", p.di.attack.preview_normalized(0.0)).short("ATK"),
+            Knob::new(&p.di.presence, "PRESENCE", "High shelf at 3 kHz: air and top end", p.di.presence.preview_normalized(0.0)).short("PRES"),
+            Knob::new(&p.di.blend, "BLEND", "The clean bass mixed back in, so the fundamental stays solid", 0.0).short("BLND"),
+            Knob::new(&p.di.drive, "DRIVE", "How hard the preamp is pushed into its clipper", 0.0).short("DRV"),
+            Knob::new(&p.di.level, "LEVEL", "The output level of the preamp", p.di.level.preview_normalized(0.0)),
+        ]);
+        di_panel(ui, setter, display, p);
+        let low_cut = p.di.low_cut.value();
+        let cut_text = match low_cut {
+            DiLowCutParam::Off => "CUT OFF",
+            DiLowCutParam::Hz90 => "CUT 90",
+            DiLowCutParam::Hz120 => "CUT 120",
+            DiLowCutParam::Hz160 => "CUT 160",
+        };
+        if footer_switch(ui, display, cut_text, p.di.on.value(), "The high-pass before the clipper, so less bass drives it. Off, 90, 120 or 160 Hz. Click to step") {
+            let next = match low_cut {
+                DiLowCutParam::Off => DiLowCutParam::Hz90,
+                DiLowCutParam::Hz90 => DiLowCutParam::Hz120,
+                DiLowCutParam::Hz120 => DiLowCutParam::Hz160,
+                DiLowCutParam::Hz160 => DiLowCutParam::Off,
+            };
+            set(setter, &p.di.low_cut, next);
+        }
+        }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
         knobs(ui, setter, r, CAB, &[
@@ -1475,6 +1507,40 @@ fn octave_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
 
 /// The amp drive's tone stack: Bass, Mid and Treble knobs over a screen showing the curve
 /// they make, with switches that move the Bass and Mid bands (ADR 0016).
+/// The DI preamp's panel: the tone curve faint behind the knobs, with the Valve/Tight and 500/800 Hz
+/// switches along the top.
+fn di_panel(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
+    let on = p.di.on.value();
+    let (painter, color) = screen(ui, rect, DI, on);
+    let s = p.settings().di;
+    let stack = crate::effects::di_tone_stack(DISPLAY_RATE, &s);
+    let (lo, hi) = (30f32.ln(), 12_000f32.ln());
+    let plot = rect.shrink(4.0);
+    let y_of = |db: f32| plot.center().y - (db / 15.0).clamp(-1.0, 1.0) * plot.height() * 0.45;
+    let curve: Vec<Pos2> = (0..=100)
+        .map(|i| {
+            let f = (lo + (hi - lo) * i as f32 / 100.0).exp();
+            let db: f32 = stack.iter().map(|c| c.magnitude_db(DISPLAY_RATE, f)).sum();
+            Pos2::new(plot.left() + i as f32 / 100.0 * plot.width(), y_of(db))
+        })
+        .collect();
+    painter.line_segment([Pos2::new(plot.left(), y_of(0.0)), Pos2::new(plot.right(), y_of(0.0))], Stroke::new(1.0, Color32::from_gray(26)));
+    painter.add(Path::line(curve, Stroke::new(2.0, color.gamma_multiply(0.35))));
+
+    let half = (rect.width() - 12.0) / 2.0;
+    let switches = [
+        (&p.di.valve, if s.valve { "VALVE" } else { "TIGHT" }, "Valve: an asymmetric clipper with even harmonics, warmer. Tight: a symmetric clipper, harder. Click to switch"),
+        (&p.di.mid_high, if s.mid_high { "MID 800" } else { "MID 500" }, "Moves the Mid knob between 500 Hz (body) and 800 Hz (punch). Click to switch"),
+    ];
+    for (i, (param, text, hover)) in switches.into_iter().enumerate() {
+        let button = Rect::from_min_size(Pos2::new(rect.left() + 4.0 + i as f32 * (half + 4.0), rect.top() + 4.0), Vec2::new(half, 16.0));
+        let label = egui::RichText::new(text).size(9.0).color(if on { TEXT } else { LABEL });
+        if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(34))).on_hover_text(hover).clicked() {
+            set(setter, param, !param.value());
+        }
+    }
+}
+
 fn drive_tone_panel(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
     let on = p.drive.on.value();
     let (painter, color) = screen(ui, rect, DRIVE, on);
