@@ -30,6 +30,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.
+#[cfg(test)]
+pub mod scenes_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
