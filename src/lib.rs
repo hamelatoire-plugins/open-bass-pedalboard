@@ -20,6 +20,9 @@ pub mod resample;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
+// Test-only pitch shifter research (ADR 0057); not part of the plugin.
+#[cfg(test)]
+pub mod pitch_shift_research;
 // The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
 pub mod stretch_fit;
 pub mod layout;
@@ -38,6 +41,9 @@ pub mod quantize;
 pub mod cabinet;
 #[cfg(test)]
 mod ab_research;
+// Test-only prototypes for ADR 0068 (accessibility). Not shipped.
+#[cfg(test)]
+mod accessibility_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
 pub mod midi_research;
