@@ -23,6 +23,10 @@ envelope filter, chorus, delay and graphic EQ ([ADR 0018](docs/adr/0018-seventee
   Pedals start off, and with every pedal off the sound passes through bit for bit unchanged
   ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
 - **Knobs:** drag up or down to turn a knob, hold Shift for fine steps, double-click to reset it.
+- **Keyboard:** Tab moves focus across the knobs, sliders and footswitches, which show a ring when focused.
+  The arrow keys turn a focused knob or slider a little, Page Up and Page Down turn it further, and Shift
+  makes the steps finer. Space or Enter switches a focused footswitch ([ADR 0068](docs/adr/0068-accessibility.md)).
+  Screen readers can't read the editor yet.
 - **Displays:** each pedal has a screen that shows what it's doing as you play, such as the compressor's
   curve, the octaver's output wave or the delay's echoes.
 - **Input and Output:** the Input column holds the tuner and the input level. The Output column holds
@@ -179,8 +183,14 @@ preset's file. **Folder** opens the presets folder:
 - Windows and Linux: `Documents\Hamelatoire\Open Bass Pedalboard\Presets`
 - macOS: `~/Library/Audio/Presets/Hamelatoire/Open Bass Pedalboard/Presets`
 
-Each preset is one JSON file, so you can copy them between machines. Input and Output aren't part of a preset,
-so they stay where they are when one loads. Loading fades the board, so it doesn't click.
+Each preset is one JSON file, so you can copy them between machines. Input, Output, auto gain and the tuner's
+switch and mute aren't part of a preset, so they stay where they are when one loads. Loading fades the board,
+so it doesn't click.
+
+The menu starts with **FACTORY** presets, built into the plugin on the v0.6 sounds: Tape Dub, Heavy Dub, Slap
+Clean, Funk Wah, Pick Rock, Pick Fuzz, Tight Metal, Sub Synth, Squelch Synth, Freeze Pad, Ambient Wash, Jazz Clean
+and Practice Drive ([ADR 0063](docs/adr/0063-factory-presets-on-the-v0-6-0-sounds.md)). They can't be deleted,
+and saving one's settings asks for a new name. Under **USER** are your own presets.
 
 <img src="docs/screenshots/preset-menu.png" alt="The header with the preset menu open, listing the presets Dub, Slap and Synth bass, with Save, Delete and Folder beside it">
 
