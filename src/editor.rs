@@ -5,6 +5,8 @@ use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind,
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
+use crate::expression;
+use crate::midi::{self, Target};
 use crate::preset_menu::BoardPresets;
 use crate::pedals::{
     comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
@@ -107,7 +109,15 @@ pub fn create(
         editor_state,
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
-        PedalboardEditor { presets: BoardPresets::new(params.user_preset.clone()), params, shared, gui: None, meters: Meters::default(), files },
+        PedalboardEditor {
+            presets: BoardPresets::new(params.user_preset.clone()),
+            params,
+            shared,
+            gui: None,
+            meters: Meters::default(),
+            files,
+            midi: MidiPanel::default(),
+        },
     )
 }
 
@@ -246,9 +256,111 @@ impl Meters {
     }
 }
 
+/// The MIDI and expression window's state (ADR 0059, ADR 0060). Only the editor holds it.
+#[derive(Default)]
+struct MidiPanel {
+    open: bool,
+    /// The target waiting for a CC to learn, if Learn was pressed.
+    learning: Option<Target>,
+    /// The CC count when Learn was pressed: a new count means a CC has arrived.
+    learn_count: u32,
+}
+
+/// A slider for a float parameter, with the host's gesture around each drag.
+fn float_control(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str, range: std::ops::RangeInclusive<f32>) {
+    let mut value = param.value();
+    let response = ui.add(egui::Slider::new(&mut value, range).text(label));
+    if response.drag_started() {
+        setter.begin_set_parameter(param);
+    }
+    if response.changed() {
+        setter.set_parameter(param, value);
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(param);
+    }
+}
+
+/// The MIDI and expression window: Learn for each footswitch and the expression, and the
+/// expression pedal's target and calibration (ADR 0059, ADR 0060).
+fn midi_window(ctx: &egui::Context, panel: &mut MidiPanel, params: &BassPedalboardParams, shared: &Shared, setter: &ParamSetter) {
+    let mut open = panel.open;
+    egui::Window::new("MIDI and expression").open(&mut open).resizable(false).show(ctx, |ui| {
+        // A learn finishes when a CC arrives after Learn was pressed.
+        if let Some(target) = panel.learning {
+            let count = shared.midi_cc_count.load(Ordering::Relaxed);
+            if count != panel.learn_count {
+                params.midi.learn(shared.midi_last_cc.load(Ordering::Relaxed) as u8, target);
+                panel.learning = None;
+            }
+        }
+        ui.label("Press Learn, then move the controller. Each target has one CC.");
+        ui.separator();
+        let learned = |target: Target| (0..midi::CCS as u8).find(|&cc| params.midi.lookup(cc) == Some(target));
+        let mut targets: Vec<Target> = midi::footswitch_pedals().map(Target::Footswitch).collect();
+        targets.push(Target::Expression);
+        egui::Grid::new("midi-targets").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+            for target in targets {
+                let name = match target {
+                    Target::Footswitch(pedal) => format!("{} footswitch", pedal_name(pedal)),
+                    Target::Expression => "Expression".to_owned(),
+                };
+                ui.label(name);
+                let cc = match learned(target) {
+                    Some(cc) => format!("CC {cc}"),
+                    None => "not learned".to_owned(),
+                };
+                ui.label(cc);
+                ui.horizontal(|ui| {
+                    if ui.button("Learn").clicked() {
+                        panel.learning = Some(target);
+                        panel.learn_count = shared.midi_cc_count.load(Ordering::Relaxed);
+                    }
+                    if let Some(cc) = learned(target) {
+                        if ui.button("Clear").clicked() {
+                            params.midi.clear(cc);
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if panel.learning.is_some() {
+            ui.label("Waiting for a CC...");
+        }
+        ui.separator();
+        ui.label("Program change loads user preset N (1 is the first in the preset menu). Needs this window or the editor open.");
+        ui.separator();
+        ui.heading("Expression pedal");
+        let choice = params.expr.target.value();
+        let current = expression::target_name(choice);
+        egui::ComboBox::from_id_salt("expr-target").selected_text(current).show_ui(ui, |ui| {
+            for index in 0..=expression::TARGETS.len() as i32 {
+                if ui.selectable_label(index == choice, expression::target_name(index)).clicked() && index != choice {
+                    setter.begin_set_parameter(&params.expr.target);
+                    setter.set_parameter(&params.expr.target, index);
+                    setter.end_set_parameter(&params.expr.target);
+                }
+            }
+        });
+        float_control(ui, setter, &params.expr.heel, "Heel", 0.0..=1.0);
+        float_control(ui, setter, &params.expr.toe, "Toe", 0.0..=1.0);
+        float_control(ui, setter, &params.expr.curve, "Curve", 0.25..=4.0);
+        let mut invert = params.expr.invert.value();
+        if ui.checkbox(&mut invert, "Invert").changed() {
+            setter.begin_set_parameter(&params.expr.invert);
+            setter.set_parameter(&params.expr.invert, invert);
+            setter.end_set_parameter(&params.expr.invert);
+        }
+    });
+    panel.open = open;
+}
+
 pub struct PedalboardEditor {
     params: Arc<BassPedalboardParams>,
     shared: Arc<Shared>,
+    /// The MIDI and expression window (ADR 0059, ADR 0060).
+    midi: MidiPanel,
     /// Only set while the window is open.
     gui: Option<GuiContext>,
     meters: Meters,
@@ -288,7 +400,14 @@ impl NiceEguiApp for PedalboardEditor {
         files.poll();
         self.meters.update(shared);
         let meters = &self.meters;
+        let midi = &mut self.midi;
         ui.ctx().request_repaint();
+
+        // A program change from MIDI loads that user preset here, where the GUI context is (ADR 0059).
+        let program = shared.program_request.swap(0, Ordering::Relaxed);
+        if program > 0 {
+            presets.load_index(program as usize - 1, gui, params);
+        }
 
         ResizableWindow::new("resize").min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height)).show(ui, |ui| {
             let full = ui.available_rect_before_wrap().shrink(12.0);
@@ -299,9 +418,17 @@ impl NiceEguiApp for PedalboardEditor {
             let menu = Rect::from_min_size(header.min + Vec2::new(PRESET_MENU_X, 0.0), Vec2::new(PRESET_MENU_WIDTH, header.height()));
             let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(egui::Layout::left_to_right(egui::Align::Center)));
             presets.ui(&mut menu_ui, gui, params);
+            // The MIDI window's button sits after the preset menu (ADR 0059).
+            let midi_button = Rect::from_min_size(menu.right_top() + Vec2::new(8.0, 0.0), Vec2::new(64.0, header.height()));
+            if ui.put(midi_button, egui::Button::new("MIDI")).clicked() {
+                midi.open = !midi.open;
+            }
             let board = Rect::from_min_max(Pos2::new(full.left(), header.bottom() + 8.0), full.max);
             pedalboard(ui, setter, board, params, shared, meters, files);
         });
+        if midi.open {
+            midi_window(ui.ctx(), midi, params, shared, setter);
+        }
     }
 }
 

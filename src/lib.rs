@@ -1,6 +1,6 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 // The update check's research prototype (ADR 0051): test-only, no network calls.
@@ -58,9 +58,8 @@ mod spillover_research;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
-// Expression pedal mapping research (ADR 0060): test-only, nothing here ships.
-#[cfg(test)]
-mod expression_research;
+// Expression pedal mapping (ADR 0060): the source, the calibration and the target table.
+pub mod expression;
 #[cfg(test)]
 mod overdrive_research;
 // CPU benchmarks for ADR 0058: test-only, never in the plugin.
@@ -77,9 +76,8 @@ mod starting_board_tests;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
 #[cfg(test)]
 mod low_end_research;
-// MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
-#[cfg(test)]
-pub mod midi_research;
+// MIDI control (ADR 0059): footswitch CCs, MIDI Learn and program change.
+pub mod midi;
 // Gain staging research (ADR 0052): test-only measurements, no plugin code.
 #[cfg(test)]
 mod gain_staging_research;
@@ -123,6 +121,13 @@ pub struct Shared {
     pub gate_level_db: AtomicF32,
     pub freeze_holding: AtomicBool,
     pub auto_gain_db: AtomicF32,
+    /// The footswitches MIDI has toggled, one bit per pedal number (ADR 0059), for the editor.
+    pub midi_toggles: AtomicU32,
+    /// How many CCs have arrived, and the last one's number: the editor's Learn watches both.
+    pub midi_cc_count: AtomicU32,
+    pub midi_last_cc: AtomicU32,
+    /// A program change waiting for the editor: the preset index plus one, or 0 for none.
+    pub program_request: AtomicU32,
 }
 
 impl Default for Shared {
@@ -142,6 +147,10 @@ impl Default for Shared {
             gate_level_db: AtomicF32::new(FLOOR_DB),
             freeze_holding: AtomicBool::new(false),
             auto_gain_db: AtomicF32::new(0.0),
+            midi_toggles: AtomicU32::new(0),
+            midi_cc_count: AtomicU32::new(0),
+            midi_last_cc: AtomicU32::new(0),
+            program_request: AtomicU32::new(0),
         }
     }
 }
@@ -1016,6 +1025,30 @@ pub struct BitcrusherParams {
     pub alias: BoolParam,
 }
 
+/// The expression pedal (ADR 0060): one calibrated source, aimed at one control in
+/// `expression::TARGETS`. The source is a host-automatable value; a learned MIDI CC replaces it
+/// (ADR 0059).
+#[derive(Params)]
+pub struct ExpressionParams {
+    /// The pedal's reading, 0 to 1 (ADR 0060).
+    #[id = "value"]
+    pub value: FloatParam,
+    /// What the source drives: 0 is off, and 1 and up pick `expression::TARGETS` in order.
+    #[id = "target"]
+    pub target: IntParam,
+    /// The heel and toe calibration, as the pedal's readings land on 0..1 (ADR 0060).
+    #[id = "heel"]
+    pub heel: FloatParam,
+    #[id = "toe"]
+    pub toe: FloatParam,
+    /// Below 1 the sweep is faster near the heel, above 1 slower (ADR 0060).
+    #[id = "curve"]
+    pub curve: FloatParam,
+    /// For a pedal wired the other way round.
+    #[id = "invert"]
+    pub invert: BoolParam,
+}
+
 #[derive(Params)]
 pub struct BassPedalboardParams {
     /// The order of the pedals, saved with the session but not a parameter (ADR 0013).
@@ -1037,6 +1070,10 @@ pub struct BassPedalboardParams {
     pub nam_path: Arc<Mutex<String>>,
     #[persist = "ir-path"]
     pub ir_path: Arc<Mutex<String>>,
+    /// The MIDI mapping: which CC toggles which footswitch or drives the expression, saved with
+    /// the session beside the other keys (ADR 0059). Loading a session fills the table.
+    #[persist = "midi-map"]
+    pub midi: midi::MidiMap,
     #[id = "input"]
     pub input: FloatParam,
     #[id = "output"]
@@ -1092,6 +1129,8 @@ pub struct BassPedalboardParams {
     pub nam: NamParams,
     #[nested(id_prefix = "cab", group = "Cab")]
     pub cab: CabParams,
+    #[nested(id_prefix = "expr", group = "Expression")]
+    pub expr: ExpressionParams,
 }
 
 #[derive(Params)]
@@ -1189,6 +1228,17 @@ impl Default for BassPedalboardParams {
             user_preset: Arc::new(RwLock::new(String::new())),
             nam_path: Arc::new(Mutex::new(String::new())),
             ir_path: Arc::new(Mutex::new(String::new())),
+            midi: midi::MidiMap::default(),
+            expr: ExpressionParams {
+                value: percent("Expression", 0.0),
+                target: IntParam::new("Expression target", 0, IntRange::Linear { min: 0, max: expression::TARGETS.len() as i32 })
+                    .with_value_to_string(Arc::new(|v| expression::target_name(v).to_owned())),
+                heel: percent("Expression heel", 0.0),
+                toe: percent("Expression toe", 1.0),
+                curve: FloatParam::new("Expression curve", 1.0, FloatRange::Linear { min: 0.25, max: 4.0 })
+                    .with_value_to_string(Arc::new(|v| format!("{v:.2}"))),
+                invert: BoolParam::new("Expression invert", false),
+            },
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             auto_gain: BoolParam::new("Auto gain", d.auto_gain),
@@ -1766,6 +1816,13 @@ pub struct OpenBassPedalboard {
     board: Option<Board>,
     /// The latency last reported to the host.
     latency: u32,
+    /// MIDI footswitch state and routing, kept on the audio thread (ADR 0059).
+    router: midi::Router,
+    /// The last expression CC's value, when a CC is learned to the expression (ADR 0059).
+    midi_expression: Option<f32>,
+    /// The expression source after its 10 ms smoother (ADR 0060), and the rate it runs at.
+    expr_smoothed: f32,
+    sample_rate: f32,
 }
 
 /// What runs on the background thread: building the NAM pedal's model or the Cab pedal's IR.
@@ -1778,7 +1835,18 @@ impl Default for OpenBassPedalboard {
     fn default() -> Self {
         let params = Arc::new(BassPedalboardParams::default());
         let loader = Arc::new(loading::Loader::new(Arc::new(loading::Engines::default()), params.nam_path.clone(), params.ir_path.clone()));
-        Self { params, editor_state: editor::default_state(), shared: Arc::new(Shared::default()), loader, board: None, latency: 0 }
+        Self {
+            params,
+            editor_state: editor::default_state(),
+            shared: Arc::new(Shared::default()),
+            loader,
+            board: None,
+            latency: 0,
+            router: midi::Router::new(),
+            midi_expression: None,
+            expr_smoothed: 0.0,
+            sample_rate: 48_000.0,
+        }
     }
 }
 
@@ -1802,6 +1870,10 @@ impl Plugin for OpenBassPedalboard {
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[layout(1), layout(2)];
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    // MIDI CCs and program change reach `process` (ADR 0059): footswitch CCs, the expression CC
+    // and program change. In VST3 this adds per-CC host parameters, which the host lists.
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
     type Editor = editor::Editor;
     type SysExMessage = ();
@@ -1832,6 +1904,7 @@ impl Plugin for OpenBassPedalboard {
         let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
         // The model and IR are built here, on the host's thread, at the session's rate, so the
         // board starts with them (ADR 0021).
+        self.sample_rate = buffer_config.sample_rate;
         self.loader.sample_rate.store(buffer_config.sample_rate, Ordering::Relaxed);
         self.loader.bus_channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
         self.loader.build_model();
@@ -1863,18 +1936,49 @@ impl Plugin for OpenBassPedalboard {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        // MIDI first (ADR 0059): footswitch toggles and the expression CC are kept here; a
+        // preset load is left for the editor. Nothing in this loop allocates or locks.
+        while let Some(event) = context.next_event() {
+            if let NoteEvent::MidiCC { cc, .. } = &event {
+                self.shared.midi_last_cc.store(*cc as u32, Ordering::Relaxed);
+                self.shared.midi_cc_count.fetch_add(1, Ordering::Relaxed);
+            }
+            match self.router.route(&self.params.midi, &event) {
+                Some(midi::Action::Toggle { .. }) => {
+                    self.shared.midi_toggles.store(self.router.toggles, Ordering::Relaxed);
+                }
+                Some(midi::Action::Expression(value)) => self.midi_expression = Some(value),
+                Some(midi::Action::LoadPreset(program)) => {
+                    self.shared.program_request.store(program as u32 + 1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+
         let Some(board) = self.board.as_mut() else {
             return ProcessStatus::Normal;
         };
         let shared = &*self.shared;
+        let samples = buffer.samples();
+
+        // The block's settings: the saved controls, then the MIDI footswitch toggles, then the
+        // expression source aimed at its target (ADR 0059, ADR 0060).
+        let mut settings = self.params.settings();
+        midi::apply_toggles(&mut settings, self.router.toggles);
+        let expr = &self.params.expr;
+        let source = self.midi_expression.unwrap_or_else(|| expr.value.value());
+        let shaped = expression::shape(source, expr.heel.value(), expr.toe.value(), expr.curve.value(), expr.invert.value());
+        let alpha = expression::block_alpha(self.sample_rate, samples);
+        self.expr_smoothed += (shaped - self.expr_smoothed) * alpha;
+        expression::apply(&mut settings, expr.target.value(), shaped, self.expr_smoothed);
+
         board.set_tempo(context.transport().tempo);
-        board.set_block(&self.params.settings());
+        board.set_block(&settings);
         board.set_order(&self.params.order.layout());
 
         let mut in_peak = [0.0f32; MAX_CHANNELS];
         let mut out_peak = [0.0f32; MAX_CHANNELS];
         let channels = buffer.channels().min(MAX_CHANNELS);
-        let samples = buffer.samples();
         let io = buffer.as_slice();
         // A chunk at a time, so the NAM pedal's network runs on blocks (ADR 0021).
         let mut frames = [[0.0f32; MAX_CHANNELS]; amp::CHUNK];
