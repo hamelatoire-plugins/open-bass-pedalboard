@@ -52,6 +52,9 @@ mod host_tests;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
+// Flip-top amp prototype (ADR 0074): test-only, nothing here ships.
+#[cfg(test)]
+mod fliptop_research;
 // Expression pedal mapping (ADR 0060): the source, the calibration and the target table.
 pub mod expression;
 // Keyboard control and contrast arithmetic for the editor (ADR 0068).
