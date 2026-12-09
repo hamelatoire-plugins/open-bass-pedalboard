@@ -86,6 +86,9 @@ mod low_end_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
 pub mod midi_research;
+// Gain staging research (ADR 0052): test-only measurements, no plugin code.
+#[cfg(test)]
+mod gain_staging_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
