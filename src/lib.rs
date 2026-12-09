@@ -81,6 +81,8 @@ mod chain_order_research;
 // Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
 #[cfg(test)]
 mod di_preamp_research;
+#[cfg(test)]
+mod low_end_research;
 // MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
 #[cfg(test)]
 pub mod midi_research;
