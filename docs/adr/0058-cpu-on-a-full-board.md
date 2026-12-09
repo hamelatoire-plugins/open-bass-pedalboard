@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # CPU on a full board: what each pedal costs, and where the budget goes
 
-This records a research pass on the processing cost of every pedal and of a full seven-slot board, at 48 and 96 kHz with 64- and 256-frame buffers. The measurements come from a test-only benchmark, `src/cpu_research.rs`, registered in `src/lib.rs` under `#[cfg(test)]`. Nothing in the plugin changed and no runtime dependency was added. Run it with `cargo test --release --lib cpu_research -- --ignored --nocapture`.
+This records a research pass on the processing cost of every pedal and of a full seven-slot board, at 48 and 96 kHz with 64- and 256-frame buffers. The measurements come from an `#[ignore]` benchmark, `cpu_board_report` in `src/pedals.rs`. Nothing in the plugin changed and no runtime dependency was added. Run it with `cargo test --release --lib cpu_board_report -- --ignored --nocapture`.
 
 ## Result in one paragraph
 
@@ -106,3 +106,11 @@ Then, before shipping any new heavy pedal or a larger NAM model, measure the two
 - **Run-to-run noise** is about ±0.3 percentage points per row. The per-pedal numbers are indicative, not precise.
 - **The machine is not recorded.** Treat the percentages as relative to this sandbox.
 - **This is a proposed ADR.** It does not describe built code, and the budget above is a proposal, not something the plugin enforces.
+
+## What was built
+
+- **Option 1, as recommended: no optimisation.** The audio thread is unchanged except for the oversampling added by ADR 0053, which costs about the same as the old clippers (see below).
+- **The benchmark** is `cpu_board_report` in `src/pedals.rs`, an `#[ignore]` test. The prototype `src/cpu_research.rs` is deleted; its per-pedal method is the one in the benchmark.
+- **The budget** in the table above stands. Checked against the benchmark run on the merged tree (per slot, % of one core, 48 kHz / 256 frames, which is the column the budget is set from): Drive 0.57, Fuzz 0.35, Di 0.42, Phaser 0.92, Synth 0.77, Crush 0.62, all inside their classes. At 96 kHz with 256 frames the phaser reaches 2.44, above the heavy class's 1.5 budget. Nothing is changed for it; this is the open item for the phaser's next pass.
+- **The overdrive's cost** rose from 0.48 to about 0.57 per slot at 48 kHz / 256 frames, and the fuzz's from 0.23 to 0.35, after the 2x clippers (ADR 0053). The numbers are noisy (about ±0.3 points per row, as the research measured), so read the rise as small.
+- **Still open**: the NAM model, the burst (not steady-state) costs, and the settings sweep, all listed under Caveats above.

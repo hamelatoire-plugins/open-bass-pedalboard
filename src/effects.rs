@@ -4,6 +4,7 @@
 //! memory is allocated in `new`.
 
 use crate::analogue::{ln_cosh, Adaa};
+use crate::oversampling::{Aligned, Oversampler};
 use crate::analyzer::Analyzer;
 use crate::crusher::{period_for_hz, Crusher, Settings as CrusherSettings};
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Svf2, Trail};
@@ -640,8 +641,10 @@ pub struct Fuzz {
     dc: [Biquad; MAX_CHANNELS],
     tone: [Biquad; MAX_CHANNELS],
     lows: [[Biquad; 2]; MAX_CHANNELS],
-    /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
-    adaa: [Adaa; MAX_CHANNELS],
+    /// Oversamples the clipper at 2x with ADAA (ADR 0053): the wet path is `OVERSAMPLE_LATENCY` late.
+    os: [Oversampler; MAX_CHANNELS],
+    /// The dry path, delayed to line up with the wet one for the blend.
+    dry: [Aligned; MAX_CHANNELS],
     gain: f32,
     blend: f32,
     level: f32,
@@ -664,7 +667,8 @@ impl Fuzz {
             dc: [Biquad::new(Coeffs::highpass(sr, 8.0, 0.707)); MAX_CHANNELS],
             tone: [Biquad::new(Coeffs::PASS); MAX_CHANNELS],
             lows: [[Biquad::new(Coeffs::lowpass(sr, FUZZ_CLEAN_LOWS_HZ, 0.707)); 2]; MAX_CHANNELS],
-            adaa: [Adaa::default(); MAX_CHANNELS],
+            os: [Oversampler::new(); MAX_CHANNELS],
+            dry: [Aligned::default(); MAX_CHANNELS],
             gain: 10.0,
             blend: 0.0,
             level: 1.0,
@@ -698,12 +702,13 @@ impl Fuzz {
             // decaying one lets it relax, which is the fuzz's sputter (ADR 0036). Bias 0 leaves
             // the input alone.
             let u = *x * self.gain - self.bias_k * self.charge[c];
-            let clipped = self.adaa[c].process(u, fuzz_curve, fuzz_antiderivative);
+            let clipped = self.os[c].process(u, fuzz_curve, fuzz_antiderivative);
             let r = clipped.abs();
             let k = if r > self.charge[c] { self.bias_rise } else { self.bias_fall };
             self.charge[c] += (r - self.charge[c]) * k;
             let fuzzed = self.anti[c].process(self.tone[c].process(self.dc[c].process(clipped)));
-            let first = self.lows[c][0].process(*x);
+            let dry = self.dry[c].process(*x);
+            let first = self.lows[c][0].process(dry);
             let clean_lows = self.lows[c][1].process(first);
             let out = fuzzed * self.level + clean_lows * self.blend * 1.5;
             *x += (out - *x) * fade;
@@ -714,8 +719,11 @@ impl Fuzz {
         for b in self.dc.iter_mut().chain(&mut self.tone).chain(self.lows.iter_mut().flatten()) {
             b.reset();
         }
-        for a in &mut self.adaa {
-            a.reset();
+        for o in &mut self.os {
+            o.reset();
+        }
+        for d in &mut self.dry {
+            d.reset();
         }
         self.charge = [0.0; MAX_CHANNELS];
         for b in &mut self.anti {

@@ -39,9 +39,10 @@ pub mod quantize;
 pub mod cabinet;
 // The bass overdrive (ADR 0072): a stompbox with dry lows, beside the amp drive and the fuzz.
 pub mod bass_overdrive;
-// Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
+// 2x oversampling for the overdrive and fuzz clippers (ADR 0053).
+pub mod oversampling;
+// Sessions and presets across versions (ADR 0070): test-only checks, nothing here ships.
 #[cfg(test)]
-mod oversampling_research;
 mod session_tests;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
 // Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
@@ -57,9 +58,6 @@ mod host_tests;
 mod platforms_research;
 // Expression pedal mapping (ADR 0060): the source, the calibration and the target table.
 pub mod expression;
-// CPU benchmarks for ADR 0058: test-only, never in the plugin.
-#[cfg(test)]
-mod cpu_research;
 // Keyboard control and contrast arithmetic for the editor (ADR 0068).
 pub mod accessibility;
 // Test-only prototypes for ADR 0061 (scenes and snapshots); not built into the plugin.

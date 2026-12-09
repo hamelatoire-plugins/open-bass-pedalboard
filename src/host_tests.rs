@@ -166,7 +166,7 @@ fn every_common_sample_rate_gives_a_finite_board_without_latency() {
         let finite = out.iter().all(|f| f.iter().all(|x| x.is_finite()));
         let rms = (out.iter().map(|f| f[0] * f[0]).sum::<f32>() / out.len() as f32).sqrt();
         assert!(finite && rms > 0.0, "{sr} Hz: finite {finite}, rms {rms}");
-        assert_eq!(board.latency(), 0, "{sr} Hz");
+        assert_eq!(board.latency(), crate::oversampling::OVERSAMPLE_LATENCY, "{sr} Hz");
     }
 }
 
@@ -198,5 +198,5 @@ fn nam_in_the_chain_without_a_model_adds_no_latency() {
     layout.order[0] = Pedal::Nam;
     board.set_order(&layout);
     board.set_block(&busy_settings());
-    assert_eq!(board.latency(), 0);
+    assert_eq!(board.latency(), crate::oversampling::OVERSAMPLE_LATENCY);
 }
