@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A repeatable listening test: DI set, offline render, blind ABX and a checklist per pedal
@@ -116,3 +116,12 @@ Option A puts results in the ADR they belong to, so a later reader of the ADR se
 - The player must record the DI set and decide its licence. Until then the protocol runs on the stand-in clips only, for render and CI checks.
 - A single player's ABX result says what that player heard. For a claim about many players, more listeners and a larger trial count are needed; this ADR does not provide them.
 - Test-only prototypes: `src/listening_research.rs` (registered in `src/lib.rs` as `#[cfg(test)] mod listening_research;`). It is test-only and adds no code to the plugin.
+
+## What was built
+
+- **The render tool, option 2B as a dev-only example:** `examples/listen.rs`, run with `cargo run --release --example listen -- --di <file.wav> --manifest docs/listening/manifest.json --out <dir> [--on comp,drive] [--order comp,oct,...] [--bpm 120]`. It renders a DI WAV through the board the way the plugin calls it (per 512-frame host block: tempo, settings, order; then `amp::CHUNK` pieces), removes the latency, and writes `<stem>_board.wav` with the RMS levels and the offset. It is an example, so nothing ships in the plugin; `cargo test --example listen` runs its tests, and CI runs them.
+- **The manifest gate:** the tool refuses a DI file whose SHA-256 is not listed in `docs/listening/manifest.json`. That file is committed empty (`"cases": []`), so nothing renders until the player records the set and adds it.
+- **Not built yet:** loading a saved preset (the tool sets pedals with their defaults, via `--on` and `--order`, because parameter values can't be set outside the plugin), the blind ABX schedule and p-value, and the level match for a comparison. The prototype's ABX and level-match tests were not moved. Add them with the first pedal's protocol run.
+- **No audio is committed.** The DI set is still unrecorded; no listening result exists yet, so no ADR's status changed because of this.
+- Prototype `src/listening_research.rs` deleted.
+

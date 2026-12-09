@@ -5,15 +5,18 @@ use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind,
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
+use crate::expression;
+use crate::midi::{self, Target};
 use crate::preset_menu::BoardPresets;
 use crate::update_check::{self, Notice, Updates};
 use crate::pedals::{
     comp_gain_db, eq_band, eq_prewarp, filter_q, drive_tone_stack, FILTER_MAX_HZ, COMP_RMS_CAL_DB, COMP_THRESHOLD_DB, EQ_BANDS, EQ_BANDS_HZ, EQ_RANGE_DB,
     FILTER_MIN_HZ, FILTER_CLEAN_LOW_HZ, FILTER_CLEAN_LOW_LEVEL,
 };
-use crate::{BassPedalboardParams, CabEnclosureParam, CabMicParam, CabTypeParam, DelayDivisionParam, DelayModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
+use crate::{BassPedalboardParams, CabEnclosureParam, DiLowCutParam, CabMicParam, CabTypeParam, DelayDivisionParam, DelayModeParam, MainsParam, OpenBassPedalboard, RatioParam, Shared, SynthVoice, Task, WahRange, FLOOR_DB};
 use crate::amp::{cab_high_cut_hz, cab_low_cut_hz};
 use crate::cabinet;
+use crate::accessibility::key_step;
 use crate::ir::response_frequency;
 use crate::loading::{Loader, RESPONSE_POINTS};
 use crate::quantize::{quantize, QuantizeMode};
@@ -38,7 +41,11 @@ const SCREEN: Color32 = Color32::from_rgb(11, 12, 15);
 const GRID: Color32 = Color32::from_rgb(46, 50, 58);
 const LABEL: Color32 = Color32::from_rgb(150, 156, 168);
 const TEXT: Color32 = Color32::from_gray(232);
-const DIM: Color32 = Color32::from_gray(90);
+/// The dimmest text (ADR 0068): 4.5:1 or better on every panel. It was grey 90, which failed.
+const DIM: Color32 = Color32::from_gray(141);
+/// The off status light and badge: 3:1 or better against the body (WCAG 1.4.11).
+const OFF_LIGHT: Color32 = Color32::from_gray(116);
+const OFF_BADGE: Color32 = Color32::from_gray(116);
 const CABLE: Color32 = Color32::from_rgb(58, 60, 68);
 const CABLE_CORE: Color32 = Color32::from_rgb(120, 124, 136);
 const LEVEL: Color32 = Color32::from_rgb(90, 200, 130);
@@ -69,12 +76,13 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const DI: Color32 = Color32::from_rgb(130, 200, 240);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
 const PRESET_MENU_X: f32 = 290.0;
 const PRESET_MENU_WIDTH: f32 = 300.0;
 /// The update menu (ADR 0051) sits just after the preset menu, before the pedal lights.
-const UPDATE_MENU_X: f32 = PRESET_MENU_X + PRESET_MENU_WIDTH + 8.0;
+const UPDATE_MENU_X: f32 = PRESET_MENU_X + PRESET_MENU_WIDTH + 8.0 + 64.0 + 8.0;
 const UPDATE_MENU_WIDTH: f32 = 110.0;
 
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(1120.0, 700.0);
@@ -112,6 +120,7 @@ pub fn create(
             gui: None,
             meters: Meters::default(),
             files,
+            midi: MidiPanel::default(),
         },
     )
 }
@@ -251,9 +260,111 @@ impl Meters {
     }
 }
 
+/// The MIDI and expression window's state (ADR 0059, ADR 0060). Only the editor holds it.
+#[derive(Default)]
+struct MidiPanel {
+    open: bool,
+    /// The target waiting for a CC to learn, if Learn was pressed.
+    learning: Option<Target>,
+    /// The CC count when Learn was pressed: a new count means a CC has arrived.
+    learn_count: u32,
+}
+
+/// A slider for a float parameter, with the host's gesture around each drag.
+fn float_control(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str, range: std::ops::RangeInclusive<f32>) {
+    let mut value = param.value();
+    let response = ui.add(egui::Slider::new(&mut value, range).text(label));
+    if response.drag_started() {
+        setter.begin_set_parameter(param);
+    }
+    if response.changed() {
+        setter.set_parameter(param, value);
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(param);
+    }
+}
+
+/// The MIDI and expression window: Learn for each footswitch and the expression, and the
+/// expression pedal's target and calibration (ADR 0059, ADR 0060).
+fn midi_window(ctx: &egui::Context, panel: &mut MidiPanel, params: &BassPedalboardParams, shared: &Shared, setter: &ParamSetter) {
+    let mut open = panel.open;
+    egui::Window::new("MIDI and expression").open(&mut open).resizable(false).show(ctx, |ui| {
+        // A learn finishes when a CC arrives after Learn was pressed.
+        if let Some(target) = panel.learning {
+            let count = shared.midi_cc_count.load(Ordering::Relaxed);
+            if count != panel.learn_count {
+                params.midi.learn(shared.midi_last_cc.load(Ordering::Relaxed) as u8, target);
+                panel.learning = None;
+            }
+        }
+        ui.label("Press Learn, then move the controller. Each target has one CC.");
+        ui.separator();
+        let learned = |target: Target| (0..midi::CCS as u8).find(|&cc| params.midi.lookup(cc) == Some(target));
+        let mut targets: Vec<Target> = midi::footswitch_pedals().map(Target::Footswitch).collect();
+        targets.push(Target::Expression);
+        egui::Grid::new("midi-targets").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+            for target in targets {
+                let name = match target {
+                    Target::Footswitch(pedal) => format!("{} footswitch", pedal_name(pedal)),
+                    Target::Expression => "Expression".to_owned(),
+                };
+                ui.label(name);
+                let cc = match learned(target) {
+                    Some(cc) => format!("CC {cc}"),
+                    None => "not learned".to_owned(),
+                };
+                ui.label(cc);
+                ui.horizontal(|ui| {
+                    if ui.button("Learn").clicked() {
+                        panel.learning = Some(target);
+                        panel.learn_count = shared.midi_cc_count.load(Ordering::Relaxed);
+                    }
+                    if let Some(cc) = learned(target) {
+                        if ui.button("Clear").clicked() {
+                            params.midi.clear(cc);
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if panel.learning.is_some() {
+            ui.label("Waiting for a CC...");
+        }
+        ui.separator();
+        ui.label("Program change loads user preset N (1 is the first in the preset menu). Needs this window or the editor open.");
+        ui.separator();
+        ui.heading("Expression pedal");
+        let choice = params.expr.target.value();
+        let current = expression::target_name(choice);
+        egui::ComboBox::from_id_salt("expr-target").selected_text(current).show_ui(ui, |ui| {
+            for index in 0..=expression::TARGETS.len() as i32 {
+                if ui.selectable_label(index == choice, expression::target_name(index)).clicked() && index != choice {
+                    setter.begin_set_parameter(&params.expr.target);
+                    setter.set_parameter(&params.expr.target, index);
+                    setter.end_set_parameter(&params.expr.target);
+                }
+            }
+        });
+        float_control(ui, setter, &params.expr.heel, "Heel", 0.0..=1.0);
+        float_control(ui, setter, &params.expr.toe, "Toe", 0.0..=1.0);
+        float_control(ui, setter, &params.expr.curve, "Curve", 0.25..=4.0);
+        let mut invert = params.expr.invert.value();
+        if ui.checkbox(&mut invert, "Invert").changed() {
+            setter.begin_set_parameter(&params.expr.invert);
+            setter.set_parameter(&params.expr.invert, invert);
+            setter.end_set_parameter(&params.expr.invert);
+        }
+    });
+    panel.open = open;
+}
+
 pub struct PedalboardEditor {
     params: Arc<BassPedalboardParams>,
     shared: Arc<Shared>,
+    /// The MIDI and expression window (ADR 0059, ADR 0060).
+    midi: MidiPanel,
     /// Only set while the window is open.
     gui: Option<GuiContext>,
     meters: Meters,
@@ -298,7 +409,14 @@ impl NiceEguiApp for PedalboardEditor {
         files.poll();
         self.meters.update(shared);
         let meters = &self.meters;
+        let midi = &mut self.midi;
         ui.ctx().request_repaint();
+
+        // A program change from MIDI loads that user preset here, where the GUI context is (ADR 0059).
+        let program = shared.program_request.swap(0, Ordering::Relaxed);
+        if program > 0 {
+            presets.load_index(program as usize - 1, gui, params);
+        }
 
         ResizableWindow::new("resize").min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height)).show(ui, |ui| {
             let full = ui.available_rect_before_wrap().shrink(12.0);
@@ -309,12 +427,21 @@ impl NiceEguiApp for PedalboardEditor {
             let menu = Rect::from_min_size(header.min + Vec2::new(PRESET_MENU_X, 0.0), Vec2::new(PRESET_MENU_WIDTH, header.height()));
             let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(egui::Layout::left_to_right(egui::Align::Center)));
             presets.ui(&mut menu_ui, gui, params);
+            // The MIDI window's button sits after the preset menu (ADR 0059).
+            let midi_button = Rect::from_min_size(menu.right_top() + Vec2::new(8.0, 0.0), Vec2::new(64.0, header.height()));
+            if ui.put(midi_button, egui::Button::new("MIDI")).clicked() {
+                midi.open = !midi.open;
+            }
+            // The update menu (ADR 0051) comes after the MIDI button.
             let update_rect = Rect::from_min_size(header.min + Vec2::new(UPDATE_MENU_X, 0.0), Vec2::new(UPDATE_MENU_WIDTH, header.height()));
             let mut update_ui = ui.new_child(egui::UiBuilder::new().max_rect(update_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
             update_menu(&mut update_ui, updates);
             let board = Rect::from_min_max(Pos2::new(full.left(), header.bottom() + 8.0), full.max);
             pedalboard(ui, setter, board, params, shared, meters, files);
         });
+        if midi.open {
+            midi_window(ui.ctx(), midi, params, shared, setter);
+        }
     }
 }
 
@@ -850,6 +977,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Di => "DI PREAMP",
     }
 }
 
@@ -877,6 +1005,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Di => DI,
     }
 }
 
@@ -1213,6 +1342,35 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             set(setter, &p.bitcrusher.alias, !alias);
         }
         }
+        Kind::Di => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "DI PREAMP", color: DI, on: &p.di.on, hover: "A bass DI preamp: a clipper in Valve or Tight voicing, with a clean blend that keeps the bass untouched" });
+        knobs(ui, setter, r, DI, &[
+            Knob::new(&p.di.grunt, "GRUNT", "Low shelf at 100 Hz: the body under the note", p.di.grunt.preview_normalized(0.0)).short("GRNT"),
+            Knob::new(&p.di.mid, "MID", "Mid peak, at 500 Hz or 800 Hz with the switch above, for a bass to cut through a mix", p.di.mid.preview_normalized(0.0)),
+            Knob::new(&p.di.attack, "ATTACK", "Peak at 1.8 kHz: pick attack and definition", p.di.attack.preview_normalized(0.0)).short("ATK"),
+            Knob::new(&p.di.presence, "PRESENCE", "High shelf at 3 kHz: air and top end", p.di.presence.preview_normalized(0.0)).short("PRES"),
+            Knob::new(&p.di.blend, "BLEND", "The clean bass mixed back in, so the fundamental stays solid", 0.0).short("BLND"),
+            Knob::new(&p.di.drive, "DRIVE", "How hard the preamp is pushed into its clipper", 0.0).short("DRV"),
+            Knob::new(&p.di.level, "LEVEL", "The output level of the preamp", p.di.level.preview_normalized(0.0)),
+        ]);
+        di_panel(ui, setter, display, p);
+        let low_cut = p.di.low_cut.value();
+        let cut_text = match low_cut {
+            DiLowCutParam::Off => "CUT OFF",
+            DiLowCutParam::Hz90 => "CUT 90",
+            DiLowCutParam::Hz120 => "CUT 120",
+            DiLowCutParam::Hz160 => "CUT 160",
+        };
+        if footer_switch(ui, display, cut_text, p.di.on.value(), "The high-pass before the clipper, so less bass drives it. Off, 90, 120 or 160 Hz. Click to step") {
+            let next = match low_cut {
+                DiLowCutParam::Off => DiLowCutParam::Hz90,
+                DiLowCutParam::Hz90 => DiLowCutParam::Hz120,
+                DiLowCutParam::Hz120 => DiLowCutParam::Hz160,
+                DiLowCutParam::Hz160 => DiLowCutParam::Off,
+            };
+            set(setter, &p.di.low_cut, next);
+        }
+        }
         Kind::Cab => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "CAB IR", color: CAB, on: &p.cab.on, hover: "Plays a speaker cabinet from an impulse response (.wav)" });
         knobs(ui, setter, r, CAB, &[
@@ -1347,7 +1505,7 @@ fn pedal(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, pedal: &Pedal) -> 
 
     // Number badge, name and status light.
     let badge = rect.left_top() + Vec2::new(20.0, 18.0);
-    painter.circle_filled(badge, 9.0, if on { color } else { Color32::from_gray(60) });
+    painter.circle_filled(badge, 9.0, if on { color } else { OFF_BADGE });
     painter.text(badge, Align2::CENTER_CENTER, pedal.number.to_string(), FontId::proportional(11.0), if on { Color32::BLACK } else { LABEL });
     let name_size = (rect.width() / 12.5).clamp(11.5, 14.0);
     let name_rect = painter.text(badge + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, pedal.name, FontId::proportional(name_size), if on { TEXT } else { LABEL });
@@ -1359,7 +1517,7 @@ fn pedal(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, pedal: &Pedal) -> 
         painter.circle_filled(led, 9.0, color.gamma_multiply(0.18));
         painter.circle_filled(led, 6.5, color.gamma_multiply(0.35));
     }
-    painter.circle_filled(led, 4.5, if on { mix(color, Color32::WHITE, 0.35) } else { Color32::from_gray(45) });
+    painter.circle_filled(led, 4.5, if on { mix(color, Color32::WHITE, 0.35) } else { OFF_LIGHT });
     painter.circle_stroke(led, 5.0, Stroke::new(1.0, Color32::from_gray(20)));
 
     // The footswitch: a metal button that toggles the pedal.
@@ -1370,6 +1528,9 @@ fn pedal(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, pedal: &Pedal) -> 
         pedal.hover,
         if on { "off" } else { "on" }
     ));
+    // Space or Enter on a focused footswitch clicks it (egui), so it works from the keyboard too.
+    let state = if on { "on" } else { "off" };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, true, format!("{} footswitch, {state}", pedal.name)));
     if response.clicked() {
         set(setter, pedal.on, !on);
     }
@@ -1379,6 +1540,9 @@ fn pedal(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, pedal: &Pedal) -> 
     painter.circle_filled(centre, 17.0, Color32::from_gray(if response.hovered() { 175 } else { 150 }));
     painter.circle_filled(centre, if pressed { 11.0 } else { 13.0 }, Color32::from_gray(if pressed { 120 } else { 200 }));
     painter.circle_stroke(centre, 13.0, Stroke::new(1.0, Color32::from_gray(110)));
+    if response.has_focus() {
+        focus_ring(painter, centre, 22.0);
+    }
     let label_color = if on { mix(color, Color32::WHITE, 0.5) } else { DIM };
     painter.text(Pos2::new(rect.left() + 14.0, centre.y), Align2::LEFT_CENTER, if on { "ON" } else { "OFF" }, FontId::proportional(11.0), label_color);
 
@@ -1522,6 +1686,40 @@ fn octave_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
 
 /// The amp drive's tone stack: Bass, Mid and Treble knobs over a screen showing the curve
 /// they make, with switches that move the Bass and Mid bands (ADR 0016).
+/// The DI preamp's panel: the tone curve faint behind the knobs, with the Valve/Tight and 500/800 Hz
+/// switches along the top.
+fn di_panel(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
+    let on = p.di.on.value();
+    let (painter, color) = screen(ui, rect, DI, on);
+    let s = p.settings().di;
+    let stack = crate::effects::di_tone_stack(DISPLAY_RATE, &s);
+    let (lo, hi) = (30f32.ln(), 12_000f32.ln());
+    let plot = rect.shrink(4.0);
+    let y_of = |db: f32| plot.center().y - (db / 15.0).clamp(-1.0, 1.0) * plot.height() * 0.45;
+    let curve: Vec<Pos2> = (0..=100)
+        .map(|i| {
+            let f = (lo + (hi - lo) * i as f32 / 100.0).exp();
+            let db: f32 = stack.iter().map(|c| c.magnitude_db(DISPLAY_RATE, f)).sum();
+            Pos2::new(plot.left() + i as f32 / 100.0 * plot.width(), y_of(db))
+        })
+        .collect();
+    painter.line_segment([Pos2::new(plot.left(), y_of(0.0)), Pos2::new(plot.right(), y_of(0.0))], Stroke::new(1.0, Color32::from_gray(26)));
+    painter.add(Path::line(curve, Stroke::new(2.0, color.gamma_multiply(0.35))));
+
+    let half = (rect.width() - 12.0) / 2.0;
+    let switches = [
+        (&p.di.valve, if s.valve { "VALVE" } else { "TIGHT" }, "Valve: an asymmetric clipper with even harmonics, warmer. Tight: a symmetric clipper, harder. Click to switch"),
+        (&p.di.mid_high, if s.mid_high { "MID 800" } else { "MID 500" }, "Moves the Mid knob between 500 Hz (body) and 800 Hz (punch). Click to switch"),
+    ];
+    for (i, (param, text, hover)) in switches.into_iter().enumerate() {
+        let button = Rect::from_min_size(Pos2::new(rect.left() + 4.0 + i as f32 * (half + 4.0), rect.top() + 4.0), Vec2::new(half, 16.0));
+        let label = egui::RichText::new(text).size(9.0).color(if on { TEXT } else { LABEL });
+        if ui.put(button, egui::Button::new(label).fill(Color32::from_gray(34))).on_hover_text(hover).clicked() {
+            set(setter, param, !param.value());
+        }
+    }
+}
+
 fn drive_tone_panel(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams) {
     let on = p.drive.on.value();
     let (painter, color) = screen(ui, rect, DRIVE, on);
@@ -1808,6 +2006,16 @@ fn eq_panel(ui: &mut egui::Ui, setter: &ParamSetter, pedal: Rect, p: &BassPedalb
 fn slider(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, hover: &str, column: Rect, y_of: impl Fn(f32) -> f32, color: Color32, always_show_value: bool) {
     let id = ui.scope_id().with(param.name());
     let response = ui.interact(column, id, Sense::click_and_drag()).on_hover_text(format!("{hover}: {param}"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, format!("{hover}: {param}")));
+    if response.has_focus() {
+        let step = key_step(ui);
+        if step != 0.0 {
+            // Up raises the value, which is the same way the drag goes.
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, (param.unmodulated_normalized_value() + step).clamp(0.0, 1.0));
+            setter.end_set_parameter(param);
+        }
+    }
     if response.double_clicked() {
         set(setter, param, param.default_plain_value());
     } else if response.drag_started() {
@@ -1843,6 +2051,9 @@ fn slider(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, hover: &s
     let active = response.hovered() || response.dragged();
     painter.rect_filled(cap.translate(Vec2::new(0.0, 2.0)), 4.0, Color32::from_black_alpha(140));
     painter.rect_filled(cap, 4.0, if active { Color32::from_rgb(252, 248, 232) } else { Color32::from_rgb(228, 222, 200) });
+    if response.has_focus() {
+        painter.rect_stroke(cap.expand(2.0), 5.0, Stroke::new(2.0, LABEL), StrokeKind::Outside);
+    }
     painter.line_segment([Pos2::new(cap.left() + 2.0, y), Pos2::new(cap.right() - 2.0, y)], Stroke::new(1.5, Color32::from_gray(70)));
     if !always_show_value && !active {
         return;
@@ -2357,10 +2568,16 @@ fn cab_selectors(ui: &mut egui::Ui, setter: &ParamSetter, display: Rect, p: &Bas
 /// A knob with its name and value under it. Drag up and down to turn it (hold Shift for fine
 /// steps), double-click to reset it. The arc fills from `origin`, a normalized value.
 #[allow(clippy::too_many_arguments)]
+/// The outline a focused control draws, so a keyboard user can see where focus is (ADR 0068).
+fn focus_ring(painter: &egui::Painter, centre: Pos2, radius: f32) {
+    painter.circle_stroke(centre, radius + 2.0, Stroke::new(2.0, LABEL));
+}
+
 fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &str, hover: &str, color: Color32, origin: f32, size: f32, area: Rect) {
     let knob_rect = Rect::from_center_size(Pos2::new(area.center().x, area.top() + size / 2.0 + 2.0), Vec2::splat(size));
     let id = ui.scope_id().with(param.name());
     let response = ui.interact(knob_rect, id, Sense::click_and_drag()).on_hover_text(hover);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, format!("{hover}: {label}")));
 
     if response.double_clicked() {
         set(setter, param, param.default_plain_value());
@@ -2382,6 +2599,15 @@ fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &st
     if response.drag_stopped() {
         setter.end_set_parameter(param);
     }
+    // With focus, the arrow keys and Page Up and Down turn the knob (ADR 0068).
+    if response.has_focus() {
+        let step = key_step(ui);
+        if step != 0.0 {
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, (param.unmodulated_normalized_value() + step).clamp(0.0, 1.0));
+            setter.end_set_parameter(param);
+        }
+    }
 
     let painter = ui.painter();
     let centre = knob_rect.center();
@@ -2400,10 +2626,68 @@ fn knob<P: Param>(ui: &mut egui::Ui, setter: &ParamSetter, param: &P, label: &st
     painter.circle_filled(centre + Vec2::new(0.0, 1.5), cap, Color32::from_black_alpha(110));
     painter.circle_filled(centre, cap, Color32::from_gray(if hovered { 52 } else { 38 }));
     painter.circle_stroke(centre, cap, Stroke::new(1.0, Color32::from_gray(if hovered { 110 } else { 80 })));
+    if response.has_focus() {
+        focus_ring(painter, centre, radius);
+    }
     let angle = start + sweep * value;
     painter.line_segment([centre + Vec2::angled(angle) * (cap * 0.25), centre + Vec2::angled(angle) * (cap - 2.0)], Stroke::new(2.5, Color32::WHITE));
     // Smaller text where four knobs share a narrow pedal.
     let (label_size, value_size) = if area.width() < 46.0 { (9.5, 9.0) } else { (11.0, 10.0) };
     painter.text(Pos2::new(area.center().x, knob_rect.bottom() + 5.0), Align2::CENTER_TOP, label, FontId::proportional(label_size), TEXT);
     painter.text(Pos2::new(area.center().x, knob_rect.bottom() + 18.0), Align2::CENTER_TOP, param.to_string(), FontId::proportional(value_size), LABEL);
+}
+
+#[cfg(test)]
+mod tests {
+    //! The palette's contrast (ADR 0068), checked on the real constants.
+    use super::*;
+    use crate::accessibility::{contrast, delta_e, linear, simulate, smallest_grey_for};
+
+    fn rgb(c: Color32) -> [u8; 3] {
+        [c.r(), c.g(), c.b()]
+    }
+
+    fn panels() -> [[u8; 3]; 4] {
+        [rgb(BOARD), rgb(BODY), rgb(SCREEN), rgb(BACKGROUND)]
+    }
+
+    #[test]
+    fn dim_text_passes_aa_on_every_panel() {
+        for bg in panels() {
+            assert!(contrast(rgb(DIM), bg) >= 4.5, "DIM on {bg:?} is {:.2}", contrast(rgb(DIM), bg));
+        }
+    }
+
+    #[test]
+    fn label_text_passes_aa_on_the_main_panels() {
+        for bg in [rgb(BOARD), rgb(BODY), rgb(SCREEN)] {
+            assert!(contrast(rgb(LABEL), bg) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn dim_is_the_smallest_grey_that_passes_aa() {
+        assert_eq!(smallest_grey_for(4.5, &panels()), Some(141));
+    }
+
+    #[test]
+    fn off_marks_reach_3_to_1_against_their_panel() {
+        assert!(contrast(rgb(OFF_LIGHT), rgb(BODY)) >= 3.0);
+        assert!(contrast(rgb(OFF_BADGE), rgb(BOARD)) >= 3.0);
+    }
+
+    #[test]
+    fn black_text_on_every_lit_pedal_colour_passes() {
+        for c in [COMP, OCT, DRIVE, FILTER, CHORUS, DELAY, EQ, SYNTH, FUZZ, GATE, PHASER, FLANGER, TREMOLO, REVERB, WAH, FREEZE, SPLIT, MERGE, NAM, CAB, CRUSH] {
+            assert!(contrast([0, 0, 0], rgb(c)) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn fuzz_and_nam_stay_close_under_deuteranopia() {
+        // The one pair a deuteranope cannot tell apart; recorded, not yet fixed (ADR 0068).
+        let normal = delta_e(linear(rgb(FUZZ)), linear(rgb(NAM)));
+        let deutan = delta_e(simulate(rgb(FUZZ), "deutan"), simulate(rgb(NAM), "deutan"));
+        assert!(normal > 6.0 && deutan < 2.0, "normal {normal:.1}, deutan {deutan:.1}");
+    }
 }

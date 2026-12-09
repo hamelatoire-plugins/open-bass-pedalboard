@@ -132,7 +132,9 @@ jobs:
 
       - name: Test
         if: needs.version.outputs.build == 'true'
-        run: cargo test --lib
+        run: |
+          cargo test --lib
+          cargo test --example listen
 
       - name: Bundle VST3 and CLAP
         if: needs.version.outputs.build == 'true'
@@ -230,6 +232,63 @@ jobs:
           name: open-bass-pedalboard-installer-windows
           path: target/installer/*.exe
           if-no-files-found: error
+
+  # Host validators (ADR 0069): clap-validator on the CLAP bundle (Windows and Linux) and pluginval
+  # on the VST3 bundle (Windows). They are not in the ruleset, so a failure shows on the pull
+  # request without blocking a merge. Versions are pinned.
+  validate:
+    name: Validate ${{ matrix.name }}
+    if: needs.version.outputs.build == 'true'
+    needs: [version, build]
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest }
+          - { name: linux, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    env:
+      CLAP_VALIDATOR: clap-validator-0.4.1-127-g152b982
+      PLUGINVAL: v1.0.4
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: open-bass-pedalboard-plugins-${{ matrix.name }}
+          path: target/bundled
+
+      - name: Download clap-validator
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          if [[ "$RUNNER_OS" == Windows ]]; then asset="$CLAP_VALIDATOR-windows.zip"; else asset="$CLAP_VALIDATOR-ubuntu-22.04.zip"; fi
+          gh release download 0.4.1 --repo free-audio/clap-validator --pattern "$asset" --dir "$RUNNER_TEMP/tools" --clobber ||             curl -sSL -o "$RUNNER_TEMP/tools/$asset" "https://github.com/free-audio/clap-validator/releases/download/0.4.1/$asset"
+          unzip -q "$RUNNER_TEMP/tools/$asset" -d "$RUNNER_TEMP/tools/clap-validator"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Validate the CLAP bundle
+        shell: bash
+        run: |
+          validator=$(find "$RUNNER_TEMP/tools/clap-validator" -type f -name 'clap-validator*' ! -name '*.zip' | head -n 1)
+          chmod +x "$validator"
+          "$validator" validate target/bundled/OpenBassPedalboard.clap
+
+      - name: Download pluginval
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          gh release download "$PLUGINVAL" --repo Tracktion/pluginval --pattern pluginval_Windows.zip --dir "$RUNNER_TEMP/tools" --clobber
+          unzip -q "$RUNNER_TEMP/tools/pluginval_Windows.zip" -d "$RUNNER_TEMP/tools/pluginval"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Validate the VST3 bundle with pluginval
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          pluginval=$(find "$RUNNER_TEMP/tools/pluginval" -iname 'pluginval.exe' | head -n 1)
+          "$pluginval" --strictness-level 5 target/bundled/OpenBassPedalboard.vst3
 
   # The Linux packages (ADR 0023), one job per format. Each builds its package from the Linux
   # bundles, installs it, checks that the plugins are in /usr/lib/vst3 and /usr/lib/clap, then
