@@ -109,10 +109,10 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Time
 
-- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)).
+- **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)). Trails, on that second row, lets the repeats ring out for up to six seconds after the footswitch goes off, instead of stopping ([ADR 0062](docs/adr/0062-spillover-trails.md)).
 - **Reverb:** Decay (0.5 to 8 s), Tone, Low Cut, Mix and Duck, on a dense eight-line network. The Low Cut on its input,
   about 190 Hz by default, keeps the reverb from muddying the bass, and Duck dips the reverb while you play
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)).
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)). Its tail rings out after the footswitch goes off, as the delay's does, for up to six seconds ([ADR 0062](docs/adr/0062-spillover-trails.md)); a host parameter for now.
 
 ### Utility
 
@@ -188,6 +188,24 @@ and Practice Drive ([ADR 0063](docs/adr/0063-factory-presets-on-the-v0-6-0-sound
 and saving one's settings asks for a new name. Under **USER** are your own presets.
 
 <img src="docs/screenshots/preset-menu.png" alt="The header with the preset menu open, listing the presets Dub, Slap and Synth bass, with Save, Delete and Folder beside it">
+
+## MIDI and expression
+
+The plugin now listens to MIDI control changes and program change ([ADR 0059](docs/adr/0059-midi-control.md)).
+Open the **MIDI** window from the header:
+
+- **Footswitch CCs:** Learn a CC for any pedal's footswitch. Each rising edge of the CC (a value of 64 or
+  more) toggles the pedal. A target has one CC, so learning it again moves it.
+- **Program change:** program N loads the Nth user preset in the preset menu (1 is the first). This needs
+  the editor open, since the preset is loaded there.
+- **Expression pedal** ([ADR 0060](docs/adr/0060-expression-pedal-mapping.md)): pick a target (wah position,
+  synth blend, octaver sub, reverb mix or delay feedback), then set the heel, toe, curve and invert. The
+  source is the host's Expression parameter, or a CC you learn to it. Prefer a 14-bit controller: a 7-bit CC
+  steps the wah sweep by about 30 cents, which can be heard on a slow sweep.
+
+The mapping is saved with the session, under `midi-map`. The plugin reads MIDI in VST3, CLAP and the
+standalone (`--midi-input <device>`, with an empty name listing the devices). In VST3 each CC appears as a
+host parameter, so the host's own list grows.
 
 ## Auto gain
 
