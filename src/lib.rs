@@ -39,6 +39,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// Oversampling research (ADR 0053): test-only, nothing in the plugin uses it.
+#[cfg(test)]
+mod oversampling_research;
 #[cfg(test)]
 mod ab_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
