@@ -48,6 +48,9 @@ mod compat_research;
 #[cfg(test)]
 mod multiband_research;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
+// Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
+#[cfg(test)]
+mod headphone_research;
 #[cfg(test)]
 mod ab_research;
 // Host compatibility research (ADR 0069): test-only, not part of the plugin.
