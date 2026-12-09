@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Gain staging across the board: measure the levels, keep the nonlinear slope, and add an input reference
@@ -88,3 +88,11 @@ The gain is −0.27 dB at every level, and the harmonics stay below −93 dB. Th
 5. **Consider the crusher's quiet-note step** in its own ADR.
 
 Limits: these are sine measurements at 55 Hz, with default knobs and a debug build. They don't cover a real bass's transients or the editor's meters. The comp's Input and the drive's tone stack change the slope, so they need checking on a real bass.
+
+## What was built
+
+- **No shared calibration, no input trim, no per-pedal makeup**, as recommended. Each pedal keeps its level response.
+- **The nominal point is documented in the editor**: the Input knob's hover text says a bass DI that peaks near −12 dBFS is the board's nominal level.
+- **Nothing else changes in the DSP.** The level slopes are kept by regression tests in `src/pedals.rs` (`gain_staging_tests`): the bypass is unity at every level, the compressor's quiet-to-hot slope is over 15 dB, and a fuzz's output moves by under 12 dB for a 30 dB input change.
+- The prototype `src/gain_staging_research.rs` is deleted; its table is in this ADR's results.
+- Not built: the −18 dBFS = 0 dBu meter reference, a soft clip at the output, and the crusher's quiet-note step. Each is a later decision.

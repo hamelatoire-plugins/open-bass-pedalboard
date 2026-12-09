@@ -78,6 +78,7 @@ const MERGE: Color32 = Color32::from_rgb(200, 165, 240);
 const NAM: Color32 = Color32::from_rgb(225, 85, 60);
 const CAB: Color32 = Color32::from_rgb(175, 145, 115);
 const CRUSH: Color32 = Color32::from_rgb(255, 235, 140);
+const MULTIBAND: Color32 = Color32::from_rgb(120, 225, 200);
 const DI: Color32 = Color32::from_rgb(130, 200, 240);
 
 /// Where the preset menu starts in the header, from its left edge, and how much room it gets.
@@ -722,8 +723,14 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let input = Pos2::new(in_rect.right(), input_y);
     let output = Pos2::new(out_rect.left(), output_y);
     page_cables(ui, &slots, &rows, input, output, gap, row_gap, split_merge);
-    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one", &meters.input, shared, input_y, true, None, Some(p));
-    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None);
+    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one. Nominal: a bass DI that peaks near -12 dBFS", &meters.input, shared, input_y, true, None, Some(p), &[]);
+    let tools = [
+        (&p.rumble, "RUMBLE", "Rumble filter: a 20 Hz high-pass that takes out the sub-bass rumble, and leaves the low E and B alone"),
+        (&p.mono_low, "MONO LOW", "Mono below 120 Hz: sums the low end of both channels. Out-of-phase stereo basses cancel when summed, so use it for a mono bass"),
+        (&p.small_speaker, "SMALL SPK", "Small speaker: adds harmonics that follow the note, so the bass reads on a phone or laptop speaker. Listen before using it with a full rig"),
+        (&p.headphones, "PHONES", "Headphones: crossfeed, so a little of each channel reaches the other ear as it does from speakers, and a mono bass keeps its level"),
+    ];
+    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None, &tools);
 
     if rows.is_empty() {
         // An empty path says so, and how to fill it.
@@ -1097,6 +1104,7 @@ fn pedal_name(kind: Kind) -> &'static str {
         Kind::Nam => "NAM AMP",
         Kind::Cab => "CAB IR",
         Kind::Crush => "BITCRUSHER",
+        Kind::Multiband => "MULTIBAND",
         Kind::Di => "DI PREAMP",
     }
 }
@@ -1125,6 +1133,7 @@ fn pedal_color(kind: Kind) -> Color32 {
         Kind::Nam => NAM,
         Kind::Cab => CAB,
         Kind::Crush => CRUSH,
+        Kind::Multiband => MULTIBAND,
         Kind::Di => DI,
     }
 }
@@ -1463,6 +1472,16 @@ fn draw_pedal(ui: &mut egui::Ui, setter: &ParamSetter, kind: Kind, r: Rect, numb
             set(setter, &p.bitcrusher.alias, !alias);
         }
         }
+        Kind::Multiband => {
+        let display = pedal(ui, setter, r, &Pedal { number, name: "MULTIBAND", color: MULTIBAND, on: &p.multiband.on, hover: "Splits the bass at 150 Hz and compresses the lows and the top on their own detectors, so a slap doesn't pump the lows" });
+        knobs(ui, setter, r, MULTIBAND, &[
+            Knob::new(&p.multiband.amount, "COMP", "How far over the threshold the bass goes. At 0 the pedal is a bypass", p.multiband.amount.preview_normalized(6.0)),
+            Knob::new(&p.multiband.balance, "BALANCE", "Lows against highs: right squashes the top harder, left the lows", p.multiband.balance.preview_normalized(0.0)).short("BAL"),
+            Knob::new(&p.multiband.blend, "BLEND", "How much compressed sound is mixed with the note. 100% is full compression", p.multiband.blend.preview_normalized(1.0)).short("BLND"),
+            Knob::new(&p.multiband.output, "OUTPUT", "The level out of the pedal, to make up what the compression takes off", p.multiband.output.preview_normalized(6.0)).short("OUT"),
+        ]);
+        multiband_display(ui, display, p, shared);
+        }
         Kind::Di => {
         let display = pedal(ui, setter, r, &Pedal { number, name: "DI PREAMP", color: DI, on: &p.di.on, hover: "A bass DI preamp: a clipper in Valve or Tight voicing, with a clean blend that keeps the bass untouched" });
         knobs(ui, setter, r, DI, &[
@@ -1548,6 +1567,7 @@ fn io_column(
     jack_right: bool,
     auto: Option<&BoolParam>,
     tuner: Option<&BassPedalboardParams>,
+    toggles: &[(&BoolParam, &str, &str)],
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, BODY);
@@ -1579,6 +1599,20 @@ fn io_column(
         }
         meters_top = button.bottom() + 14.0;
     }
+
+    // The listening tools, each a switch, stacked under auto gain (ADR 0064, ADR 0065).
+    let mut cursor = meters_top - 10.0;
+    for (param, label, hover) in toggles {
+        let button = Rect::from_min_size(Pos2::new(rect.left() + 8.0, cursor), Vec2::new(rect.width() - 16.0, 18.0));
+        let on = param.value();
+        let text = egui::RichText::new(*label).size(9.0).color(if on { Color32::BLACK } else { LABEL });
+        let fill = if on { LEVEL } else { Color32::from_gray(40) };
+        if ui.put(button, egui::Button::new(text).fill(fill)).on_hover_text(*hover).clicked() {
+            set(setter, *param, !on);
+        }
+        cursor = button.bottom() + 4.0;
+    }
+    meters_top = cursor + 10.0;
 
     // Meters, with a dB scale.
     let channels = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
@@ -2339,6 +2373,15 @@ fn synth_display(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPe
 
 /// The bitcrusher's held staircase for its bit depth and rate, drawn with the quantizer the
 /// engine uses: one cycle of a sine, held and rounded to the bit depth.
+/// The two bands' gain reduction at the end of the last block (ADR 0056), the low band first.
+fn multiband_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams, shared: &Shared) {
+    let on = p.multiband.on.value();
+    let (painter, color) = screen(ui, rect, MULTIBAND, on);
+    let [low, high] = [0, 1].map(|band| if on { shared.multiband_reduction_db[band].load(Ordering::Relaxed) } else { 0.0 });
+    caption(&painter, rect, "REDUCTION");
+    value_text(&painter, rect, format!("LOW {low:.1}  HIGH {high:.1} dB"), color);
+}
+
 fn crush_display(ui: &egui::Ui, rect: Rect, p: &BassPedalboardParams) {
     let (painter, color) = screen(ui, rect, CRUSH, p.bitcrusher.on.value());
     let bits = p.bitcrusher.bits.value();

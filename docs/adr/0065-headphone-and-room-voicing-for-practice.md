@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Headphone and room voicing for practice: an Output switch for crossfeed, not a new pedal
@@ -91,3 +91,11 @@ The **felt-bass harmonic stage** is optional and not recommended for v1. Its cue
 1. **Owner of the headphone setting:** an Output-column switch (recommended), a new pedal, or a Cab IR mic option?
 2. **Crossfeed form:** normalised (B, recommended: keeps the bass level, costs top-end level on mono), or direct-unity (A: adds 3.5 dB to a mono bass's low end)?
 3. **Felt-bass harmonic:** leave it out for v1 (recommended) or build it at a small level to test on a headphone?
+
+## What was built
+
+- **A PHONES switch in the Output column**, off by default: headphone crossfeed in form B (normalised), a second-order low-pass at 700 Hz (Q 0.5) feeding the other ear at −6 dB, with the whole output divided by 1 + g so a mono bass keeps its level (−0.14 dB at 100 Hz).
+- **Zero latency**, and bit-exact when off.
+- **Not built**, as recommended: the felt-bass harmonic stage, the room simulation, and a new pedal or a Cab IR mic option.
+- The crossfeed's cutoff and level are design values. They still need a headphone measurement and a listening test.
+- Tests in `src/output_tools.rs` cover the separation (over 25 dB at 3 kHz), the mono level, and zero latency. The prototype `src/headphone_research.rs` is deleted.
