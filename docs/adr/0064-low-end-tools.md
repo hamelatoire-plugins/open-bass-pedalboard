@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Low-end tools: a sub enhancer, psychoacoustic bass, a rumble filter and a low-end mono
@@ -142,3 +142,14 @@ Options:
 - The sine sub prototype's clicks and its chord failure are recorded, so nobody repeats them without the fix.
 - The virtual-pitch measure is known to be saturated; a future pitch measure must remove the input's own harmonics first.
 - Every number is from synthetic signals and an assumed speaker. The sound claims need a listen.
+
+## What was built
+
+- **Three switches in the Output column**, under AUTO, all off by default: **RUMBLE** (a second-order 20 Hz high-pass), **MONO LOW** (below 120 Hz: a Linkwitz-Riley pair per channel, the low band summed to the mean and the high band kept; the high band is a matching high-pass, not the input minus the low band, because a cascaded low-pass's complement leaks low end back), and **SMALL SPK** (harmonics 2, 3 and 4 of the tracked note, scaled to its level).
+- **The sub enhancer is not built**, as recommended. The octaver's Tracked mode is the sub.
+- **The small-speaker stage tracks the note** with the octaver's tracker (ADR 0030, copied into `src/output_tools.rs`), so it's the tracked variant the research measured (+19 dB in the 150 Hz band), not the waveshaper.
+- Each switch fades over 5 ms, runs after the board and before AUTO, and adds no latency. Off, it's a bit-exact bypass (`every_tool_off_is_a_bit_exact_bypass`).
+- Each switch's hover text carries the anti-phase warning (MONO LOW) and the listening advice (SMALL SPK).
+- Presets leave the four switches out, like Input and Output.
+- Tests in `src/output_tools.rs` cover the rumble's cut and B0 level, the mono sum's in-phase and anti-phase behaviour, and the harmonics' reach above 150 Hz.
+- Not checked by ear yet: whether SMALL SPK sounds right on a phone or laptop, which the ADR asks for before shipping.

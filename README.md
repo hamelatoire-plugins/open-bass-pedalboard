@@ -217,6 +217,21 @@ tail. The switch shows the gain it's applying. Output still sets the final level
 
 <img src="docs/screenshots/auto-gain.png" alt="The board with the AUTO switch under the Output level lit green and showing -7.8 dB, the gain it's applying">
 
+## Input level and listening tools
+
+The board's nominal level is a bass DI that peaks near **−12 dBFS**. Each pedal keeps its own level response, so a
+drive or a fuzz is louder or quieter with its input, as it is on a real pedal ([ADR 0052](docs/adr/0052-gain-staging-across-the-board.md)).
+
+Four switches under the Output level are off by default, and each is a bit-exact bypass when off
+([ADR 0064](docs/adr/0064-low-end-tools.md), [ADR 0065](docs/adr/0065-headphone-and-room-voicing-for-practice.md)):
+
+- **RUMBLE:** a 20 Hz high-pass that takes out sub-bass rumble and leaves the low E and B alone.
+- **MONO LOW:** sums the low end below 120 Hz of both channels. Out-of-phase stereo basses cancel when summed.
+- **SMALL SPK:** adds harmonics that follow the note, so a bass reads on a phone or laptop speaker.
+- **PHONES:** headphone crossfeed, with the mono bass level kept.
+
+These are not presets' business: presets leave them out, like Input and Output.
+
 ## Latency
 
 Nothing on the board adds latency except the NAM Amp. Its capture is resampled when it was trained at a

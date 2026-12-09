@@ -5,6 +5,7 @@ use crate::chain::{Layout, Order, Pedal};
 pub use crate::amp::*;
 use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble, BBD_TONE_HZ};
 use crate::auto_gain::AutoGain;
+use crate::output_tools::{OutputToolSettings, OutputTools};
 use crate::loading::Engines;
 use std::sync::Arc;
 pub use crate::effects::*;
@@ -133,6 +134,8 @@ pub struct Settings {
     pub output_db: f32,
     /// Keep the output as loud as the input (ADR 0022).
     pub auto_gain: bool,
+    /// The Output column's listening tools (ADR 0064, ADR 0065), all off by default.
+    pub output_tools: OutputToolSettings,
     pub comp: CompSettings,
     pub oct: OctSettings,
     pub drive: DriveSettings,
@@ -164,6 +167,7 @@ impl Default for Settings {
             input_db: 0.0,
             output_db: 0.0,
             auto_gain: false,
+            output_tools: OutputToolSettings::default(),
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, blend: 1.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, tight: 1.0, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
@@ -1423,6 +1427,8 @@ pub struct Board {
     /// The NAM and Cab pedals' engines, shared with the loader (ADR 0021).
     engines: Arc<Engines>,
     auto: AutoGain,
+    /// The Output column's listening tools, after the board and before auto gain (ADR 0064, ADR 0065).
+    tools: OutputTools,
     /// Delays the other path by the NAM pedal's latency when it's on one path (ADR 0019, 0021).
     compensate: [DelayLine; MAX_CHANNELS],
     /// What's running, and what to change to (ADR 0013).
@@ -1478,6 +1484,7 @@ impl Board {
             engines,
             compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
             auto: AutoGain::new(sample_rate),
+            tools: OutputTools::new(sample_rate),
             active: setup,
             next: setup,
             swap_gain: 1.0,
@@ -1511,6 +1518,7 @@ impl Board {
         self.nam.reset();
         self.cab.reset();
         self.auto.reset();
+        self.tools.reset();
         for l in &mut self.compensate {
             l.reset();
         }
@@ -1616,6 +1624,7 @@ impl Board {
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
         self.auto.set(s.auto_gain);
+        self.tools.set(&s.output_tools);
         self.splitter.set(sr, &s.split);
         self.merger.set(&s.merge);
         self.next.split = s.split.on;
@@ -1900,6 +1909,7 @@ impl Board {
             } else if self.swap_gain < 1.0 {
                 self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
             }
+            self.tools.process(&mut frame[..n]);
             let auto = self.auto.listen_out(&frame[..n]);
             let gain = self.output * self.swap_gain * auto;
             for x in &mut frame[..n] {
@@ -3726,5 +3736,67 @@ mod delay_tests {
         };
         let db = 20.0 * (level(true) / level(false)).log10();
         assert!(db.abs() < 1.5, "{db}");
+    }
+}
+
+/// Gain staging (ADR 0052): each nonlinear pedal keeps its level slope, and the bypass is unity.
+#[cfg(test)]
+mod gain_staging_tests {
+    use super::*;
+    use crate::chain::{Layout, Pedal};
+    use std::f32::consts::TAU;
+
+    const SR: f32 = 48_000.0;
+    const FUNDAMENTAL: f32 = 55.0;
+    const DEFAULT: [Pedal; 7] = [Pedal::Comp, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq];
+
+    /// (gain dB, output RMS dBFS) for a sine at `peak_db` through `order`, measured over the
+    /// second second, after one second to settle.
+    fn run(order: [Pedal; 7], edit: impl Fn(&mut Settings), peak_db: f32) -> (f32, f32) {
+        let mut s = Settings::default();
+        edit(&mut s);
+        let mut board = Board::new(SR);
+        board.set_order(&Layout::from(order));
+        board.set_block(&s);
+        let amp = 10f32.powf(peak_db / 20.0);
+        let mut out = Vec::new();
+        for i in 0..(2.0 * SR) as usize {
+            let x = amp * (TAU * FUNDAMENTAL * i as f32 / SR).sin();
+            let mut y = [x];
+            board.process(&mut y);
+            if i >= SR as usize {
+                out.push(y[0] as f64);
+            }
+        }
+        let out_rms = (out.iter().map(|v| v * v).sum::<f64>() / out.len() as f64).sqrt();
+        let in_rms = amp as f64 / 2f64.sqrt();
+        let db = |g: f64| (20.0 * g.max(1e-12).log10()) as f32;
+        (db(out_rms) - db(in_rms), db(out_rms))
+    }
+
+    #[test]
+    fn bypass_is_unity_at_every_level() {
+        for peak in [-36.0, -24.0, -18.0, -12.0, -6.0] {
+            let (gain, _) = run(DEFAULT, |_| {}, peak);
+            assert!(gain.abs() < 0.01, "bypass gain {gain} dB at {peak} dBFS");
+        }
+    }
+
+    #[test]
+    fn the_compressor_adds_gain_when_quiet_and_takes_it_back_when_hot() {
+        let on = |s: &mut Settings| s.comp.on = true;
+        let (quiet, _) = run(DEFAULT, on, -36.0);
+        let (hot, _) = run(DEFAULT, on, -6.0);
+        assert!(quiet - hot > 15.0, "the compressor's slope is {} dB", quiet - hot);
+    }
+
+    #[test]
+    fn a_fuzz_sets_its_own_output_level() {
+        let order = [Pedal::Fuzz, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq];
+        let on = |s: &mut Settings| s.fuzz.on = true;
+        let (_, quiet_out) = run(order, on, -36.0);
+        let (_, hot_out) = run(order, on, -6.0);
+        // The input is 30 dB louder at the hot end, but the fuzz's output moves by under 12 dB.
+        assert!((hot_out - quiet_out).abs() < 12.0, "fuzz output moved {} dB", hot_out - quiet_out);
     }
 }

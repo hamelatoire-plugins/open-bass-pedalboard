@@ -10,6 +10,7 @@ pub mod amp;
 pub mod analogue;
 pub mod analyzer;
 pub mod auto_gain;
+pub mod output_tools;
 pub mod convolver;
 pub mod engine;
 pub mod ir;
@@ -47,9 +48,6 @@ mod session_tests;
 #[cfg(test)]
 mod multiband_research;
 // Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
-// Headphone and room voicing research (ADR 0065): test-only prototypes, no plugin change.
-#[cfg(test)]
-mod headphone_research;
 #[cfg(test)]
 mod ab_research;
 // Host compatibility checks (ADR 0069): test-only, not part of the plugin.
@@ -73,15 +71,10 @@ pub mod scenes_research;
 // The starting board (ADR 0054): test-only pin of the default order.
 #[cfg(test)]
 mod starting_board_tests;
-// Test-only DI preamp prototypes (ADR 0055): not part of the plugin.
-#[cfg(test)]
-mod low_end_research;
 // MIDI control (ADR 0059): footswitch CCs, MIDI Learn and program change.
 pub mod midi;
-// Gain staging research (ADR 0052): test-only measurements, no plugin code.
-#[cfg(test)]
-mod gain_staging_research;
 
+use output_tools::OutputToolSettings;
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
@@ -1066,6 +1059,15 @@ pub struct BassPedalboardParams {
     /// Keep the output as loud as the input (ADR 0022).
     #[id = "auto_gain"]
     pub auto_gain: BoolParam,
+    /// The Output column's listening tools (ADR 0064, ADR 0065), all off by default.
+    #[id = "rumble"]
+    pub rumble: BoolParam,
+    #[id = "mono_low"]
+    pub mono_low: BoolParam,
+    #[id = "small_speaker"]
+    pub small_speaker: BoolParam,
+    #[id = "headphones"]
+    pub headphones: BoolParam,
     #[nested(id_prefix = "comp", group = "Compressor")]
     pub comp: CompParams,
     #[nested(id_prefix = "oct", group = "Octaver")]
@@ -1225,6 +1227,10 @@ impl Default for BassPedalboardParams {
             input: db_param("Input", d.input_db, -24.0, 24.0),
             output: db_param("Output", d.output_db, -24.0, 12.0),
             auto_gain: BoolParam::new("Auto gain", d.auto_gain),
+            rumble: BoolParam::new("Rumble filter", d.output_tools.rumble),
+            mono_low: BoolParam::new("Mono below 120 Hz", d.output_tools.mono_low),
+            small_speaker: BoolParam::new("Small speaker", d.output_tools.small_speaker),
+            headphones: BoolParam::new("Headphones", d.output_tools.headphones),
             comp: CompParams {
                 on: BoolParam::new("Compressor", d.comp.on),
                 input: db_param("Comp input", d.comp.input_db, -12.0, 24.0),
@@ -1560,6 +1566,12 @@ impl BassPedalboardParams {
             input_db: self.input.value(),
             output_db: self.output.value(),
             auto_gain: self.auto_gain.value(),
+            output_tools: OutputToolSettings {
+                rumble: self.rumble.value(),
+                mono_low: self.mono_low.value(),
+                small_speaker: self.small_speaker.value(),
+                headphones: self.headphones.value(),
+            },
             comp: CompSettings {
                 on: self.comp.on.value(),
                 input_db: self.comp.input.value(),
