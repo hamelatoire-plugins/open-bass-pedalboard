@@ -23,6 +23,10 @@ include(FetchContent)
 FetchContent_Declare(clap-wrapper
     GIT_REPOSITORY https://github.com/free-audio/clap-wrapper.git
     GIT_TAG c3a2531a5e66572b4246fc64271e2103d0de37bb # v0.18.0
+    # Makes the CLAP thread check answer for AppKit's main thread only (ADR 0073). Applied once:
+    # a build folder that already holds the patched source skips it.
+    PATCH_COMMAND sh -c "git apply --reverse --check '${CMAKE_CURRENT_SOURCE_DIR}/clap-wrapper-main-thread.patch' 2>/dev/null || git apply '${CMAKE_CURRENT_SOURCE_DIR}/clap-wrapper-main-thread.patch'"
+    UPDATE_DISCONNECTED ON
 )
 FetchContent_MakeAvailable(clap-wrapper)
 
