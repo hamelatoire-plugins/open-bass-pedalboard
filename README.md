@@ -23,6 +23,10 @@ envelope filter, chorus, delay and graphic EQ ([ADR 0018](docs/adr/0018-seventee
   Pedals start off, and with every pedal off the sound passes through bit for bit unchanged
   ([ADR 0003](docs/adr/0003-a-fixed-chain-of-seven-pedals.md)).
 - **Knobs:** drag up or down to turn a knob, hold Shift for fine steps, double-click to reset it.
+- **Keyboard:** Tab moves focus across the knobs, sliders and footswitches, which show a ring when focused.
+  The arrow keys turn a focused knob or slider a little, Page Up and Page Down turn it further, and Shift
+  makes the steps finer. Space or Enter switches a focused footswitch ([ADR 0068](docs/adr/0068-accessibility.md)).
+  Screen readers can't read the editor yet.
 - **Displays:** each pedal has a screen that shows what it's doing as you play, such as the compressor's
   curve, the octaver's output wave or the delay's echoes.
 - **Input and Output:** the Input column holds the tuner and the input level. The Output column holds
@@ -63,6 +67,10 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 - **Pitch shifter:** Shift in semitones from −12 to +12, Mix and Level. +12 is an octave up, +7 a fifth and −2 drop
   tuning. It follows the note with a tracker-guided PSOLA, which keeps the timing and the partials of a bass note
   together. It reports a latency of two periods of the lowest note, 40 ms at 25 Hz ([ADR 0057](docs/adr/0057-pitch-shifter-and-harmonizer.md)).
+- **DI preamp:** Drive, Blend, Grunt, Mid, Attack, Presence and Level, with a Valve / Tight voicing switch, a 500 / 800 Hz
+  Mid switch and a low cut before the clipper (off, 90, 120 or 160 Hz). Valve is an asymmetric clipper with even harmonics;
+  Tight is symmetric. The Blend control mixes the clean bass back in, and at full Blend the bass passes untouched
+  ([ADR 0055](docs/adr/0055-bass-di-preamp-pedal.md)).
 
 The amp drive and fuzz clippers use anti-aliasing with no added latency
 ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)).

@@ -40,8 +40,10 @@ pub enum Pedal {
     Cab = 20,
     /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
     Crush = 21,
-    // 22 and 23 are taken by the DI preamp and the multiband compressor (ADR 0055, ADR 0056) in
-    // their own branches; until those land, the numbers hold the Tuner's empty slot.
+    /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
+    Di = 22,
+    // 23 is the multiband compressor's (ADR 0056), in its own branch; until it lands, `ALL` holds
+    // the Tuner's empty slot there.
     /// A tracker-guided pitch shifter: octave, fifth and drop tuning (ADR 0057).
     Pitch = 24,
 }
@@ -72,9 +74,8 @@ impl Pedal {
         Pedal::Nam,
         Pedal::Cab,
         Pedal::Crush,
-        // Reserved for the DI preamp (22) and the multiband compressor (23): the Tuner's empty slot
-        // until they're built.
-        Pedal::Tuner,
+        Pedal::Di,
+        // Reserved for the multiband compressor (23): the Tuner's empty slot until it's built.
         Pedal::Tuner,
         Pedal::Pitch,
     ];
@@ -285,6 +286,9 @@ mod tests {
         let crush: Order = [Crush, Cab, Nam, Freeze, Merge, Split, Wah];
         assert_eq!(unpack(pack(&crush.into())).order, crush);
         assert_eq!(Pedal::from_index(21), Some(Crush));
+        let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
+        assert_eq!(unpack(pack(&di.into())).order, di);
+        assert_eq!(Pedal::from_index(22), Some(Di));
         assert_eq!(Pedal::from_index(24), Some(Pitch));
         // The shifter's number loads in a saved board, on path A and on path B.
         assert!(from_indices(&[24u8, 1, 2, 3, 4, 5, 6]).is_some());
