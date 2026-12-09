@@ -30,6 +30,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// MIDI control research (ADR 0059): test-only prototypes, not part of the plugin.
+#[cfg(test)]
+pub mod midi_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
