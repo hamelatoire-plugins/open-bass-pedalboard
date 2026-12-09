@@ -192,6 +192,17 @@ different sample rate from the session's, which adds a few samples. The plugin r
 the capture's own rate there's none ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). On a split board,
 the other path is delayed to match.
 
+## Updates and privacy
+
+The plugin makes **no network request** unless you turn on **Check for updates** in the header's **Updates** menu.
+It's off by default. When it's on, the plugin asks GitHub for the latest release at most once a day, with a
+five-second timeout, in the background, so it never slows the audio or the window. The request sends your IP address
+(which GitHub sees, as with any download) and the plugin's version in its User-Agent. Nothing else: no identifiers,
+no DAW or OS details, no telemetry. The project receives nothing. If a newer release is out, the menu shows it and
+links to the release page. The plugin never downloads or installs anything. Skip this version or Dismiss hides the
+notice. The only thing it stores is `update.json` in your per-user data folder, with the setting, the last check
+time and the version you skipped ([ADR 0051](docs/adr/0051-update-notice-for-new-versions.md)).
+
 ## Installing
 
 Each [release](https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest) has these files.
