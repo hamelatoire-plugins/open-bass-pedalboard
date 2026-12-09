@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Expression pedal mapping: one calibrated source, targeted per pedal
@@ -114,6 +114,19 @@ This ADR assumes the expression value reaches the plugin as a normal parameter, 
 4. Treat 14-bit input as the target path; state the 7-bit limit in the docs.
 5. Leave MIDI learn and any heel-and-toe capture to ADR 0059.
 6. Before shipping, listen to the wah on a real bass with a 7-bit control and with a 14-bit one.
+
+## What was built
+
+Built as recommended (option C), in `src/expression.rs`; the prototype (`src/expression_research.rs`) is deleted and its tests moved there.
+
+- **One source:** `ExpressionParams` (`expr_value`, `expr_target`, `expr_heel`, `expr_toe`, `expr_curve`, `expr_invert`). A learned MIDI CC (ADR 0059) replaces `expr_value`.
+- **Calibration:** `calibrate` (heel, toe, curve, clamped, degenerate pair gives 0) and `shape` (adds invert).
+- **Targets as data:** `expression::TARGETS` is a table of name, range, whether the control already glides, and a setter. Built: wah position (glides, so no source smoother), synth blend, octaver sub, reverb mix, delay feedback (capped at 0.8). The target index is saved as the parameter's value: add new targets at the end only. Pedals 22 to 25 are added by appending an entry.
+- **Smoothing:** one 10 ms one-pole at the source, per block, for targets that don't glide.
+
+Differences from the ADR: the envelope filter's sweep isn't a setting in the code (it has sensitivity), so it isn't a target yet. The per-target min and max are fixed in the table, not parameters. Delay time is not a target, as the ADR says.
+
+Not verified: the sound, on a real bass, with a 7-bit and a 14-bit controller.
 
 ## Caveats
 

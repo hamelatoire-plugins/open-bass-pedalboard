@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # MIDI control: footswitch CCs, MIDI Learn and program change, with a plugin-side table
@@ -80,6 +80,21 @@ Before any of this ships, measure in **release** on a real build: the routing co
 - The AU was not built here; its MIDI path is inferred from clap-wrapper's forwarding of CLAP events.
 - The 14-bit CC pairs and RPN are not handled (the source says so); none is planned for a footswitch.
 
+## What was built
+
+Built as recommended, in `src/midi.rs`, and the prototype (`src/midi_research.rs`) is deleted; its tests moved there.
+
+- **`MidiConfig::MidiCCs`** (`MIDI_INPUT`): CC, program change and pitch bend reach `process`.
+- **Footswitch CCs:** a `MidiTable` of 128 `AtomicU32`s maps each CC to a footswitch (`pedal number + 1`) or the expression (ADR 0060). `Router` toggles on the rising edge, and the toggle is xor'd with the pedal's own switch in the block's settings (`apply_toggles`), so a press always changes what you hear. Pedal numbers are saved, so the codes are stable. Targets come from `midi::footswitch_pedals()` and `footswitch()`, one match per pedal; the tuner has none.
+- **Persisted:** `#[persist = "midi-map"]` on `MidiMap`, a newtype whose `PersistentField::set` fills the table on load and `map` reads it on save. Unknown codes are dropped, so newer sessions still load.
+- **Program change:** the audio thread stores the preset index in `Shared::program_request`; the editor loads that user preset through `BoardPresets::load_index`. It needs the editor open, since the preset load goes through the GUI context.
+- **MIDI window** (header button): Learn and Clear per target, and the expression controls (ADR 0060).
+- **Real-time:** `process` only reads the table and the events. `routing_never_allocates` checks it.
+
+Not built: MIDI Learn for general knobs. The ADR's option 2 needs a per-parameter override the board reads each block; only the expression source is learnable here. Footswitch toggles are not shown on the pedal's footswitch in the editor yet (it shows the pedal's own switch).
+
+Measured in a debug build only (the test does not print a cost): release timing is still to measure, as the ADR asks.
+
 ## Prototype
 
-`src/midi_research.rs`, test-only, registered in `src/lib.rs` under `#[cfg(test)]`. It is not part of the plugin and adds no dependency: it uses `nice_plug::prelude::NoteEvent`, `nice_assert_no_alloc` and `serde_json`, which the plugin already has.
+Deleted. The prototype used `nice_plug::prelude::NoteEvent`, `nice_assert_no_alloc` and `serde_json`, which the plugin already has.
