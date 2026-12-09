@@ -38,6 +38,7 @@
     "reverb_low_cut": 0.7,
     "reverb_mix": 0.15,
     "reverb_on": 1.0,
+    "reverb_trails": 1.0,
     "reverb_tone": 0.5
   }
 }
