@@ -1,7 +1,7 @@
 //! The window: the seven pedals as stompboxes on a board, wired by a cable from the input
 //! jack to the output jack in signal order, each with a live display of what it does.
 
-use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind, SLOTS};
+use crate::chain::{moved, paths_of, toggled, with, Layout, Order, Pedal as Kind, CATEGORIES, SLOTS};
 use crate::dsp::Coeffs;
 use crate::layout::{resized, row_widths, MIN_PEDAL_WIDTH};
 use crate::pages;
@@ -1034,7 +1034,7 @@ fn reorder(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: 
 /// one already on the board trades places with it (ADR 0018).
 fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, slots: &[Rect; SLOTS]) {
     let order = &layout.order;
-    let picker = ui.scope_id().with("picker");
+    let picker = ui.scope_id().with("picker"); ui.data_mut(|d| d.insert_temp(picker, 3usize)); // DEMO-ONLY
     let Some(slot) = ui.data(|d| d.get_temp::<usize>(picker)).filter(|&s| s < SLOTS && on_page(&slots[s])) else {
         return;
     };
@@ -1044,8 +1044,18 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
         egui::Frame::popup(ui.style()).fill(Color32::from_rgb(30, 32, 38)).show(ui, |ui| {
             ui.set_min_width(190.0);
             ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).size(10.0).color(DIM));
-            // The tuner is built into the input (ADR 0026), so it's not a slot's effect.
-            for kind in Kind::ALL.iter().copied().filter(|&k| k != Kind::Tuner) {
+            // By category, in two columns so the list fits the minimum window; the tuner is built
+            // into the input (ADR 0026), so it's in none.
+            let half = CATEGORIES.len().div_ceil(2);
+            ui.horizontal_top(|ui| {
+            for column in CATEGORIES.chunks(half) {
+            ui.vertical(|ui| {
+            for (i, &(category, kinds)) in column.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(4.0);
+            }
+            ui.label(egui::RichText::new(category).size(9.0).color(DIM));
+            for &kind in kinds {
                 let place = order.iter().position(|&k| k == kind);
                 let current = place == Some(slot);
                 ui.horizontal(|ui| {
@@ -1069,6 +1079,10 @@ fn effect_picker(ui: &mut egui::Ui, p: &BassPedalboardParams, layout: &Layout, s
                     }
                 });
             }
+            }
+            });
+            }
+            });
         });
     });
     let clicked_outside = ui.input(|i| i.pointer.any_click())

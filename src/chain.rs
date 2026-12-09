@@ -88,6 +88,19 @@ impl Pedal {
     }
 }
 
+/// The effect picker's categories, in the order it shows them, each with its effects. Every
+/// effect but the built-in tuner is in exactly one (`every_effect_is_in_one_category`).
+pub const CATEGORIES: &[(&str, &[Pedal])] = &[
+    ("DYNAMICS", &[Pedal::Comp, Pedal::Multiband, Pedal::Gate]),
+    ("DRIVE AND PREAMP", &[Pedal::Drive, Pedal::Di, Pedal::Overdrive, Pedal::Fuzz, Pedal::Crush]),
+    ("AMP AND CAB", &[Pedal::Nam, Pedal::Cab]),
+    ("PITCH AND SYNTH", &[Pedal::Oct, Pedal::Pitch, Pedal::Synth]),
+    ("FILTER AND EQ", &[Pedal::Filter, Pedal::Wah, Pedal::Eq]),
+    ("MODULATION", &[Pedal::Chorus, Pedal::Phaser, Pedal::Flanger, Pedal::Tremolo]),
+    ("TIME", &[Pedal::Delay, Pedal::Reverb, Pedal::Freeze]),
+    ("PATHS", &[Pedal::Split, Pedal::Merge]),
+];
+
 /// Which effect is in each slot, first to last.
 pub type Order = [Pedal; SLOTS];
 
@@ -276,6 +289,15 @@ impl<'a> PersistentField<'a, Vec<u8>> for ChainOrder {
 mod tests {
     use super::*;
     use Pedal::*;
+
+    #[test]
+    fn every_effect_is_in_one_category() {
+        for &p in Pedal::ALL {
+            let n = CATEGORIES.iter().flat_map(|(_, ps)| ps.iter()).filter(|&&q| q == p).count();
+            let want = if p == Tuner { 0 } else { 1 };
+            assert_eq!(n, want, "{p:?} is in {n} categories");
+        }
+    }
 
     #[test]
     fn every_board_packs_and_unpacks() {
