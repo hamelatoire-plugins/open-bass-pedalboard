@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Open Bass Pedalboard: a free bass pedalboard plugin</title>
-  <meta name="description" content="A free, open-source bass pedalboard plugin: twenty bass-voiced effects, from compressor, NAM amp captures and cabinet IRs to tuner, synth, fuzz and reverb, any seven on a board you can reorder, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
+  <meta name="description" content="A free, open-source bass pedalboard plugin: a built-in tuner and nineteen bass-voiced effects, from compressor, NAM amp captures and a built-in bass cabinet to synth, fuzz and reverb, any seven on a board you can reorder, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
   <meta property="og:title" content="Open Bass Pedalboard">
-  <meta property="og:description" content="A free, open-source bass pedalboard plugin: twenty bass-voiced effects, from compressor, NAM amp captures and cabinet IRs to tuner, synth, fuzz and reverb, any seven on a board you can reorder, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
-  <meta property="og:image" content="screenshots/plugin.png">
+  <meta property="og:description" content="A free, open-source bass pedalboard plugin: a built-in tuner and nineteen bass-voiced effects, from compressor, NAM amp captures and a built-in bass cabinet to synth, fuzz and reverb, any seven on a board you can reorder, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
+  <meta property="og:image" content="screenshots/builtin-tuner.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -25,7 +25,7 @@
     <div class="wrap hero">
       <div>
         <h1>Open Bass Pedalboard</h1>
-        <p class="lede">A free bass pedalboard for your DAW: twenty effects, any seven on the board, each with a footswitch and a live screen, all built to keep your low end solid.</p>
+        <p class="lede">A free bass pedalboard for your DAW: a tuner first in line, then nineteen effects, any seven on the board, each with a footswitch and a live screen, all built to keep your low end solid.</p>
         <ul class="tags">
           <li>VST3</li>
           <li>CLAP</li>
@@ -41,9 +41,9 @@
         </div>
       </div>
       <figure class="shot">
-        <img src="screenshots/plugin.png" width="1674" height="1033"
-             alt="Open Bass Pedalboard with five pedals on: seven coloured stompboxes wired by a cable from input to output, each with knobs, a live display and a footswitch">
-        <figcaption>Tuner, gate, synth, fuzz, phaser, wah and reverb on one board</figcaption>
+        <img src="screenshots/builtin-tuner.png" width="1674" height="1033"
+             alt="The board with the tuner in the Input column, a compressor, octaver and amp drive on, an empty slot 4, and chorus, delay and graphic EQ on the second row, with a cable running from the input to the output in signal order">
+        <figcaption>The built-in tuner, then compressor, octaver, amp drive, chorus, delay and graphic EQ</figcaption>
       </figure>
     </div>
 
@@ -53,12 +53,12 @@
         <p class="sub">A board that leaves the low end alone.</p>
         <div class="grid">
           <div class="card">
-            <h3>Twenty effects, seven slots</h3>
-            <p>Compressor, octaver, amp drive, envelope filter, chorus, delay, graphic EQ, tuner, synth, fuzz, noise gate, phaser, flanger, tremolo, reverb, wah, freeze, a NAM amp and a cabinet IR: pick any seven, all voiced for bass. Drag them into any order, like moving stompboxes on a real board, and drag the borders between them to make room for the ones you tweak most.</p>
+            <h3>Nineteen effects, seven slots</h3>
+            <p>Compressor, noise gate, octaver, amp drive, fuzz, bitcrusher, envelope filter, synth, wah, freeze, chorus, phaser, flanger, tremolo, delay, reverb, graphic EQ, a NAM amp and a cabinet: pick any seven, all voiced for bass. Drag them into any order, like moving stompboxes on a real board, and drag the borders between them to make room for the ones you tweak most.</p>
           </div>
           <div class="card">
-            <h3>NAM amp and cabinet IR</h3>
-            <p>Load a Neural Amp Modeler capture of a bass amp and a speaker cabinet&rsquo;s impulse response, with a clean blend under the amp and a DI mix on the cab, like a real bass rig.</p>
+            <h3>NAM amp and a built-in cabinet</h3>
+            <p>Load a Neural Amp Modeler capture of a bass amp, with a crossover that keeps the lows below it clean like a DI beside the amp, and a readout of the capture&rsquo;s input level. The Cab pedal is a bass cabinet with no file needed (8x10, 4x10, 1x15 or 2x12, ported or sealed, four mic positions), or plays your own impulse response.</p>
           </div>
           <div class="card">
             <h3>Two paths</h3>
@@ -66,31 +66,31 @@
           </div>
           <div class="card">
             <h3>Presets and auto gain</h3>
-            <p>Save the whole board as a preset, effects, order and widths included. Auto gain keeps the board as loud as your bass going in, so switching a pedal on changes the tone, not the volume.</p>
+            <p>Save the whole board as a preset, effects, order and widths included. Auto gain keeps the board as loud as your bass going in, so switching a pedal on changes the tone, not the volume, and it catches up quickly when you switch one off.</p>
           </div>
           <div class="card">
             <h3>Octaver</h3>
-            <p>One octave up and one or two down beside your original note, each with its own level.</p>
+            <p>One octave up and one or two down beside your original note, each with its own level. The octaves down track the lowest note of a chord and stop when the note does.</p>
           </div>
           <div class="card">
-            <h3>Amp drive and fuzz</h3>
-            <p>An amp-style drive with presence and a bass, mid and treble tone stack (with switchable bass and mid frequencies), and a fuzz. Both keep clean lows under the grit.</p>
+            <h3>Drive, fuzz and bitcrusher</h3>
+            <p>An amp-style drive with a Tight control and a bass, mid and treble tone stack, a fuzz whose bias sags so a fading note sputters, and a bitcrusher. All three keep clean lows under the grit.</p>
           </div>
           <div class="card">
             <h3>Envelope filter</h3>
-            <p>Opens or closes with how hard you play, with Dry and FX levels, Decay, Q and Sens.</p>
+            <p>A band-pass that opens or closes with how hard you play, with a clean low under it so the note keeps its body, and Dry, FX, Decay, Q and Sens.</p>
           </div>
           <div class="card">
             <h3>Modulation that keeps the lows</h3>
-            <p>A chorus with a low filter, a phaser that only works above 120&nbsp;Hz, a flanger and a reverb with the lows kept out, and a tremolo. Delay repeats get darker.</p>
+            <p>A bucket-brigade chorus with a steep low filter, a JFET phaser above 120&nbsp;Hz, a flanger and a dense reverb with the lows kept out, and a tremolo that keeps the bass steady while the top pulses, synced to your tempo if you like. The delay has a low cut in its repeats, a BBD mode, ducking and tempo sync.</p>
           </div>
           <div class="card">
             <h3>Tuner and synth</h3>
-            <p>A tuner that reads down to a five-string&rsquo;s low B, and a synth that follows your note with eleven voices, from Saw and Square to Wobble, Glide and Ghost.</p>
+            <p>A tuner built in before every pedal that reads down to a five-string&rsquo;s low B, to 0.1 cent, true on stiff strings, with an A4 reference from 430 to 450&nbsp;Hz. And a synth that tracks your note without jumping octaves, with eleven voices from Saw and Square to Wobble, Glide and Ghost.</p>
           </div>
           <div class="card">
             <h3>Gate, wah and freeze</h3>
-            <p>A noise gate for the hum between notes, a wah voiced lower for bass, and a freeze that holds the note you just played.</p>
+            <p>A noise gate with hold, range and a mains-hum filter, a wah with a bass range that keeps the low E, and a freeze that loops the note you just played without a ripple, with an octave layer.</p>
           </div>
           <div class="card">
             <h3>Footswitches that don&rsquo;t click</h3>
@@ -98,7 +98,7 @@
           </div>
           <div class="card">
             <h3>Compressor and graphic EQ</h3>
-            <p>A compressor with input, attack, release, ratio and output, and a seven-band graphic EQ with sliders from 50&nbsp;Hz to 10&nbsp;kHz.</p>
+            <p>A compressor with an RMS detector, a two-stage release and a Blend for parallel compression, and a seven-band graphic EQ at bass centres from 40&nbsp;Hz to 10&nbsp;kHz.</p>
           </div>
           <div class="card">
             <h3>See what it does</h3>

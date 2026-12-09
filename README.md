@@ -37,8 +37,12 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 
 ### Dynamics
 
-- **Compressor:** Input, Attack, Release, Output and a ratio of 4:1, 8:1, 12:1 or 20:1. A ladder of lights
-  shows the gain reduction on its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md)).
+- **Compressor:** Input, Attack, Release, Blend, Output and a ratio of 4:1, 8:1, 12:1 or 20:1. It reads the level
+  over 20 ms (RMS), so a held low note doesn't make the gain ripple, and it releases in two stages: a fast 50 ms
+  stage for the attack of a note and a slower one at the Release knob, so it recovers quickly from a pluck and
+  gently from a long note. Blend mixes the uncompressed bass back in for parallel compression. A ladder of lights
+  shows the gain reduction you hear on its curve ([ADR 0011](docs/adr/0011-compressor-with-input-attack-release-and-ratio.md),
+  [ADR 0026](docs/adr/0026-compressor-detector-and-release-research.md)).
 - **Noise gate:** Threshold, Release, Range (how far a closed gate drops; all the way is silence), Hold (how long it stays open after a note falls away) and a Hum setting (Off, 50 Hz or 60 Hz) that filters mains hum out of the gate's detector only. Its detector looks back 25 ms and has 6 dB of hysteresis, so it doesn't chatter on a dying note
   ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
 
@@ -46,10 +50,13 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 
 - **Octaver:** Direct, +1 Oct, −1 Oct and −2 Oct. The octaver locks out double crossings, gates the octaves when the note stops and follows the lowest note of a chord
   ([ADR 0012](docs/adr/0012-octaver-with-up-and-two-down.md), [ADR 0030](docs/adr/0030-octaver-tracking-research.md)).
-- **Amp drive:** Level, Blend, Presence and Drive, and a Bass, Mid and Treble tone stack. The BASS switch
-  picks 80 or 40 Hz and the MID switch picks 500 Hz or 1 kHz ([ADR 0016](docs/adr/0016-amp-drive-with-a-tone-stack.md)).
-- **Fuzz:** Fuzz, Tone, Lows and Level. The Lows control keeps the bass clean under the fuzz
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+- **Amp drive:** Level, Blend, Presence, Drive and Tight, and a Bass, Mid and Treble tone stack. The BASS switch
+  picks 80 or 40 Hz and the MID switch picks 500 Hz or 1 kHz. Tight cuts the lows below 200 Hz going into the
+  clipper and puts them back after it, so low notes distort less and stay clear, as on a bass preamp
+  ([ADR 0016](docs/adr/0016-amp-drive-with-a-tone-stack.md), [ADR 0035](docs/adr/0035-amp-drive-realism-research.md)).
+- **Fuzz:** Fuzz, Tone, Lows, Bias and Level. The Lows control keeps the bass clean under the fuzz. Bias lets the
+  fuzz's bias sag as it plays, so the end of a fading note sputters like a transistor fuzz
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0036](docs/adr/0036-fuzz-bias-and-cascade-research.md)).
 - **Bitcrusher:** Bits, Rate, Lows, Mix, Level and an AA 4TH / AA 8TH anti-alias switch. Bit depth and sample rate, with
   the clean lows kept under the crush so the fundamental stays solid. The split is 4th order, and the 8th-order
   anti-alias cuts the alias harder, off by default ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md), [ADR 0048](docs/adr/0048-bitcrusher-for-bass.md)).
@@ -59,33 +66,45 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 
 ### Filter and pitch
 
-- **Envelope filter:** Dry, FX, Decay, Q and Sens, opening (UP) or closing (DOWN) with how hard you play
-  ([ADR 0015](docs/adr/0015-envelope-filter-with-dry-fx-and-decay.md)).
+- **Envelope filter:** Dry, FX, Decay, Q and Sens, opening (UP) or closing (DOWN) with how hard you play. It's a
+  band-pass with the bass below 120 Hz blended in clean, so the note keeps its body under the quack. Sens sets
+  the range of playing levels the sweep covers, so a normal pluck lands mid-sweep
+  ([ADR 0015](docs/adr/0015-envelope-filter-with-dry-fx-and-decay.md), [ADR 0031](docs/adr/0031-envelope-filter-research-classic-bass-character.md)).
 - **Synth:** Dry, Synth, Sens and Ctrl. It follows the note's pitch and plays one of eleven voices, from Saw
-  and Square to Wobble, Glide and Ghost. Its filter opens with how hard you play
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+  and Square to Wobble, Glide and Ghost. Its filter opens with how hard you play. Its pitch tracker checks
+  itself, so a weak low fundamental doesn't make it jump an octave up
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0034](docs/adr/0034-bass-synth-tracking-and-sound.md)).
 - **Wah:** Position, Q, Q Follow, Lows and Mix, with a Bass or Guitar range. Bass sweeps 180 Hz to 1.6 kHz and
   guitar 350 Hz to 2.2 kHz. Lows keeps the low E under the wah, and Q Follow thins the peak as the pedal goes toe
   down, as an inductor wah does. Position can be automated ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0037](docs/adr/0037-wah-inductor-model-and-bass-range.md)).
-- **Freeze:** Level, Dry and Swell. It holds the last quarter-second you played and loops it, swelling in over Swell
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+- **Freeze:** Level, Dry, Swell and Octave. It finds the note you just played and loops a whole number of its
+  cycles, about a quarter-second, so even a low B holds steady with no ripple or click, swelling in over Swell.
+  Octave adds the same loop an octave down or up (the UP/DOWN switch)
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0045](docs/adr/0045-freeze-period-locked-loop-and-octave.md)).
 
 ### Modulation
 
-- **Chorus:** E.Level, Low Filter, Rate and Depth. Low Filter sets how much low end goes into the chorus, so the
-  bass stays tight. The wet signal has a bucket-brigade roll-off ([ADR 0017](docs/adr/0017-chorus-low-filter.md),
+- **Chorus:** E.Level, Low Filter, Rate and Depth. Low Filter sets how much low end goes into the chorus, with a
+  steep 4th-order cut, so the bass stays tight. The chorus runs through a bucket-brigade delay, like an analogue
+  chorus, centred at 12 ms on the left and 16 ms on the right ([ADR 0017](docs/adr/0017-chorus-low-filter.md), [ADR 0041](docs/adr/0041-bass-chorus-bucket-brigade-and-low-end.md),
   [ADR 0025](docs/adr/0025-analogue-realism-audit.md)).
-- **Phaser:** Rate, Depth, Res and Mix, through a mild JFET stage. Everything under 120 Hz passes untouched
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
-- **Flanger:** Rate, Depth, Regen and Mix. The flanged copy is high-passed at 150 Hz, so the lows stay out of it
-  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
-- **Tremolo:** Rate, Depth and a sine or square shape ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+- **Phaser:** Rate, Depth, Res and Mix, through four mild JFET stages, like an analogue phaser. Everything under
+  120 Hz passes untouched ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0033](docs/adr/0033-analogue-phaser-character-for-bass.md)).
+- **Flanger:** Rate, Depth, Regen and Mix. The flanged copy is high-passed at 150 Hz, so the lows stay out of it,
+  and its feedback is filtered and softly saturated, as in an analogue flanger. Three switches: LIN/LOG for the
+  sweep, THRU 0 for through-zero flanging and REGEN +/- for inverted feedback
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0038](docs/adr/0038-flanger-analogue-character.md)).
+- **Tremolo:** Rate (0.25 to 16 Hz), Depth, a Sine, Square or Optical shape, and Lows: Steady (the default) keeps the
+  bass below 250 Hz steady while the top pulses, Pulse pulses the whole bass, and Opposite pulses the lows against
+  the highs, like a harmonic tremolo. Stereo pans the pulse left and right, and Sync follows the host's tempo, from
+  a whole note to a sixteenth ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0044](docs/adr/0044-tremolo-optical-split-and-sync-for-bass.md)).
 
 ### Time
 
 - **Delay:** Time (up to 2 s), Repeats, Mix and a Low Cut in the loop, 40 Hz by default, so the repeats don't mud the bass. Each repeat is darker, and the tape wow, flutter and saturation round off the echoes ([ADR 0025](docs/adr/0025-analogue-realism-audit.md)). Its second knob row (click the echoes) has Wobble, a slow Modulation and Duck, and the footer has a BBD mode, Duck and Sync to the host's tempo in note lengths up to a half note ([ADR 0042](docs/adr/0042-delay-realism-for-bass.md)).
-- **Reverb:** Decay, Tone, Low Cut, Mix and Duck, on the Dense network (ADR 0032). The Low Cut on its input, about 190 Hz by default, keeps the reverb
-  from muddying the bass ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md)).
+- **Reverb:** Decay (0.5 to 8 s), Tone, Low Cut, Mix and Duck, on a dense eight-line network. The Low Cut on its input,
+  about 190 Hz by default, keeps the reverb from muddying the bass, and Duck dips the reverb while you play
+  ([ADR 0018](docs/adr/0018-seventeen-effects-in-seven-slots.md), [ADR 0032](docs/adr/0032-a-denser-reverb-for-bass.md)).
 
 ### Utility
 
@@ -97,8 +116,11 @@ The amp drive and fuzz clippers use anti-aliasing with no added latency
 - **NAM Amp** plays a Neural Amp Modeler capture (.nam) of a bass amp or preamp. Input, Output and **XOVER**
   (the bass below it skips the capture, like a DI beside the amp; ADR 0047). NORM brings every capture to the same loudness;
   RAW plays it as captured ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
-- **Cab IR** plays a speaker cabinet from an impulse response (.wav). Mix blends the cabinet with the direct bass,
-  and Low Cut, High Cut and Level shape it ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
+- **Cab IR** plays a bass cabinet. With no file loaded it plays the built-in cabinet: choose 8x10, 4x10, 1x15 or
+  2x12, ported or sealed, and a mic on- or off-axis, near or far, with the selectors under the pedal. The default
+  is a ported 4x10 with the mic on-axis and near ([ADR 0040](docs/adr/0040-built-in-bass-cabinet-simulator.md)). Load
+  an impulse response (.wav) to play your own cabinet instead. Mix blends the cabinet with the direct bass, and
+  Low Cut, High Cut and Level shape it ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)).
 
 Click **LOAD** to choose a file, or the arrows to step through the folder. Files are saved with the session.
 
@@ -125,7 +147,8 @@ path A or B. The **A/B** switch on each one moves it to the other path.
 - **Split:** **X-OVER** sends the lows (below the crossover, 50 to 400 Hz, 120 Hz by default) to path A and
   the highs to path B, so the lows stay clean while effects work on the highs. **BOTH** sends the whole bass
   down each path at half level.
-- **Merge:** Level and Pan for each path, and a **NORM/FLIP** switch that inverts path B's phase.
+- **Merge:** Level and Pan for each path, and a **NORM/FLIP** switch that inverts path B's phase. With the Split on X-OVER,
+  FLIP cuts a deep notch at the crossover, since the two bands then cancel there ([ADR 0046](docs/adr/0046-split-and-merge-crossover-and-phase-for-bass.md)).
 
 With a Split, the board shows one page at a time: MAIN, PATH A or PATH B. An overview strip of the whole chain
 sits on top. Click a tile to go to its page, or its light to turn that effect on or off
@@ -156,7 +179,8 @@ so they stay where they are when one loads. Loading fades the board, so it doesn
 
 **AUTO**, under the Output level, keeps the board as loud as the bass going into it, so switching a drive, the NAM
 amp or a fuzz on changes the tone, not the volume ([ADR 0022](docs/adr/0022-auto-gain.md)). It cuts quickly and
-boosts slowly (3 dB a second at most). It holds while you're not playing, and it never boosts a tuner mute or a
+boosts more slowly (6 dB a second at most), so it catches up within a few seconds when a pedal goes off
+([ADR 0050](docs/adr/0050-auto-gain-measure-and-speed-for-bass.md)). It holds while you're not playing, and it never boosts a tuner mute or a
 tail. The switch shows the gain it's applying. Output still sets the final level.
 
 <img src="docs/screenshots/auto-gain.png" alt="The board with the AUTO switch under the Output level lit green and showing -7.8 dB, the gain it's applying">
