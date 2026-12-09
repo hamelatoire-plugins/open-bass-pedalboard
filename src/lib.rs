@@ -30,6 +30,9 @@ pub mod crusher;
 pub mod filter;
 pub mod quantize;
 pub mod cabinet;
+// CPU benchmarks for ADR 0058: test-only, never in the plugin.
+#[cfg(test)]
+mod cpu_research;
 
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
