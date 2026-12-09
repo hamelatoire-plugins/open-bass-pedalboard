@@ -295,8 +295,11 @@ The builds aren't signed, so macOS blocks them at first. Clear the quarantine fl
 
 The Audio Unit is the CLAP wrapped with [clap-wrapper](https://github.com/free-audio/clap-wrapper), for
 Logic, GarageBand and other hosts that only load Audio Units ([ADR 0008](docs/adr/0008-audio-unit-through-clap-wrapper.md)).
-`OpenBassPedalboard AUv3.app` carries the same plugin as an AUv3 extension: copy it to `/Applications` and open it
-once so macOS registers the extension ([ADR 0073](docs/adr/0073-auv3-through-clap-wrapper.md)).
+`OpenBassPedalboard AUv3.app` carries the same plugin as an AUv3 extension, for macOS 12 and later. The installer's
+Audio Unit v3 choice puts it in `/Applications` (or copy it there): open it once so macOS registers the extension
+([ADR 0073](docs/adr/0073-auv3-through-clap-wrapper.md)). The AUv3 runs in a sandbox, so it can't reopen a NAM capture
+or IR a session saved after a restart: load the file again from the pedal. Its user presets are kept apart from the
+other formats'.
 
 ### Linux
 
