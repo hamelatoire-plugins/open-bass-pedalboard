@@ -42,6 +42,9 @@ pub mod cabinet;
 // Test-only research prototype for the multiband compressor (ADR 0056); not built into the plugin.
 #[cfg(test)]
 mod multiband_research;
+// Test-only research prototype for the A/B comparison (ADR 0066); not built into the plugin.
+#[cfg(test)]
+mod ab_research;
 // Test-only prototypes for ADR 0068 (accessibility). Not shipped.
 #[cfg(test)]
 mod accessibility_research;
