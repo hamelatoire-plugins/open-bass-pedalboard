@@ -9,6 +9,8 @@ use crate::loading::Engines;
 use std::sync::Arc;
 pub use crate::effects::*;
 use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Trail};
+pub use crate::pitch_shift::PitchSettings;
+use crate::pitch_shift::PitchShifter;
 use std::f32::consts::TAU;
 
 pub const MAX_CHANNELS: usize = 2;
@@ -151,6 +153,7 @@ pub struct Settings {
     pub wah: WahSettings,
     pub freeze: FreezeSettings,
     pub bitcrusher: BitcrusherSettings,
+    pub pitch: PitchSettings,
     pub di: DiSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
@@ -207,6 +210,7 @@ impl Default for Settings {
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
+            pitch: PitchSettings::default(),
             di: DiSettings { on: false, blend: 0.0, drive: 0.5, valve: false, low_cut_hz: 120.0, grunt_db: 0.0, mid_db: 0.0, mid_high: false, attack_db: 0.0, presence_db: 0.0, level_db: 0.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
@@ -1415,6 +1419,7 @@ pub struct Board {
     wah: Wah,
     freeze: Freeze,
     bitcrusher: Bitcrusher,
+    pitch: PitchShifter,
     di: DiPreamp,
     splitter: Splitter,
     merger: Merger,
@@ -1470,13 +1475,14 @@ impl Board {
             wah: Wah::new(sample_rate),
             freeze: Freeze::new(sample_rate),
             bitcrusher: Bitcrusher::new(sample_rate),
+            pitch: PitchShifter::new(sample_rate),
             di: DiPreamp::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
             nam: NamPedal::new(sample_rate),
             cab: CabPedal::new(sample_rate),
             engines,
-            compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
+            compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY.max(2 * (sample_rate / 25.0).ceil() as usize) + 4)),
             auto: AutoGain::new(sample_rate),
             active: setup,
             next: setup,
@@ -1506,6 +1512,7 @@ impl Board {
         self.wah.reset();
         self.freeze.reset();
         self.bitcrusher.reset();
+        self.pitch.reset();
         self.di.reset();
         self.splitter.reset();
         self.nam.reset();
@@ -1520,13 +1527,35 @@ impl Board {
         &self.engines
     }
 
-    /// The delay the board adds: the NAM pedal's, when it's on the board and its model has to
-    /// be resampled; otherwise none (ADR 0003, ADR 0021).
+    /// The delay the board adds (ADR 0003, ADR 0021, ADR 0057): each latency-bearing pedal on the
+    /// board adds its own, in series. On a split board the two paths add up separately and the
+    /// longer one sets the delay between the Split and the Merge; the other path is delayed to match.
     pub fn latency(&self) -> usize {
-        if self.active.layout.order.contains(&Pedal::Nam) {
-            self.nam.latency()
-        } else {
-            0
+        let layout = &self.active.layout;
+        if !self.active.split {
+            return layout.order.iter().map(|&p| self.stage_latency(p)).sum();
+        }
+        let (mut pre, mut post, mut paths) = (0, 0, [0usize; 2]);
+        let mut stage = 0;
+        for (slot, &pedal) in layout.order.iter().enumerate() {
+            match (pedal, stage) {
+                (Pedal::Split, 0) => stage = 1,
+                (Pedal::Merge, 1) => stage = 2,
+                (_, 0) => pre += self.stage_latency(pedal),
+                (_, 1) => paths[layout.path_b[slot] as usize] += self.stage_latency(pedal),
+                _ => post += self.stage_latency(pedal),
+            }
+        }
+        pre + paths[0].max(paths[1]) + post
+    }
+
+    /// The delay one pedal adds to the signal: the NAM pedal's resampler, and the pitch
+    /// shifter's period while it's on. Zero for the rest.
+    fn stage_latency(&self, pedal: Pedal) -> usize {
+        match pedal {
+            Pedal::Nam => self.nam.latency(),
+            Pedal::Pitch if !self.pitch.off() => self.pitch.latency(),
+            _ => 0,
         }
     }
 
@@ -1583,6 +1612,7 @@ impl Board {
             Pedal::Reverb => self.reverb.reset(),
             Pedal::Wah => self.wah.reset(),
             Pedal::Crush => self.bitcrusher.reset(),
+            Pedal::Pitch => self.pitch.reset(),
             Pedal::Di => self.di.reset(),
             Pedal::Nam => self.nam.reset(),
             Pedal::Cab => self.cab.reset(),
@@ -1612,6 +1642,7 @@ impl Board {
         self.wah.set(&s.wah);
         self.freeze.set(&s.freeze);
         self.bitcrusher.set(&s.bitcrusher);
+        self.pitch.set(&s.pitch);
         self.di.set(&s.di);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
@@ -1665,6 +1696,9 @@ impl Board {
             Pedal::Wah => self.wah.fade.off(),
             Pedal::Freeze => self.freeze.fade.off(),
             Pedal::Crush => self.bitcrusher.fade.off(),
+            // While on, it's a delay of one period whatever the note, so it's never skipped
+            // with the latency reported (ADR 0057): see `latency`.
+            Pedal::Pitch => self.pitch.off(),
             Pedal::Di => self.di.fade.off(),
             Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
             Pedal::Cab => self.cab.fade.off(),
@@ -1712,6 +1746,7 @@ impl Board {
             Pedal::Wah => self.wah.process(frame, n),
             Pedal::Freeze => self.freeze.process(frame, n),
             Pedal::Crush => self.bitcrusher.process(frame, n),
+            Pedal::Pitch => self.pitch.process(frame, n),
             Pedal::Di => self.di.process(frame, n),
             // These run a chunk at a time, in `run_chunk`.
             Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
@@ -1749,8 +1784,8 @@ impl Board {
         let mut stage = Stage::Main;
         let mut a = [[0.0f32; MAX_CHANNELS]; CHUNK];
         let mut b = [[0.0f32; MAX_CHANNELS]; CHUNK];
-        // Which path the NAM pedal's latency is on: +1 for A, -1 for B.
-        let mut nam_path = 0i32;
+        // The latency each path has picked up so far, for A and B.
+        let mut lat = [0usize; 2];
         for (slot, &pedal) in layout.order.iter().enumerate() {
             match (pedal, &stage) {
                 (Pedal::Split, Stage::Main) => {
@@ -1760,45 +1795,40 @@ impl Board {
                     stage = Stage::Paths;
                 }
                 (Pedal::Merge, Stage::Paths) => {
-                    self.join(&mut a[..len], &mut b[..len], nam_path, frames, n);
+                    self.join(&mut a[..len], &mut b[..len], lat, frames, n);
                     stage = Stage::Joined;
                 }
                 (_, Stage::Paths) if layout.path_b[slot] => {
-                    if pedal == Pedal::Nam {
-                        nam_path = -1;
-                    }
+                    lat[1] += self.stage_latency(pedal);
                     self.run_chunk(pedal, &mut b[..len], n);
                 }
                 (_, Stage::Paths) => {
-                    if pedal == Pedal::Nam {
-                        nam_path = 1;
-                    }
+                    lat[0] += self.stage_latency(pedal);
                     self.run_chunk(pedal, &mut a[..len], n);
                 }
                 _ => self.run_chunk(pedal, frames, n),
             }
         }
         if stage == Stage::Paths {
-            self.join(&mut a[..len], &mut b[..len], nam_path, frames, n);
+            self.join(&mut a[..len], &mut b[..len], lat, frames, n);
         }
     }
 
-    /// Lines the two paths up, then merges them into `frames`.
-    fn join(&mut self, a: &mut [Frame], b: &mut [Frame], nam_path: i32, frames: &mut [Frame], n: usize) {
-        let latency = self.nam.latency();
-        // The path without the NAM pedal waits for the one with it.
-        let other = match nam_path {
-            1 => Some(&mut *b),
-            -1 => Some(&mut *a),
-            _ => None,
+    /// Lines the two paths up, then merges them into `frames`. The path with less latency waits
+    /// for the other (ADR 0021, ADR 0057).
+    fn join(&mut self, a: &mut [Frame], b: &mut [Frame], lat: [usize; 2], frames: &mut [Frame], n: usize) {
+        let (other, lag) = match lat[0].cmp(&lat[1]) {
+            std::cmp::Ordering::Greater => (Some(&mut *b), lat[0] - lat[1]),
+            std::cmp::Ordering::Less => (Some(&mut *a), lat[1] - lat[0]),
+            std::cmp::Ordering::Equal => (None, 0),
         };
         if let Some(other) = other {
             for frame in other.iter_mut() {
                 for (x, line) in frame[..n].iter_mut().zip(&mut self.compensate) {
                     line.push(*x);
-                    if latency > 0 {
+                    if lag > 0 {
                         // `read(1)` is the sample just pushed.
-                        *x = line.read((latency + 1) as f32);
+                        *x = line.read((lag + 1) as f32);
                     }
                 }
             }

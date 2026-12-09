@@ -40,6 +40,7 @@ fn enable(s: &mut Settings, p: Pedal) {
         Pedal::Wah => s.wah.on = true,
         Pedal::Freeze => s.freeze.on = true,
         Pedal::Crush => s.bitcrusher.on = true,
+        Pedal::Pitch => s.pitch.on = true,
         Pedal::Di => s.di.on = true,
         Pedal::Cab => s.cab.on = true,
         Pedal::Nam => s.nam.on = true,

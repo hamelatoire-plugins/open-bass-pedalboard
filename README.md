@@ -64,6 +64,9 @@ Each effect is voiced for bass. The notes below say how it keeps the low end, an
 - **Bitcrusher:** Bits, Rate, Lows, Mix, Level and an AA 4TH / AA 8TH anti-alias switch. Bit depth and sample rate, with
   the clean lows kept under the crush so the fundamental stays solid. The split is 4th order, and the 8th-order
   anti-alias cuts the alias harder, off by default ([ADR 0025](docs/adr/0025-bitcrusher-from-open-bitcrusher.md), [ADR 0048](docs/adr/0048-bitcrusher-for-bass.md)).
+- **Pitch shifter:** Shift in semitones from −12 to +12, Mix and Level. +12 is an octave up, +7 a fifth and −2 drop
+  tuning. It follows the note with a tracker-guided PSOLA, which keeps the timing and the partials of a bass note
+  together. It reports a latency of two periods of the lowest note, 40 ms at 25 Hz ([ADR 0057](docs/adr/0057-pitch-shifter-and-harmonizer.md)).
 - **DI preamp:** Drive, Blend, Grunt, Mid, Attack, Presence and Level, with a Valve / Tight voicing switch, a 500 / 800 Hz
   Mid switch and a low cut before the clipper (off, 90, 120 or 160 Hz). Valve is an asymmetric clipper with even harmonics;
   Tight is symmetric. The Blend control mixes the clean bass back in, and at full Blend the bass passes untouched
@@ -219,10 +222,11 @@ tail. The switch shows the gain it's applying. Output still sets the final level
 
 ## Latency
 
-Nothing on the board adds latency except the NAM Amp. Its capture is resampled when it was trained at a
-different sample rate from the session's, which adds a few samples. The plugin reports that to the host. At
-the capture's own rate there's none ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). On a split board,
-the other path is delayed to match.
+Only two pedals add latency. The NAM Amp adds a few samples when its capture was trained at a different sample rate
+from the session's, and none at the capture's own rate ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). The
+Pitch shifter adds two periods of the lowest note, 40 ms at 25 Hz, while it's on the board and not off
+([ADR 0057](docs/adr/0057-pitch-shifter-and-harmonizer.md)). The plugin reports the total to the host. On a split
+board, the other path is delayed to match.
 
 ## Updates and privacy
 

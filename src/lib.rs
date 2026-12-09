@@ -19,9 +19,8 @@ pub mod resample;
 pub mod chain;
 pub mod effects;
 pub mod pitch;
-// Test-only pitch shifter research (ADR 0057); not part of the plugin.
-#[cfg(test)]
-pub mod pitch_shift_research;
+// The pitch shifter (ADR 0057): tracker-guided TD-PSOLA, beside the tuner's `pitch.rs`.
+pub mod pitch_shift;
 // The tuner's stretch fit (ADR 0049): beside `pitch.rs` and `analyzer.rs`, which stay unchanged.
 pub mod stretch_fit;
 pub mod layout;
@@ -85,7 +84,7 @@ mod gain_staging_research;
 use pedals::{
     Board, CabSettings, ChorusSettings, CompSettings, DelaySettings, DriveSettings, EqSettings, FilterSettings, FlangerSettings, NamSettings,
     BitcrusherSettings, DiSettings, FreezeSettings, FuzzSettings, GateMains, GateSettings, GATE_SILENCE_DB, MergeSettings, OctSettings, PhaserSettings, ReverbSettings, Settings,
-    SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
+    PitchSettings, SplitSettings, SynthSettings, TremoloLows, TremoloSettings, TremoloShape, TremoloStereo, TremoloSync, TunerSettings, WahSettings,
     COMP_RATIOS, EQ_BANDS, EQ_RANGE_DB, MAX_CHANNELS, MAX_DELAY_MS, NAM_MAX_HZ, NAM_MIN_HZ, SPLIT_MAX_HZ, SPLIT_MIN_HZ, TREMOLO_RATE_HZ,
 };
 
@@ -1035,6 +1034,18 @@ pub struct ExpressionParams {
 }
 
 #[derive(Params)]
+pub struct PitchParams {
+    #[id = "on"]
+    pub on: BoolParam,
+    #[id = "semitones"]
+    pub semitones: FloatParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
+#[derive(Params)]
 pub struct BassPedalboardParams {
     /// The order of the pedals, saved with the session but not a parameter (ADR 0013).
     #[persist = "order"]
@@ -1102,6 +1113,8 @@ pub struct BassPedalboardParams {
     pub freeze: FreezeParams,
     #[nested(id_prefix = "crush", group = "Bitcrusher")]
     pub bitcrusher: BitcrusherParams,
+    #[nested(id_prefix = "pitch", group = "Pitch shifter")]
+    pub pitch: PitchParams,
     #[nested(id_prefix = "di", group = "DI Preamp")]
     pub di: DiParams,
     #[nested(id_prefix = "split", group = "Split")]
@@ -1456,6 +1469,19 @@ impl Default for BassPedalboardParams {
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
                 alias: BoolParam::new("Bitcrusher alias filter", d.bitcrusher.alias),
             },
+            pitch: PitchParams {
+                on: BoolParam::new("Pitch shifter", d.pitch.on),
+                semitones: FloatParam::new(
+                    "Pitch shifter semitones",
+                    d.pitch.semitones,
+                    FloatRange::Linear { min: -12.0, max: 12.0 },
+                )
+                .with_smoother(SmoothingStyle::Linear(30.0))
+                .with_unit(" st")
+                .with_value_to_string(Arc::new(|v| format!("{v:+.1}"))),
+                mix: percent("Pitch shifter mix", d.pitch.mix),
+                level: db_param("Pitch shifter level", d.pitch.level_db, -24.0, 12.0),
+            },
             di: DiParams {
                 on: BoolParam::new("DI preamp", d.di.on),
                 blend: percent("DI clean blend", d.di.blend),
@@ -1545,6 +1571,7 @@ impl BassPedalboardParams {
             P::Wah => &self.wah.on,
             P::Freeze => &self.freeze.on,
             P::Crush => &self.bitcrusher.on,
+            P::Pitch => &self.pitch.on,
             P::Di => &self.di.on,
             P::Split => &self.split.on,
             P::Merge => &self.merge.on,
@@ -1719,6 +1746,12 @@ impl BassPedalboardParams {
                 swell_ms: self.freeze.swell.value(),
                 octave: self.freeze.octave.value(),
                 octave_up: self.freeze.octave_up.value(),
+            },
+            pitch: PitchSettings {
+                on: self.pitch.on.value(),
+                semitones: self.pitch.semitones.value(),
+                mix: self.pitch.mix.value(),
+                level_db: self.pitch.level.value(),
             },
             di: DiSettings {
                 on: self.di.on.value(),
@@ -2152,6 +2185,39 @@ mod tests {
         loaded.deserialize_fields(&saved);
         assert_eq!(loaded.nam_path.lock().unwrap().as_str(), "C:/captures/B-100.nam");
         assert_eq!(loaded.ir_path.lock().unwrap().as_str(), "C:/irs/8x10.wav");
+    }
+
+    #[test]
+    fn the_pitch_shifter_adds_its_latency_on_a_split_and_never_allocates() {
+        use chain::Pedal as P;
+        let mut s = Settings::default();
+        s.pitch.on = true;
+        s.split.on = true;
+        s.merge.on = true;
+        let mut board = Board::new(48_000.0);
+        board.set_block(&s);
+        // On path B, so path A has to wait for it to join again.
+        let layout: chain::Layout = [P::Split, P::Pitch, P::Drive, P::Merge, P::Eq, P::Delay, P::Comp].into();
+        board.set_order(&chain::toggled(&layout, 1));
+        let latency = pitch_shift::PitchShifter::new(48_000.0).latency();
+        // A change waits for the output to fade out, so the board runs first.
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            for i in 0..4_800 {
+                let mut x = [(i as f32 * 0.05).sin(), (i as f32 * 0.05).sin()];
+                board.process(&mut x);
+                assert!(x.iter().all(|v| v.is_finite()));
+            }
+        });
+        assert_eq!(board.latency(), latency);
+
+        // On a straight chain the same delay is reported once.
+        let straight: chain::Layout = [P::Pitch, P::Drive, P::Eq, P::Delay, P::Comp, P::Oct, P::Filter].into();
+        board.set_order(&straight);
+        for _ in 0..4_800 {
+            let mut x = [0.1, 0.1];
+            board.process(&mut x);
+        }
+        assert_eq!(board.latency(), latency);
     }
 
     #[test]
