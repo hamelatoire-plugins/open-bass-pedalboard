@@ -406,6 +406,8 @@ jobs:
 
       # The installers (.exe and .pkg) are attached as is. Every other download is zipped.
       - name: Gather the downloads
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir release
           for dir in artifacts/*/; do
@@ -416,6 +418,9 @@ jobs:
               (cd "$dir" && zip -qr "../../release/$name.zip" .)
             fi
           done
+          # The update check (ADR 0051) reads this file from releases/latest/download/latest.json.
+          printf '{"version":"%s","tag":"v%s","url":"https://github.com/%s/releases/tag/v%s","published":"%s"}\n' \
+            "$VERSION" "$VERSION" "$GITHUB_REPOSITORY" "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > release/latest.json
           ls release
 
       - name: Publish the release

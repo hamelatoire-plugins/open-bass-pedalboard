@@ -1,16 +1,25 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Telling the user a newer version is out: an opt-in check, a release asset, and a link
 
-Open Bass Pedalboard ships through GitHub releases (`v*` tags, ADR 0006), and nothing tells a user that a newer version exists. This research asks how the plugin could say so: where the latest version should come from, when and how the plugin checks, what the request reveals and what the user agrees to, what the header shows, and which HTTP crate and version comparison the code would use. Its answer: **an opt-in, once-a-day check of a small `latest.json` attached to each release, fetched by `ureq` on a background thread, shown as a header link that opens the release page.** Nothing in the plugin is changed by this ADR. The only code is a test-only prototype in `src/update_check_research.rs` (`#[cfg(test)]`), which parses a release JSON, compares versions and applies the throttle and skip rules, with no network calls. The same design should serve the whole `open-*` family, since they share the release workflow pattern.
+Open Bass Pedalboard ships through GitHub releases (`v*` tags, ADR 0006), and nothing tells a user that a newer version exists. This research asks how the plugin could say so: where the latest version should come from, when and how the plugin checks, what the request reveals and what the user agrees to, what the header shows, and which HTTP crate and version comparison the code would use. Its answer: **an opt-in, once-a-day check of a small `latest.json` attached to each release, fetched by `ureq` on a background thread, shown as a header link that opens the release page.** Nothing in the plugin is changed by this ADR. The prototype in `src/update_check_research.rs` (test-only) was built into `src/update_check.rs` and removed; see "What was built". The same design should serve the whole `open-*` family, since they share the release workflow pattern.
 
 ## Method
 
 - Read the release pipeline: `.github/workflows/build.yml` (the `version` job stamps the version from the newest `v*` tag, and `gh release create "$VERSION" release/*` publishes the assets), `.github/workflows/pages.yml` (deploys `site/` only on pushes to `main` that touch `site/`, `docs/screenshots/` or the workflow), and `site/download.js`, which already calls `api.github.com/repos/.../releases/latest` from the browser.
 - Checked GitHub's rate-limit documentation and the crate metadata on crates.io (`ureq` 3.6.0, `minreq` 3.0.0), with `cargo` built for the prototype's tests.
 - Searched for how other open-source plugins notify users. The results were thin; see "What was not verified" at the end.
+
+## What was built
+
+- **`src/update_check.rs`** (shipped, not test-only): the version parser and comparison, the `latest.json` and REST answer readers (both refuse a URL outside `https://github.com/hamelatoire-plugins/open-bass-pedalboard/`), the daily throttle, the skip rule, and `update.json` in the per-user data folder (`dirs::data_dir()/open-bass-pedalboard`). `run_check` takes the fetch as an argument, so its tests make no request.
+- **The fetch** uses `ureq` 3 (MIT OR Apache-2.0, GPL-compatible) with its default rustls features, a 5-second global timeout, the User-Agent `OpenBassPedalboard/<version>`, and a 64 KiB body limit. It reads `releases/latest/download/latest.json` and falls back to the `api.github.com` releases endpoint only on a 404. Every error is silent.
+- **When it runs:** only if the setting is on, on a background thread started when the editor window opens, never in `initialize()` and never on the audio thread. The result goes to a shared slot the UI reads with `try_lock`.
+- **The UI:** an **Updates** menu in the header, after the preset menu. It shows **New version** when a newer, unskipped release exists, with **Open release page** (on the URL the file gave), **Skip this version** and **Dismiss** (this window only), and the **Check for updates** setting with a note of what is sent. Off by default.
+- **The release:** `.github/workflows/build.yml` writes `release/latest.json` from the release version, so the release step attaches it.
+- **Not done:** measuring the binary-size cost of `ureq` (the ADR asked for it), and confirming the `releases/latest/download/latest.json` redirect against a real release. Both need a real release to check.
 
 ## Where the version comes from
 
