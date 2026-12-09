@@ -52,6 +52,8 @@ mod multiband_research;
 #[cfg(test)]
 mod headphone_research;
 #[cfg(test)]
+mod listening_research;
+#[cfg(test)]
 mod ab_research;
 // Host compatibility research (ADR 0069): test-only, not part of the plugin.
 #[cfg(test)]
