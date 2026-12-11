@@ -258,8 +258,9 @@ These are not presets' business: presets leave them out, like Input and Output.
 
 Only two pedals add latency. The NAM Amp adds a few samples when its capture was trained at a different sample rate
 from the session's, and none at the capture's own rate ([ADR 0021](docs/adr/0021-nam-amp-and-cab-ir-pedals.md)). The
-Pitch shifter adds two periods of the lowest note, 40 ms at 25 Hz, while it's on the board and not off
-([ADR 0057](docs/adr/0057-pitch-shifter-and-harmonizer.md)). The plugin reports the total to the host. On a split
+Pitch shifter adds two periods of the lowest note, 40 ms at 25 Hz, whenever it's on the board, even switched off,
+so the latency never jumps when you stamp on it ([ADR 0057](docs/adr/0057-pitch-shifter-and-harmonizer.md),
+[ADR 0078](docs/adr/0078-hold-the-latency-until-nice-plug-reports-it-in-activate.md)). Take it off the board to get it back. The plugin reports the total to the host. On a split
 board, the other path is delayed to match.
 
 ## Updates and privacy

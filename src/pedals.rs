@@ -6,7 +6,7 @@ pub use crate::multiband::MultibandSettings;
 use crate::multiband::Multiband;
 pub use crate::amp::*;
 use crate::analogue::{ln_cosh, tape_saturate, BucketBrigade, TapeWobble, BBD_TONE_HZ};
-use crate::oversampling::{Aligned, Oversampler, OVERSAMPLE_LATENCY};
+use crate::oversampling::{Aligned, Oversampler};
 use crate::auto_gain::AutoGain;
 use crate::output_tools::{OutputToolSettings, OutputTools};
 use crate::loading::Engines;
@@ -1599,10 +1599,12 @@ impl Board {
     fn pedal_latency(&self, pedal: Pedal) -> usize {
         match pedal {
             Pedal::Nam => self.nam.latency(),
-            Pedal::Drive if !self.drive.fade.off() => OVERSAMPLE_LATENCY,
-            Pedal::Fuzz if !self.fuzz.fade.off() => OVERSAMPLE_LATENCY,
-            // The pitch shifter: a period of the lowest note while it's on (ADR 0057).
-            Pedal::Pitch if !self.pitch.off() => self.pitch.latency(),
+            // The drive's and fuzz's oversamplers delay their wet path by 3 samples (0.06 ms),
+            // lined up with their own dry path; that's not reported, so switching them never
+            // changes the latency the host is told (ADR 0078).
+            // The pitch shifter's two periods count whether it's on or off: off, it delays by
+            // the same amount, so the latency only changes with the board (ADR 0057, ADR 0078).
+            Pedal::Pitch => self.pitch.latency(),
             _ => 0,
         }
     }
@@ -1687,7 +1689,9 @@ impl Board {
             Pedal::Reverb => self.reverb.reset(),
             Pedal::Wah => self.wah.reset(),
             Pedal::Crush => self.bitcrusher.reset(),
-            Pedal::Pitch => self.pitch.reset(),
+            // The pitch shifter keeps running its delay while it's off (ADR 0078), so its memory
+            // isn't stale, and clearing it would drop a latency's worth of signal.
+            Pedal::Pitch => {}
             Pedal::Overdrive => self.overdrive.reset(),
             Pedal::Multiband => self.multiband.reset(),
             Pedal::Di => self.di.reset(),
@@ -2918,7 +2922,9 @@ mod tests {
     /// The overdrive and fuzz oversample their clippers (ADR 0053): each adds its latency while on
     /// and none when fully off, so a bypassed board stays bit exact. The others add none.
     #[test]
-    fn the_oversampled_clippers_report_their_latency_only_while_on() {
+    fn the_oversampled_clippers_never_change_the_latency() {
+        // Their 3 samples are lined up inside each pedal and not reported (ADR 0078), so a
+        // footswitch never makes the host's latency move.
         let mut s = Settings::default();
         s.drive.on = true;
         s.drive.drive = 1.0;
@@ -2926,13 +2932,32 @@ mod tests {
         s.fuzz.fuzz = 1.0;
         let mut board = board_of([Pedal::Drive, Pedal::Fuzz, Pedal::Comp, Pedal::Oct, Pedal::Filter, Pedal::Chorus, Pedal::Delay], &s);
         let _ = run(&mut board, 0.2, 55.0);
-        assert_eq!(board.latency(), 2 * OVERSAMPLE_LATENCY);
-        // Both off again, and the fades have finished: no latency, and a bit-exact bypass.
+        assert_eq!(board.latency(), 0);
         s.drive.on = false;
         s.fuzz.on = false;
         board.set_block(&s);
         let _ = run(&mut board, 0.2, 55.0);
         assert_eq!(board.latency(), 0);
+    }
+
+    #[test]
+    fn the_pitch_shifter_s_latency_holds_through_its_footswitch() {
+        // On the board, its latency counts whether it's on or off, so a footswitch never moves
+        // it; off, it passes the bass through that late (ADR 0078).
+        let mut s = Settings::default();
+        let mut board = board_of([Pedal::Pitch, Pedal::Comp, Pedal::Oct, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq], &s);
+        let off = board.latency();
+        assert!(off > 0);
+        s.pitch.on = true;
+        board.set_block(&s);
+        let _ = run(&mut board, 0.2, 55.0);
+        assert_eq!(board.latency(), off);
+        s.pitch.on = false;
+        board.set_block(&s);
+        let _ = run(&mut board, 0.2, 55.0);
+        assert_eq!(board.latency(), off);
+        // Off the board, it adds none.
+        assert_eq!(board_of(crate::chain::DEFAULT_ORDER, &s).latency(), 0);
     }
 
     /// Per-slot CPU cost of every pedal on one core, with the all-off baseline, in release. The
