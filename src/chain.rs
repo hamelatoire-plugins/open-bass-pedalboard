@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The slots on the board.
 pub const SLOTS: usize = 7;
 /// The effects a slot can hold, Split and Merge included.
-pub const KINDS: usize = 22;
+pub const KINDS: usize = 26;
 
 /// The effects, by the index the board stores. The numbers are saved in sessions: never
 /// renumber them, and add new ones at the end.
@@ -40,10 +40,19 @@ pub enum Pedal {
     Cab = 20,
     /// A bitcrusher: bit depth and sample-rate reduction, with clean lows (ADR 0025).
     Crush = 21,
+    /// The bass overdrive with dry lows (ADR 0072).
+    Overdrive = 25,
+    /// A bass DI preamp: a clipper in Valve or Tight, with a clean blend and four tone bands (ADR 0055).
+    Di = 22,
+    /// A two-band compressor: the lows and the top each have their own detector (ADR 0056).
+    Multiband = 23,
+    /// A tracker-guided pitch shifter: octave, fifth and drop tuning (ADR 0057).
+    Pitch = 24,
 }
 
 impl Pedal {
-    pub const ALL: [Pedal; KINDS] = [
+    /// Every effect that's in the number space, in order of number.
+    pub const ALL: &'static [Pedal] = &[
         Pedal::Comp,
         Pedal::Oct,
         Pedal::Drive,
@@ -68,11 +77,33 @@ impl Pedal {
         Pedal::Nam,
         Pedal::Cab,
         Pedal::Crush,
+        Pedal::Di,
+        Pedal::Multiband,
+        Pedal::Pitch,
+        Pedal::Overdrive,
     ];
 
     pub fn from_index(i: u8) -> Option<Pedal> {
-        Self::ALL.get(i as usize).copied()
+        Self::ALL.iter().copied().find(|&p| p as u8 == i)
     }
+}
+
+/// The effect picker's categories, in the order it shows them, each with its effects. Every
+/// effect but the built-in tuner is in exactly one (`every_effect_is_in_one_category`).
+pub const CATEGORIES: &[(&str, &[Pedal])] = &[
+    ("DYNAMICS", &[Pedal::Comp, Pedal::Multiband, Pedal::Gate]),
+    ("DRIVE AND PREAMP", &[Pedal::Drive, Pedal::Di, Pedal::Overdrive, Pedal::Fuzz, Pedal::Crush]),
+    ("AMP AND CAB", &[Pedal::Nam, Pedal::Cab]),
+    ("PITCH AND SYNTH", &[Pedal::Oct, Pedal::Pitch, Pedal::Synth]),
+    ("FILTER AND EQ", &[Pedal::Filter, Pedal::Wah, Pedal::Eq]),
+    ("MODULATION", &[Pedal::Chorus, Pedal::Phaser, Pedal::Flanger, Pedal::Tremolo]),
+    ("TIME", &[Pedal::Delay, Pedal::Reverb, Pedal::Freeze]),
+    ("PATHS", &[Pedal::Split, Pedal::Merge]),
+];
+
+/// The picker category an effect is in; none for the built-in tuner (an empty slot).
+pub fn category_of(pedal: Pedal) -> Option<&'static str> {
+    CATEGORIES.iter().find(|(_, ps)| ps.contains(&pedal)).map(|&(name, _)| name)
 }
 
 /// Which effect is in each slot, first to last.
@@ -265,6 +296,16 @@ mod tests {
     use Pedal::*;
 
     #[test]
+    fn every_effect_is_in_one_category() {
+        for &p in Pedal::ALL {
+            let n = CATEGORIES.iter().flat_map(|(_, ps)| ps.iter()).filter(|&&q| q == p).count();
+            let want = if p == Tuner { 0 } else { 1 };
+            assert_eq!(n, want, "{p:?} is in {n} categories");
+            assert_eq!(category_of(p).is_some(), p != Tuner);
+        }
+    }
+
+    #[test]
     fn every_board_packs_and_unpacks() {
         let mut layout: Layout = DEFAULT_ORDER.into();
         layout.order.reverse();
@@ -276,6 +317,22 @@ mod tests {
         let crush: Order = [Crush, Cab, Nam, Freeze, Merge, Split, Wah];
         assert_eq!(unpack(pack(&crush.into())).order, crush);
         assert_eq!(Pedal::from_index(21), Some(Crush));
+        assert_eq!(Pedal::from_index(25), Some(Overdrive));
+        let od: Order = [Overdrive, Comp, Merge, Split, Crush, Eq, Drive];
+        assert_eq!(unpack(pack(&od.into())).order, od);
+        assert_eq!(from_indices(&to_indices(&od.into())).map(|l| l.order), Some(od));
+        // The multiband compressor is 23 (ADR 0056), and it loads from a saved board.
+        assert_eq!(Pedal::from_index(23), Some(Multiband));
+        let multiband: Order = [Multiband, Cab, Nam, Freeze, Merge, Split, Wah];
+        assert_eq!(unpack(pack(&multiband.into())).order, multiband);
+        assert_eq!(from_indices(&[23, 20, 19, 16, 18, 17, 15]).map(|l| l.order), Some(multiband));
+        let di: Order = [Di, Crush, Cab, Nam, Freeze, Merge, Split];
+        assert_eq!(unpack(pack(&di.into())).order, di);
+        assert_eq!(Pedal::from_index(22), Some(Di));
+        assert_eq!(Pedal::from_index(24), Some(Pitch));
+        // The shifter's number loads in a saved board, on path A and on path B.
+        assert!(from_indices(&[24u8, 1, 2, 3, 4, 5, 6]).is_some());
+        assert!(from_indices(&[2u8, 24 + 32, 1, 2, 3, 4, 5, 6]).is_some());
         let split: Order = [Comp, Split, Drive, Oct, Merge, Eq, Delay];
         assert_eq!(unpack(pack(&split.into())).order, split);
     }

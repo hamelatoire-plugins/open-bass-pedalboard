@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A pitch shifter and harmonizer for bass: granular, phase vocoder or tracker-guided PSOLA
@@ -161,3 +161,30 @@ ADR 0021 for the one exception). PSOLA's latency is one period, a third of the p
   assertions beyond finite output.
 - Two findings to carry forward: the phase vocoder's 2048 frame is unusable for bass, and a
   chord's pitch cannot be scored by a single-period detector.
+
+## What was built
+
+- **The shifter is pedal 24, `Pitch`** (ADR 0013): `src/pitch_shift.rs`, with the tuner's `PitchDetector` as its
+  tracker. It's the tracker-guided PSOLA of the recommendation, not the phase vocoder or the granular shifter.
+- **Controls:** SHIFT from -12 to +12 semitones (any value, not stepped, so a fine detune works), MIX and LEVEL. The
+  display names the usual intervals: OCTAVE UP, FIFTH UP, DROP, and OCTAVE DOWN at -12.
+- **Mark placement.** Pitch marks are predicted one period apart and snapped to the loudest sample within a quarter
+  period, so the grains start on the waveform's peaks rather than on an arbitrary grid. The prototype placed them on
+  a grid; this is the one change from the measured version, and the tests check the octave, fifth, drop and low B
+  on the same notes.
+- **Latency: two periods of the lowest note tracked (25 Hz), 3840 samples at 48 kHz, 80 ms.** This is more than the
+  table's "about one period". A two-period grain placed at its output time needs two periods of input before it can
+  be emitted, so the latency is set by the grain, not by the pitch. The reported figure is constant, so the host's
+  latency doesn't move as the notes do. The grains are anchored on the latest mark at or before their place, so the
+  real delay can sit up to one period of the current note beyond the reported figure. That's the open point to listen
+  for on a real bass.
+- **Board:** latency is reported while the shifter is on the board and not fully off (`Board::latency`), and a split
+  board now delays the shorter path by the difference of the two paths' latency, generalising the NAM's rule
+  (ADR 0021). Bypass when off stays bit exact.
+- **Not built:** the second voice (harmonizer) and the expression (whammy) mode, as the ADR left them open.
+- **Tests:** the prototype's measurements are kept as unit tests on the real module: octave, fifth, drop and low B
+  land on their pitch within 10 to 15 cents, the octave's inharmonic residual is under 10%, unison keeps pitch and
+  level, off is bit exact, the output stays finite at the extremes, and the split board's latency and the no-alloc
+  check pass in `lib.rs`. The prototype `src/pitch_shift_research.rs` is deleted.
+- **Placeholders:** Pedal numbers 22 and 23 are the DI preamp and multiband compressor, built on their own branches.
+  Until they land, `Pedal::ALL` holds the Tuner's empty slot at those numbers, so the array stays dense.

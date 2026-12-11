@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A stompbox overdrive for bass with dry lows
 
-Research and measurements. Nothing is built into the plugin: the prototypes are test-only in `src/overdrive_research.rs` (registered under `#[cfg(test)]` in `src/lib.rs`), and the plugin's sound and parameters are unchanged. The board has an amp-style drive (ADR 0016, tightened by ADR 0035) and a fuzz (ADR 0036), but no stompbox overdrive: a pedal that is a small, clipped gain stage with a tone control and a level, which bass players reach for when they want a little grit without the amp's tone stack or the fuzz's collapse.
+Research and measurements, built as `Pedal::Overdrive` (see "What was built" below). The measurements were made on the test-only prototype in `src/overdrive_research.rs`, since removed; the built pedal's tests and `print_measurements` replace it. The board has an amp-style drive (ADR 0016, tightened by ADR 0035) and a fuzz (ADR 0036), but no stompbox overdrive: a pedal that is a small, clipped gain stage with a tone control and a level, which bass players reach for when they want a little grit without the amp's tone stack or the fuzz's collapse.
 
 The rules stay as they are: allocation-free `process`, a bit-exact bypass with the pedal off, zero added latency, and no changed or reused ids. A new pedal goes at the end of `Pedal`'s numbers (ADR 0013), with new parameter ids.
 
@@ -129,11 +129,24 @@ Conditions before it is built:
 - Keep ADAA for the clipper, so the new pedal adds no aliasing beyond the baseline's and no latency, and keep the folded 4th within the baseline's -66 dBc.
 - A new pedal goes into `Settings`, `BassPedalboardParams`, the editor and `param_defaults_match_the_engine_defaults`, with the bit-exact bypass test (`every_pedal_off_is_a_bit_exact_bypass`) and `processing_never_allocates` kept passing.
 
-## Reproducing
+## What was built
 
-```sh
-cargo test --release --lib overdrive_research -- --ignored --nocapture   # the tables above
-cargo test --lib overdrive_research                                       # finite, bounded, crossover at dry level
-```
+The dry-lows crossover overdrive is `Pedal::Overdrive` (25) in `src/bass_overdrive.rs`: option 1 with the Voice switch from option 2 and the Lows control. Its controls are Drive, Tone, Lows, Level and THIN / FULL, in a `bod` nested group of `BassPedalboardParams`, and it's in `Settings` as `overdrive`. The pedal is off by default, and every other pedal is unchanged.
 
-The prototypes in `src/overdrive_research.rs` are test-only and are not part of the plugin. They are kept until the pedal is built, so the tables can be rerun.
+- **Split:** a 4th-order Linkwitz-Riley crossover at 150 Hz. The clipper sees the high band, mixed with the full band by Lows (at 0 the clipper takes the whole bass, at 1 the high band only), and the dry low band is summed back at Lows.
+- **Clipper:** the amp drive's curve (`drive_curve`) on FULL, and the op-amp's `tanh` on the gain path high-passed at 720 Hz on THIN. Both use the ADR 0025 antiderivative anti-aliasing, so there's no oversampling and no latency.
+- **Tone:** a low-pass from 800 Hz to 6 kHz after the clipper, with the 6 kHz speaker-like low-pass and a 30 Hz high-pass as the amp drive has.
+- **Level:** 0.7 at 0 dB, as the amp drive's output.
+
+### Measured (`src/bass_overdrive.rs`, `print_measurements`, release)
+
+41.0 Hz sine at 0.1, drive 0.6, Lows 1: the full voice's low E is at -2.93 dB (the dry level is -3.1 dB), with every harmonic below -90 dB. The thin voice is at -3.13 dB. With Lows at 0 the same note is at +14.7 dB with H3 at -20.7 dB, the clipped note the split avoids.
+
+The crossover's phase, a condition in this ADR: the LR4 low and high bands sum to an allpass, so the magnitude is flat through the split (the test `the_crossover_sum_has_no_notch_around_its_split` holds it within 1 dB from 60 to 400 Hz), and the phase turns through 360 degrees across the band. The phase is not measured by ear; listen on a real bass.
+
+### Known limits (not fixed)
+
+- **Leak at the top of Drive:** the high band's skirt below 150 Hz reaches the clipper, and the clipper's gain multiplies it. At drive 0.6 the low E is within 1 dB of dry, but at drive 1.0 it reads about +1.2 dB (-1.9 dB against -3.1). The ADR's B1 leak (62.5 Hz) is the same effect. A steeper split or one that moves with Drive would cut it; not built.
+- **Thin's mids:** the thin voice's mids are measured only as different from the full voice's, not as a level or tone against the mids of a real op-amp. The ear decides.
+- The aliasing is the clipper's own (ADAA, as the amp drive); the folded 4th at 18.8 kHz sits at -94 dBc on FULL for a 7.3 kHz sine at drive 0.6, within the -60 dBc bar in the tests.
+

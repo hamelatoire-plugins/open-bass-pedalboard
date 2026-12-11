@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Factory presets on the v0.6.0 sounds
 
-Players who install the plugin have an empty preset menu. Every preset in it is one they saved themselves (ADR 0020). This ADR audits what that means, proposes a first set of factory presets built on the v0.6.0 sounds, and says how factory presets sit beside user presets and keep loading as parameters change. Nothing here changes the plugin. The proposed contents are in `src/factory_presets_research.rs` (test-only, registered in `src/lib.rs` under `#[cfg(test)]`) and in the tables below.
+Players who install the plugin have an empty preset menu. Every preset in it is one they saved themselves (ADR 0020). This ADR audits what that means, proposes a first set of factory presets built on the v0.6.0 sounds, and says how factory presets sit beside user presets and keep loading as parameters change. The contents are in the tables below and, as built, in `presets/factory/`.
 
 ## Audit: what ships today
 
@@ -116,3 +116,17 @@ What was not measured: whether the values sound right, how loud each preset is a
 ## Sources
 
 The research ADRs cited (0026 to 0050), `docs/adr/0020-user-presets.md`, `src/user_presets.rs`, `src/preset_menu.rs`, `src/lib.rs` (`#[id]` table and tests), `src/pedals.rs` (`Settings` defaults), and `git log v0.5.4..v0.6.0`.
+
+## What was built
+
+- **Thirteen factory presets** in `presets/factory/*.json`, the tables above, embedded with `include_str!` in `src/factory_presets.rs` and read by the same format as a user preset file (`plugin`, `format` 1, `name`, `values`).
+- **Full state for each pedal a preset turns on:** every parameter of that pedal is written (retired ids never are), so a later default change in that pedal can't move the sound. A pedal in a slot that is off has no keys: a missing key is its default, and off is a bit-exact bypass (ADR 0003).
+- **The tuner's switch and mute are in `KEPT`** (the first recommendation), so no preset turns the tuner on or mutes the output. Its test is `a_factory_preset_leaves_the_tuner_input_output_and_auto_gain_alone`.
+- **The menu** (`src/preset_menu.rs`) lists FACTORY above USER. A factory preset is kept in `user-preset` as `factory:<name>`; `:` can't be in a file name, so no user preset can take that key. Factory names can't be saved as user presets (case-insensitive), and Save from a factory preset starts with an empty name, so it writes a new user copy and never the factory file. Factory presets have no Delete.
+- **Tests** (moved from the prototype, in `src/factory_presets.rs`): every file loads for this plugin and is finite; every board is a valid one-path board in its order; every key is a live parameter and none is retired, kept or unknown; every on pedal has its whole state; applying a preset sets its board and values; names are unique and save as files; the factory selection is found by its prefix and shows by name while it matches. The prototype and its `#[cfg(test)]` registration are deleted.
+
+### Not built
+
+- **The golden render** (the fixed burst through each preset, RMS and centroid compared within a tolerance). The recommendation asked for it with the batch that ships the presets. It is still open.
+- **Listening.** The values are the proposal's. They need a real bass and the standalone before release (recommendation 3). The menu and the editor's look at the minimum size are also unchecked in a host.
+- **Presets for pedals 22 to 25** (DI preamp, multiband compressor, pitch shifter, overdrive). They land with their own ADRs and can follow this set.

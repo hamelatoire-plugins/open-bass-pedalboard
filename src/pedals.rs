@@ -2,13 +2,20 @@
 //! compressor, octaver, overdrive, envelope filter, chorus, delay, EQ (ADR 0003).
 
 use crate::chain::{Layout, Order, Pedal};
+pub use crate::multiband::MultibandSettings;
+use crate::multiband::Multiband;
 pub use crate::amp::*;
-use crate::analogue::{ln_cosh, tape_saturate, Adaa, BucketBrigade, TapeWobble, BBD_TONE_HZ};
+use crate::analogue::{ln_cosh, tape_saturate, BucketBrigade, TapeWobble, BBD_TONE_HZ};
+use crate::oversampling::{Aligned, Oversampler};
 use crate::auto_gain::AutoGain;
+use crate::output_tools::{OutputToolSettings, OutputTools};
 use crate::loading::Engines;
 use std::sync::Arc;
 pub use crate::effects::*;
-use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf};
+use crate::bass_overdrive::{BassOverdrive, BassOverdriveSettings};
+use crate::dsp::{db_to_gain, flush, one_pole, Biquad, Coeffs, DelayLine, Fade, Svf, Trail};
+pub use crate::pitch_shift::PitchSettings;
+use crate::pitch_shift::PitchShifter;
 use std::f32::consts::TAU;
 
 pub const MAX_CHANNELS: usize = 2;
@@ -112,6 +119,8 @@ pub struct DelaySettings {
     /// A sine on the delay time: depth in ms and rate in Hz.
     pub mod_ms: f32,
     pub mod_hz: f32,
+    /// The repeats ring out after the footswitch goes off, instead of stopping (ADR 0062).
+    pub trails: bool,
 }
 
 /// The delay's extra controls, where they're off or at the old sound's values (ADR 0042).
@@ -131,6 +140,8 @@ pub struct Settings {
     pub output_db: f32,
     /// Keep the output as loud as the input (ADR 0022).
     pub auto_gain: bool,
+    /// The Output column's listening tools (ADR 0064, ADR 0065), all off by default.
+    pub output_tools: OutputToolSettings,
     pub comp: CompSettings,
     pub oct: OctSettings,
     pub drive: DriveSettings,
@@ -149,6 +160,10 @@ pub struct Settings {
     pub wah: WahSettings,
     pub freeze: FreezeSettings,
     pub bitcrusher: BitcrusherSettings,
+    pub pitch: PitchSettings,
+    pub overdrive: BassOverdriveSettings,
+    pub multiband: MultibandSettings,
+    pub di: DiSettings,
     pub split: SplitSettings,
     pub merge: MergeSettings,
     pub nam: NamSettings,
@@ -161,6 +176,7 @@ impl Default for Settings {
             input_db: 0.0,
             output_db: 0.0,
             auto_gain: false,
+            output_tools: OutputToolSettings::default(),
             comp: CompSettings { on: false, input_db: 6.0, attack_ms: 5.0, release_ms: 200.0, ratio: 4.0, output_db: 6.0, blend: 1.0 },
             oct: OctSettings { on: false, sub: 0.7, dry: 1.0, up: 0.0, sub2: 0.0 },
             drive: DriveSettings { on: false, drive: 0.4, blend: 0.35, tight: 1.0, level_db: 0.0, bass_db: 0.0, mid_db: 0.0, treble_db: 0.0, presence_db: 0.0, mid_high: false, bass_low: false },
@@ -181,6 +197,7 @@ impl Default for Settings {
                 sync_beats: 0.75,
                 mod_ms: 0.0,
                 mod_hz: 0.5,
+                trails: true,
             },
             eq: EqSettings { on: false, bands_db: [0.0; EQ_BANDS], level_db: 0.0 },
             tuner: TunerSettings { on: false, mute: true, reference_hz: 440.0 },
@@ -199,10 +216,14 @@ impl Default for Settings {
                 sync: TremoloSync::Free,
             },
             // A low cut around 190 Hz, so the reverb doesn't muddy the low end. The Dense network is the default (ADR 0032).
-            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0 },
+            reverb: ReverbSettings { on: false, decay: 0.5, tone: 0.5, low_cut: 0.7, mix: 0.25, duck: 0.0, trails: true },
             wah: WahSettings { on: false, position: 0.5, q: 0.25, mix: 1.0, range: 0, lows: 0.5, q_follow: 1.0 },
             freeze: FreezeSettings { on: false, level: 0.8, dry: 1.0, swell_ms: 300.0, octave: 0.0, octave_up: false },
             bitcrusher: BitcrusherSettings { on: false, bits: 6.0, rate_hz: 6_000.0, mix: 1.0, lows: 0.5, level_db: 0.0, alias: false },
+            pitch: PitchSettings::default(),
+            overdrive: BassOverdriveSettings { on: false, drive: 0.5, tone: 0.6, lows: 1.0, level_db: 0.0, thin: false },
+            multiband: MultibandSettings { on: false, amount_db: 6.0, balance: 0.0, blend: 1.0, output_db: 6.0 },
+            di: DiSettings { on: false, blend: 0.0, drive: 0.5, valve: false, low_cut_hz: 120.0, grunt_db: 0.0, mid_db: 0.0, mid_high: false, attack_db: 0.0, presence_db: 0.0, level_db: 0.0 },
             split: SplitSettings { on: false, crossover: true, freq_hz: 120.0 },
             merge: MergeSettings { on: false, level_a_db: 0.0, level_b_db: 0.0, pan_a: 0.0, pan_b: 0.0, flip_b: false },
             nam: NamSettings { on: false, input_db: 0.0, output_db: 0.0, crossover_hz: NAM_DEFAULT_HZ, normalize: true },
@@ -629,8 +650,10 @@ struct DriveChannel {
     tight_post: Biquad,
     cab: Biquad,
     tone: [Biquad; 4],
-    /// Anti-aliases the clipper without oversampling, so it adds no latency (ADR 0025).
-    adaa: Adaa,
+    /// Oversamples the clipper at 2x with ADAA (ADR 0053), so the wet path is `OVERSAMPLE_LATENCY` late.
+    os: Oversampler,
+    /// The dry path, delayed to line up with the wet one for the blend.
+    dry: Aligned,
 }
 
 struct Overdrive {
@@ -649,7 +672,8 @@ impl Overdrive {
             tight_post: Biquad::new(Coeffs::PASS),
             cab: Biquad::new(Coeffs::lowpass(sr, DRIVE_CAB_HZ, 0.707)),
             tone: [Biquad::new(Coeffs::PASS); 4],
-            adaa: Adaa::default(),
+            os: Oversampler::new(),
+            dry: Aligned::default(),
         };
         Self { fade: Fade::new(false, sr), channels: [c; MAX_CHANNELS], gain: 4.0, blend: 0.0, level: 1.0 }
     }
@@ -684,10 +708,10 @@ impl Overdrive {
         for (x, c) in frame[..n].iter_mut().zip(&mut self.channels) {
             // The bias in the curve leaves DC; the high-pass removes it.
             let driven = c.tight_pre.process(*x) * self.gain;
-            let clipped = c.adaa.process(driven, drive_curve, drive_antiderivative);
+            let clipped = c.os.process(driven, drive_curve, drive_antiderivative);
             let hot = c.tight_post.process(c.cab.process(c.pre.process(clipped)));
             let toned = c.tone.iter_mut().fold(hot, |v, b| b.process(v));
-            let wet = toned * self.level + *x * self.blend;
+            let wet = toned * self.level + c.dry.process(*x) * self.blend;
             *x += (wet - *x) * fade;
         }
     }
@@ -698,7 +722,8 @@ impl Overdrive {
             c.tight_pre.reset();
             c.tight_post.reset();
             c.cab.reset();
-            c.adaa.reset();
+            c.os.reset();
+            c.dry.reset();
             for b in &mut c.tone {
                 b.reset();
             }
@@ -912,6 +937,11 @@ struct Delay {
     glide: f64,
     feedback: f32,
     mix: f32,
+    /// The tail after the footswitch goes off (ADR 0062), and whether a switch-off starts one.
+    trail: Trail,
+    trails: bool,
+    /// Set while the pedal is off the chain (moved out): it trails out and doesn't take the footswitch.
+    out: bool,
 }
 
 pub const MAX_DELAY_MS: f32 = 2000.0;
@@ -966,13 +996,22 @@ impl Delay {
             glide: one_pole(sr, 0.05) as f64,
             feedback: 0.3,
             mix: 0.25,
+            trail: Trail::default(),
+            trails: true,
+            out: false,
         }
     }
 
     /// The controls for the next block. Coefficients change in place, so a moving knob doesn't
     /// click, and nothing here allocates.
     fn set(&mut self, s: &DelaySettings, tempo: Option<f32>) {
-        self.fade.set(s.on);
+        let on = s.on && !self.out;
+        // A switch-off with trails on starts the tail (ADR 0062): the pedal keeps running.
+        if self.fade.wants_on() && !on && s.trails {
+            self.trail.start();
+        }
+        self.fade.set(on);
+        self.trails = s.trails;
         self.tempo = tempo;
         self.time_ms = s.time_ms.clamp(1.0, MAX_DELAY_MS);
         self.sync = s.sync;
@@ -1015,10 +1054,17 @@ impl Delay {
     }
 
     fn process(&mut self, frame: &mut Frame, n: usize) {
-        let fade = self.fade.next();
-        if fade == 0.0 {
+        // The footswitch's fade feeds the input, so the repeats die out with it, while a tail
+        // keeps the wet at full level until it parks (ADR 0062).
+        let send = self.fade.next();
+        if self.fade.wants_on() && send == 1.0 {
+            self.trail.stop();
+        }
+        if send == 0.0 && !self.trail.active {
             return;
         }
+        let wet_level = if self.trail.active { 1.0 } else { send };
+        let mut level = 0.0f32;
         self.current += (self.target - self.current) * self.glide;
         // The transport wobbles once per sample, for both channels, and so does the modulation.
         let wobble = self.wobble.next(self.sr) * self.wobble_scale;
@@ -1058,7 +1104,7 @@ impl Delay {
                 fb = self.low_cut[c].process(fb);
             }
             // The tape loop rounds off the loud repeats; quiet ones pass at unity.
-            let mut write = *x + tape_saturate(fb * self.feedback);
+            let mut write = *x * send + tape_saturate(fb * self.feedback);
             if self.bbd {
                 let aa = self.bbd_in[c].process(write);
                 if clock {
@@ -1067,8 +1113,12 @@ impl Delay {
                 write = self.bbd_hold[c];
             }
             line.push(write);
-            let out = *x + echo * self.mix * gain;
-            *x += (out - *x) * fade;
+            let wet = echo * self.mix * gain;
+            level = level.max(wet.abs());
+            *x += wet * wet_level;
+        }
+        if self.trail.active && !self.fade.wants_on() {
+            self.trail.step(level, self.sr);
         }
     }
 
@@ -1084,6 +1134,25 @@ impl Delay {
         self.duck_env = 0.0;
         self.mod_phase = 0.0;
         self.wobble.reset();
+        self.trail.stop();
+    }
+
+    /// Off, and with no tail left to ring out: the board can bypass it (ADR 0062).
+    fn idle(&self) -> bool {
+        self.fade.off() && !self.trail.active
+    }
+
+    /// Moved off the chain: a pedal that was on trails out, as if switched off.
+    fn leave(&mut self) {
+        if self.fade.wants_on() && self.trails {
+            self.trail.start();
+        }
+        self.out = true;
+        self.fade.set(false);
+    }
+
+    fn join(&mut self) {
+        self.out = false;
     }
 }
 
@@ -1316,6 +1385,8 @@ pub struct Readout {
     /// The gain auto gain is applying, in dB.
     pub auto_gain_db: f32,
     pub comp_reduction_db: f32,
+    /// The multiband compressor's gain reduction for its low band and high band, in dB (ADR 0056).
+    pub multiband_reduction_db: [f32; 2],
     pub filter_cutoff_hz: f32,
     /// The tuner's note in Hz, or 0 with none.
     pub tuner_hz: f32,
@@ -1331,6 +1402,13 @@ pub struct Readout {
     pub phaser_phase: f32,
     pub flanger_phase: f32,
     pub tremolo_phase: f32,
+    /// The output's level before the A/B trim, in dB: a 400 ms average of the audible output (ADR 0066).
+    pub level_db: f32,
+}
+
+/// A power ratio in dB, as a mean-square level.
+fn db_to_power(db: f32) -> f32 {
+    10f32.powf(db / 10.0)
 }
 
 /// What the board runs: the order and paths, and whether the Split is on (ADR 0019). A change
@@ -1366,6 +1444,10 @@ pub struct Board {
     wah: Wah,
     freeze: Freeze,
     bitcrusher: Bitcrusher,
+    pitch: PitchShifter,
+    overdrive: BassOverdrive,
+    multiband: Multiband,
+    di: DiPreamp,
     splitter: Splitter,
     merger: Merger,
     nam: NamPedal,
@@ -1373,6 +1455,8 @@ pub struct Board {
     /// The NAM and Cab pedals' engines, shared with the loader (ADR 0021).
     engines: Arc<Engines>,
     auto: AutoGain,
+    /// The Output column's listening tools, after the board and before auto gain (ADR 0064, ADR 0065).
+    tools: OutputTools,
     /// Delays the other path by the NAM pedal's latency when it's on one path (ADR 0019, 0021).
     compensate: [DelayLine; MAX_CHANNELS],
     /// What's running, and what to change to (ADR 0013).
@@ -1382,10 +1466,30 @@ pub struct Board {
     /// fades back in, so moving a pedal doesn't click. 1 otherwise.
     swap_gain: f32,
     swap_step: f32,
+    /// The level the A/B match trims the output to, in dB (ADR 0066), set by the editor. 0 is no trim.
+    match_db: f32,
+    /// The trim as applied: it follows `match_db` over about `MATCH_MS`, so a switch doesn't step.
+    match_gain: f32,
+    match_coef: f32,
+    /// The output's level before the trim: a 400 ms average, taken only while the output is
+    /// audible (its fast envelope is above `LEVEL_GATE_DB`), and not during a swap's fade.
+    level_power: f32,
+    level_envelope: f32,
+    level_coef: f32,
+    envelope_coef: f32,
 }
 
 /// How long the output takes to fade out, and back in, when the board changes.
 pub const SWAP_FADE_MS: f32 = 5.0;
+/// How long the A/B match's trim takes to reach a new level (ADR 0066).
+pub const MATCH_MS: f32 = 250.0;
+/// The window the output level is averaged over, in ms, and the level below which it isn't.
+const LEVEL_MS: f32 = 400.0;
+const LEVEL_GATE_DB: f32 = -40.0;
+/// The trim the editor may ask for, in dB either way.
+pub const MATCH_LIMIT_DB: f32 = 24.0;
+/// The pedals whose tails ring out after they're switched off (ADR 0062).
+const TRAILING: [Pedal; 2] = [Pedal::Delay, Pedal::Reverb];
 
 impl Board {
     pub fn new(sample_rate: f32) -> Self {
@@ -1418,17 +1522,29 @@ impl Board {
             wah: Wah::new(sample_rate),
             freeze: Freeze::new(sample_rate),
             bitcrusher: Bitcrusher::new(sample_rate),
+            pitch: PitchShifter::new(sample_rate),
+            overdrive: BassOverdrive::new(sample_rate),
+            multiband: Multiband::new(sample_rate),
+            di: DiPreamp::new(sample_rate),
             splitter: Splitter::new(),
             merger: Merger::new(sample_rate),
             nam: NamPedal::new(sample_rate),
             cab: CabPedal::new(sample_rate),
             engines,
-            compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY + 4)),
+            compensate: std::array::from_fn(|_| DelayLine::new(MAX_LATENCY.max(2 * (sample_rate / 25.0).ceil() as usize) + 4)),
             auto: AutoGain::new(sample_rate),
+            tools: OutputTools::new(sample_rate),
             active: setup,
             next: setup,
             swap_gain: 1.0,
             swap_step: 1.0 / (SWAP_FADE_MS * 0.001 * sample_rate),
+            match_db: 0.0,
+            match_gain: 1.0,
+            match_coef: 1.0 - (-1.0 / (MATCH_MS * 0.001 * sample_rate)).exp(),
+            level_power: 0.0,
+            level_envelope: 0.0,
+            level_coef: 1.0 - (-1.0 / (LEVEL_MS * 0.001 * sample_rate)).exp(),
+            envelope_coef: 1.0 - (-1.0 / (0.05 * sample_rate)).exp(),
         };
         board.set_block(&Settings::default());
         board
@@ -1453,10 +1569,15 @@ impl Board {
         self.wah.reset();
         self.freeze.reset();
         self.bitcrusher.reset();
+        self.pitch.reset();
+        self.overdrive.reset();
+        self.multiband.reset();
+        self.di.reset();
         self.splitter.reset();
         self.nam.reset();
         self.cab.reset();
         self.auto.reset();
+        self.tools.reset();
         for l in &mut self.compensate {
             l.reset();
         }
@@ -1466,14 +1587,51 @@ impl Board {
         &self.engines
     }
 
-    /// The delay the board adds: the NAM pedal's, when it's on the board and its model has to
-    /// be resampled; otherwise none (ADR 0003, ADR 0021).
+    /// The delay the board adds, for the host to compensate: the NAM pedal's when its model is
+    /// resampled, and the overdrive's and fuzz's oversampling while they're on (ADR 0021,
+    /// ADR 0053). A split adds the longer of its two paths, since `join` delays the shorter.
     pub fn latency(&self) -> usize {
-        if self.active.layout.order.contains(&Pedal::Nam) {
-            self.nam.latency()
-        } else {
-            0
+        self.layout_latency(&self.active.layout, self.active.split)
+    }
+
+    /// One pedal's delay: the NAM pedal's while it's on the board, the oversampler's while the
+    /// overdrive or fuzz is on (fully off they are a bit-exact bypass, with no delay).
+    fn pedal_latency(&self, pedal: Pedal) -> usize {
+        match pedal {
+            Pedal::Nam => self.nam.latency(),
+            // The drive's and fuzz's oversamplers delay their wet path by 3 samples (0.06 ms),
+            // lined up with their own dry path; that's not reported, so switching them never
+            // changes the latency the host is told (ADR 0078).
+            // The pitch shifter's two periods count whether it's on or off: off, it delays by
+            // the same amount, so the latency only changes with the board (ADR 0057, ADR 0078).
+            Pedal::Pitch => self.pitch.latency(),
+            _ => 0,
         }
+    }
+
+    /// The latency of a layout, as `run_paths` runs it: pedals in a row add up, and between a
+    /// Split and its Merge the two paths run side by side, so the longer one counts.
+    fn layout_latency(&self, layout: &Layout, split: bool) -> usize {
+        let mut main = 0;
+        let mut paths = [0usize; 2];
+        // 0 before the Split, 1 on the paths, 2 after the Merge.
+        let mut stage = 0;
+        for (slot, &pedal) in layout.order.iter().enumerate() {
+            match (pedal, stage) {
+                (Pedal::Split, 0) if split => stage = 1,
+                (Pedal::Merge, 1) => {
+                    main += paths[0].max(paths[1]);
+                    paths = [0; 2];
+                    stage = 2;
+                }
+                (_, 1) => paths[usize::from(layout.path_b[slot])] += self.pedal_latency(pedal),
+                _ => main += self.pedal_latency(pedal),
+            }
+        }
+        if stage == 1 {
+            main += paths[0].max(paths[1]);
+        }
+        main
     }
 
     pub fn has_model(&self) -> bool {
@@ -1496,12 +1654,14 @@ impl Board {
     pub fn set_block(&mut self, s: &Settings) {
         // Which pedals are fully off before this block's settings, so one that comes back on
         // starts from silence instead of replaying the buffer it stopped with.
-        let was_off: [bool; crate::chain::KINDS] = std::array::from_fn(|i| self.pedal_off(Pedal::ALL[i]));
+        // Indexed by the pedal's number; a number no effect has counts as off and is skipped.
+        let was_off: [bool; crate::chain::KINDS] = std::array::from_fn(|i| Pedal::from_index(i as u8).map_or(true, |p| self.pedal_off(p)));
         self.set_settings(s);
         for (i, &off) in was_off.iter().enumerate() {
-            let pedal = Pedal::ALL[i];
-            if off && !self.pedal_off(pedal) {
-                self.reset_pedal(pedal);
+            if let Some(pedal) = Pedal::from_index(i as u8) {
+                if off && !self.pedal_off(pedal) {
+                    self.reset_pedal(pedal);
+                }
             }
         }
     }
@@ -1529,6 +1689,12 @@ impl Board {
             Pedal::Reverb => self.reverb.reset(),
             Pedal::Wah => self.wah.reset(),
             Pedal::Crush => self.bitcrusher.reset(),
+            // The pitch shifter keeps running its delay while it's off (ADR 0078), so its memory
+            // isn't stale, and clearing it would drop a latency's worth of signal.
+            Pedal::Pitch => {}
+            Pedal::Overdrive => self.overdrive.reset(),
+            Pedal::Multiband => self.multiband.reset(),
+            Pedal::Di => self.di.reset(),
             Pedal::Nam => self.nam.reset(),
             Pedal::Cab => self.cab.reset(),
             Pedal::Freeze | Pedal::Tuner | Pedal::Split | Pedal::Merge => {}
@@ -1557,9 +1723,14 @@ impl Board {
         self.wah.set(&s.wah);
         self.freeze.set(&s.freeze);
         self.bitcrusher.set(&s.bitcrusher);
+        self.pitch.set(&s.pitch);
+        self.overdrive.set(&s.overdrive);
+        self.multiband.set(&s.multiband);
+        self.di.set(&s.di);
         self.nam.set(&s.nam);
         self.cab.set(&s.cab);
         self.auto.set(s.auto_gain);
+        self.tools.set(&s.output_tools);
         self.splitter.set(sr, &s.split);
         self.merger.set(&s.merge);
         self.next.split = s.split.on;
@@ -1595,7 +1766,7 @@ impl Board {
             Pedal::Drive => self.drive.fade.off(),
             Pedal::Filter => self.filter.fade.off(),
             Pedal::Chorus => self.chorus.fade.off(),
-            Pedal::Delay => self.delay.fade.off(),
+            Pedal::Delay => self.delay.idle(),
             Pedal::Eq => self.eq.fade.off(),
             // The tuner is built in, before the slots (ADR 0026); in a slot it's an empty slot.
             Pedal::Tuner => true,
@@ -1605,22 +1776,39 @@ impl Board {
             Pedal::Phaser => self.phaser.fade.off(),
             Pedal::Flanger => self.flanger.fade.off(),
             Pedal::Tremolo => self.tremolo.fade.off(),
-            Pedal::Reverb => self.reverb.fade.off(),
+            Pedal::Reverb => self.reverb.idle(),
             Pedal::Wah => self.wah.fade.off(),
             Pedal::Freeze => self.freeze.fade.off(),
             Pedal::Crush => self.bitcrusher.fade.off(),
+            // While on, it's a delay of one period whatever the note, so it's never skipped
+            // with the latency reported (ADR 0057): see `latency`.
+            Pedal::Pitch => self.pitch.off(),
+            Pedal::Overdrive => self.overdrive.fade.off(),
+            Pedal::Multiband => self.multiband.fade.off(),
+            Pedal::Di => self.di.fade.off(),
             Pedal::Nam => self.nam.fade.off() && self.nam.latency() == 0,
             Pedal::Cab => self.cab.fade.off(),
             Pedal::Split | Pedal::Merge => true,
         }
     }
 
-    /// True when nothing on the board or about to be on it would change the sound.
+    /// True when nothing on the board or about to be on it would change the sound. A tail
+    /// still ringing out, in the chain or moved off it, counts as sound (ADR 0062).
     fn all_off(&self) -> bool {
         self.tuner.fade.off()
             && !self.active.split
             && !self.next.split
+            && !TRAILING.iter().any(|&p| self.trailing(p))
             && self.active.layout.order.iter().chain(&self.next.layout.order).all(|&p| self.pedal_off(p))
+    }
+
+    /// Whether `pedal` is still ringing out its tail (ADR 0062).
+    fn trailing(&self, pedal: Pedal) -> bool {
+        match pedal {
+            Pedal::Delay => self.delay.trail.active,
+            Pedal::Reverb => self.reverb.trail.active,
+            _ => false,
+        }
     }
 
     /// Runs one pedal on `frame`. Split and Merge do nothing here; `run_paths` handles them.
@@ -1644,6 +1832,10 @@ impl Board {
             Pedal::Wah => self.wah.process(frame, n),
             Pedal::Freeze => self.freeze.process(frame, n),
             Pedal::Crush => self.bitcrusher.process(frame, n),
+            Pedal::Pitch => self.pitch.process(frame, n),
+            Pedal::Overdrive => self.overdrive.process(frame, n),
+            Pedal::Multiband => self.multiband.process(frame, n),
+            Pedal::Di => self.di.process(frame, n),
             // These run a chunk at a time, in `run_chunk`.
             Pedal::Nam | Pedal::Cab | Pedal::Split | Pedal::Merge => {}
         }
@@ -1667,8 +1859,8 @@ impl Board {
     /// Runs the board with the Split on, a chunk at a time. Before the first Split the pedals
     /// run on the frames; between it and the Merge (or the end) each runs on its own path; after
     /// the Merge they run on the joined frames again. A Merge only does something after a Split.
-    /// When the NAM pedal is on one path, the other path is delayed by its latency before they
-    /// join, so the two stay in line (ADR 0019, ADR 0021).
+    /// The latency of each path is summed as they run, and `join` delays the shorter one to match
+    /// (ADR 0019, ADR 0021, ADR 0053).
     fn run_paths(&mut self, layout: &Layout, frames: &mut [Frame], n: usize) {
         #[derive(PartialEq)]
         enum Stage {
@@ -1680,8 +1872,8 @@ impl Board {
         let mut stage = Stage::Main;
         let mut a = [[0.0f32; MAX_CHANNELS]; CHUNK];
         let mut b = [[0.0f32; MAX_CHANNELS]; CHUNK];
-        // Which path the NAM pedal's latency is on: +1 for A, -1 for B.
-        let mut nam_path = 0i32;
+        // The latency of path A and of path B, in host samples.
+        let mut lat = [0usize; 2];
         for (slot, &pedal) in layout.order.iter().enumerate() {
             match (pedal, &stage) {
                 (Pedal::Split, Stage::Main) => {
@@ -1691,45 +1883,42 @@ impl Board {
                     stage = Stage::Paths;
                 }
                 (Pedal::Merge, Stage::Paths) => {
-                    self.join(&mut a[..len], &mut b[..len], nam_path, frames, n);
+                    self.join(&mut a[..len], &mut b[..len], lat, frames, n);
                     stage = Stage::Joined;
                 }
                 (_, Stage::Paths) if layout.path_b[slot] => {
-                    if pedal == Pedal::Nam {
-                        nam_path = -1;
-                    }
+                    lat[1] += self.pedal_latency(pedal);
                     self.run_chunk(pedal, &mut b[..len], n);
                 }
                 (_, Stage::Paths) => {
-                    if pedal == Pedal::Nam {
-                        nam_path = 1;
-                    }
+                    lat[0] += self.pedal_latency(pedal);
                     self.run_chunk(pedal, &mut a[..len], n);
                 }
                 _ => self.run_chunk(pedal, frames, n),
             }
         }
         if stage == Stage::Paths {
-            self.join(&mut a[..len], &mut b[..len], nam_path, frames, n);
+            self.join(&mut a[..len], &mut b[..len], lat, frames, n);
         }
     }
 
-    /// Lines the two paths up, then merges them into `frames`.
-    fn join(&mut self, a: &mut [Frame], b: &mut [Frame], nam_path: i32, frames: &mut [Frame], n: usize) {
-        let latency = self.nam.latency();
-        // The path without the NAM pedal waits for the one with it.
-        let other = match nam_path {
-            1 => Some(&mut *b),
-            -1 => Some(&mut *a),
-            _ => None,
+    /// Lines the two paths up, then merges them into `frames`. The shorter path (by `lat`) is
+    /// delayed by the difference, so the two arrive together.
+    fn join(&mut self, a: &mut [Frame], b: &mut [Frame], lat: [usize; 2], frames: &mut [Frame], n: usize) {
+        let diff = lat[0].abs_diff(lat[1]);
+        // The shorter path waits for the longer one.
+        let shorter = match lat[0].cmp(&lat[1]) {
+            std::cmp::Ordering::Less => Some(&mut *a),
+            std::cmp::Ordering::Greater => Some(&mut *b),
+            std::cmp::Ordering::Equal => None,
         };
-        if let Some(other) = other {
-            for frame in other.iter_mut() {
+        if let Some(shorter) = shorter {
+            for frame in shorter.iter_mut() {
                 for (x, line) in frame[..n].iter_mut().zip(&mut self.compensate) {
                     line.push(*x);
-                    if latency > 0 {
+                    if diff > 0 {
                         // `read(1)` is the sample just pushed.
-                        *x = line.read((latency + 1) as f32);
+                        *x = line.read((diff + 1) as f32);
                     }
                 }
             }
@@ -1773,12 +1962,27 @@ impl Board {
     }
 
     /// Makes the pending change. A pedal that joins the chain wasn't running, so it starts
-    /// from silence rather than from the state it was left in.
+    /// from silence rather than from the state it was left in. A pedal that leaves the chain
+    /// is switched off, so a tail that was on rings out (ADR 0062).
     fn make_change(&mut self) {
         let old = self.active.layout.order;
         self.active = self.next;
+        for pedal in old {
+            if !self.active.layout.order.contains(&pedal) {
+                match pedal {
+                    Pedal::Delay => self.delay.leave(),
+                    Pedal::Reverb => self.reverb.leave(),
+                    _ => {}
+                }
+            }
+        }
         for pedal in self.active.layout.order {
             if !old.contains(&pedal) {
+                match pedal {
+                    Pedal::Delay => self.delay.join(),
+                    Pedal::Reverb => self.reverb.join(),
+                    _ => {}
+                }
                 self.reset_pedal(pedal);
             }
         }
@@ -1803,6 +2007,12 @@ impl Board {
                 self.run_chunk(pedal, frames, n);
             }
         }
+        // A pedal moved off the chain rings out its tail after the chain (ADR 0062).
+        for pedal in TRAILING {
+            if self.trailing(pedal) && !setup.layout.order.contains(&pedal) {
+                self.run_chunk(pedal, frames, n);
+            }
+        }
         for frame in frames.iter_mut() {
             // Fade out to a pending change, make it, and fade back in.
             if self.next != self.active {
@@ -1810,11 +2020,32 @@ impl Board {
             } else if self.swap_gain < 1.0 {
                 self.swap_gain = (self.swap_gain + self.swap_step).min(1.0);
             }
+            self.tools.process(&mut frame[..n]);
             let auto = self.auto.listen_out(&frame[..n]);
             let gain = self.output * self.swap_gain * auto;
+            let mut power = 0.0;
             for x in &mut frame[..n] {
                 *x = flush(*x * gain);
+                power += *x * *x;
             }
+            // The level before the A/B trim, so the trim never feeds back into the measure (ADR 0066).
+            let power = power / n.max(1) as f32;
+            self.level_envelope += (power - self.level_envelope) * self.envelope_coef;
+            if self.swap_gain >= 1.0 && self.level_envelope > db_to_power(LEVEL_GATE_DB) {
+                self.level_power += (power - self.level_power) * self.level_coef;
+            }
+            self.match_gain += (db_to_gain(self.match_db) - self.match_gain) * self.match_coef;
+            for x in &mut frame[..n] {
+                *x *= self.match_gain;
+            }
+        }
+    }
+
+    /// Sets the level the output is trimmed to, in dB, for the A/B match (ADR 0066). It's
+    /// reached over `MATCH_MS`, so a change of state doesn't step the level.
+    pub fn set_match_db(&mut self, db: f32) {
+        if db.is_finite() {
+            self.match_db = db.clamp(-MATCH_LIMIT_DB, MATCH_LIMIT_DB);
         }
     }
 
@@ -1831,6 +2062,7 @@ impl Board {
         Readout {
             auto_gain_db: self.auto.gain_db(),
             comp_reduction_db: self.comp.reduction_db,
+            multiband_reduction_db: self.multiband.reduction_db,
             filter_cutoff_hz: self.filter.cutoff,
             tuner_hz: self.tuner.freq(),
             tuner_fit_hz: self.tuner.fit_hz(),
@@ -1842,6 +2074,7 @@ impl Board {
             phaser_phase: self.phaser.phase(),
             flanger_phase: self.flanger.phase(),
             tremolo_phase: self.tremolo.phase(),
+            level_db: 10.0 * self.level_power.max(1e-12).log10(),
         }
     }
 }
@@ -1863,6 +2096,7 @@ mod tests {
         s.chorus.on = true;
         s.delay.on = true;
         s.eq.on = true;
+        s.overdrive.on = true;
         s
     }
 
@@ -1910,31 +2144,119 @@ mod tests {
         }
     }
 
+    /// The chain with only `pedal` in slot 0; the other slots are empty (the Tuner, ADR 0026).
+    fn only(pedal: Pedal) -> Layout {
+        let mut order = [Pedal::Tuner; 7];
+        order[0] = pedal;
+        order.into()
+    }
+
+    fn set_pedal(s: &mut Settings, pedal: Pedal, on: bool) {
+        match pedal {
+            Pedal::Delay => s.delay.on = on,
+            Pedal::Reverb => s.reverb.on = on,
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn a_pedal_switched_back_on_does_not_replay_its_old_sound() {
-        // A burst through the delay and the reverb, switched off at its end, then back on two
-        // seconds later with nothing playing: nothing from before may come back (ADR 0062).
-        for which in ["delay", "reverb"] {
+        // A burst through the delay and the reverb, switched off at its end, then back on with
+        // nothing playing: nothing from before may come back (ADR 0062). The tail rings out for up
+        // to six seconds before the pedal parks, so the silence is longer than that: the memory
+        // is cleared only once the pedal has parked.
+        for pedal in [Pedal::Delay, Pedal::Reverb] {
             let mut s = Settings::default();
-            let set = |s: &mut Settings, on: bool| match which {
-                "delay" => s.delay.on = on,
-                _ => s.reverb.on = on,
-            };
-            set(&mut s, true);
+            set_pedal(&mut s, pedal, true);
             let mut board = Board::new(SR);
+            board.set_order(&only(pedal));
             board.set_block(&s);
             let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
             run_blocks(&mut board, &burst, 256);
-            set(&mut s, false);
+            set_pedal(&mut s, pedal, false);
             board.set_block(&s);
-            let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 2.0) as usize];
+            let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 7.0) as usize];
             run_blocks(&mut board, &silence, 256);
-            set(&mut s, true);
+            set_pedal(&mut s, pedal, true);
             board.set_block(&s);
             let after = run_blocks(&mut board, &silence[..(SR * 0.5) as usize], 256);
             let peak = after.iter().flat_map(|f| f.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
-            assert!(peak < 1e-6, "{which} replayed its old buffer: peak {peak}");
+            assert!(peak < 1e-6, "{pedal:?} replayed its old buffer: peak {peak}");
         }
+    }
+
+    #[test]
+    fn a_delay_and_a_reverb_ring_out_then_park_into_a_bit_exact_bypass() {
+        // Switched off the moment its input stops, the tail is still there for half a second
+        // and more, and after the six-second cap the pedal is parked and the board is bypassed.
+        for pedal in [Pedal::Delay, Pedal::Reverb] {
+            let mut s = Settings::default();
+            set_pedal(&mut s, pedal, true);
+            s.delay.feedback = 0.6;
+            s.delay.mix = 0.5;
+            s.delay.time_ms = 300.0;
+            s.reverb.mix = 0.5;
+            s.reverb.decay = 0.8;
+            let mut board = Board::new(SR);
+            board.set_order(&only(pedal));
+            board.set_block(&s);
+            let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+            run_blocks(&mut board, &burst, 256);
+            set_pedal(&mut s, pedal, false);
+            board.set_block(&s);
+            let tail = run_blocks(&mut board, &vec![[0.0f32; MAX_CHANNELS]; (SR * 2.0) as usize], 256);
+            let level = rms(&tail[..(SR * 2.0) as usize].iter().map(|f| f[0]).collect::<Vec<_>>());
+            assert!(level > 1e-3, "{pedal:?} cut its tail: rms {level}");
+            run_blocks(&mut board, &vec![[0.0f32; MAX_CHANNELS]; (SR * 5.0) as usize], 256);
+            let x: Vec<Frame> = (0..4_800).map(|i| [note(i, 55.0), -note(i, 55.0)]).collect();
+            let y = run_blocks(&mut board, &x, 256);
+            assert_eq!(y, x, "{pedal:?} is parked but the board isn't a bit-exact bypass");
+        }
+    }
+
+    #[test]
+    fn a_tail_rings_out_after_its_pedal_is_moved_off_the_chain() {
+        // ADR 0062: a pedal moved off the chain is switched off, so its tail rings out.
+        let mut s = Settings::default();
+        s.delay.on = true;
+        s.delay.feedback = 0.6;
+        s.delay.mix = 0.5;
+        s.delay.time_ms = 300.0;
+        let mut board = Board::new(SR);
+        board.set_order(&only(Pedal::Delay));
+        board.set_block(&s);
+        let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+        run_blocks(&mut board, &burst, 256);
+        board.set_order(&only(Pedal::Tuner));
+        let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 1.0) as usize];
+        let tail = run_blocks(&mut board, &silence, 256);
+        let level = rms(&tail[(SR * 0.2) as usize..].iter().map(|f| f[0]).collect::<Vec<_>>());
+        assert!(level > 1e-3, "the delay moved off the chain cut its tail: rms {level}");
+    }
+
+    #[test]
+    fn a_tail_that_comes_back_to_the_chain_starts_from_silence() {
+        // Moved back in while it rings, the pedal joins the chain fresh: its memory is cleared (the
+        // join resets it), so no old repeats come back (ADR 0062).
+        let mut s = Settings::default();
+        s.delay.on = true;
+        s.delay.feedback = 0.6;
+        s.delay.mix = 0.5;
+        s.delay.time_ms = 300.0;
+        let mut board = Board::new(SR);
+        board.set_order(&only(Pedal::Delay));
+        board.set_block(&s);
+        let burst: Vec<Frame> = (0..(SR * 0.5) as usize).map(|i| [note(i, 110.0); 2]).collect();
+        run_blocks(&mut board, &burst, 256);
+        board.set_order(&only(Pedal::Tuner));
+        run_blocks(&mut board, &vec![[0.0f32; MAX_CHANNELS]; (SR * 0.3) as usize], 256);
+        board.set_order(&only(Pedal::Delay));
+        board.set_block(&s);
+        let silence = vec![[0.0f32; MAX_CHANNELS]; (SR * 0.5) as usize];
+        let after = run_blocks(&mut board, &silence, 256);
+        // The output fades out over the change's 5 ms, so the tail is heard until then, and not after.
+        let peak = after[(SR * 0.02) as usize..].iter().flat_map(|f| f.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak < 1e-6, "the delay came back with its old repeats: peak {peak}");
     }
 
     fn run(board: &mut Board, seconds: f32, freq: f32) -> Vec<f32> {
@@ -2445,7 +2767,9 @@ mod tests {
             to_db(tone_amp(&out, 18_800.0) / tone_amp(&out, 7_300.0))
         };
         let (without, with) = (fold_db(0.0), fold_db(1.0));
-        assert!((with - without).abs() < 1.0, "fold-back {without:.1} -> {with:.1} dBc");
+        // With the 2x clipper (ADR 0053) the fold-back sits near -87 dBc, where the shelves'
+        // makeup moves it by a couple of dB. It is still far below anything audible.
+        assert!((with - without).abs() < 3.0 && with < -80.0, "fold-back {without:.1} -> {with:.1} dBc");
     }
 
     #[test]
@@ -2595,8 +2919,12 @@ mod tests {
         }
     }
 
+    /// The overdrive and fuzz oversample their clippers (ADR 0053): each adds its latency while on
+    /// and none when fully off, so a bypassed board stays bit exact. The others add none.
     #[test]
-    fn the_analogue_pedals_add_no_latency() {
+    fn the_oversampled_clippers_never_change_the_latency() {
+        // Their 3 samples are lined up inside each pedal and not reported (ADR 0078), so a
+        // footswitch never makes the host's latency move.
         let mut s = Settings::default();
         s.drive.on = true;
         s.drive.drive = 1.0;
@@ -2605,6 +2933,116 @@ mod tests {
         let mut board = board_of([Pedal::Drive, Pedal::Fuzz, Pedal::Comp, Pedal::Oct, Pedal::Filter, Pedal::Chorus, Pedal::Delay], &s);
         let _ = run(&mut board, 0.2, 55.0);
         assert_eq!(board.latency(), 0);
+        s.drive.on = false;
+        s.fuzz.on = false;
+        board.set_block(&s);
+        let _ = run(&mut board, 0.2, 55.0);
+        assert_eq!(board.latency(), 0);
+    }
+
+    #[test]
+    fn the_pitch_shifter_s_latency_holds_through_its_footswitch() {
+        // On the board, its latency counts whether it's on or off, so a footswitch never moves
+        // it; off, it passes the bass through that late (ADR 0078).
+        let mut s = Settings::default();
+        let mut board = board_of([Pedal::Pitch, Pedal::Comp, Pedal::Oct, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq], &s);
+        let off = board.latency();
+        assert!(off > 0);
+        s.pitch.on = true;
+        board.set_block(&s);
+        let _ = run(&mut board, 0.2, 55.0);
+        assert_eq!(board.latency(), off);
+        s.pitch.on = false;
+        board.set_block(&s);
+        let _ = run(&mut board, 0.2, 55.0);
+        assert_eq!(board.latency(), off);
+        // Off the board, it adds none.
+        assert_eq!(board_of(crate::chain::DEFAULT_ORDER, &s).latency(), 0);
+    }
+
+    /// Per-slot CPU cost of every pedal on one core, with the all-off baseline, in release. The
+    /// budget it's checked against is ADR 0058's table. Run with
+    /// `cargo test --release --lib cpu_board_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: run with --release --ignored --nocapture"]
+    fn cpu_board_report() {
+        use crate::chain::{Layout, Order, SLOTS};
+        // A bass-like signal: a 55 Hz note, its 110 Hz harmonic, and a little hiss.
+        fn percent_of_a_core(layout: Layout, s: &Settings, sr: f32, buf: usize) -> f64 {
+            const SECONDS: f32 = 4.0;
+            let mut board = Board::new(sr);
+            board.set_block(s);
+            board.set_order(&layout);
+            let mut frames = vec![[0.0f32; 2]; buf];
+            let mut run = |board: &mut Board, start: usize, total: usize| {
+                let mut done = 0;
+                while done < total {
+                    for (k, f) in frames.iter_mut().enumerate() {
+                        let i = (start + done + k) as f32;
+                        let x = 0.3 * (std::f32::consts::TAU * 55.0 * i / sr).sin()
+                            + 0.1 * (std::f32::consts::TAU * 110.0 * i / sr).sin();
+                        *f = [x, x];
+                    }
+                    for chunk in frames.chunks_mut(CHUNK) {
+                        board.process_chunk(chunk, 2);
+                    }
+                    done += buf;
+                }
+                done
+            };
+            let total = (SECONDS * sr) as usize;
+            run(&mut board, 0, total);
+            let t0 = std::time::Instant::now();
+            let done = run(&mut board, total, total);
+            100.0 * t0.elapsed().as_secs_f64() / (done as f64 / sr as f64)
+        }
+        for &sr in &[48_000.0f32, 96_000.0] {
+            for &buf in &[64usize, 256] {
+                let baseline = percent_of_a_core(Layout::default(), &Settings::default(), sr, buf);
+                println!("\n== {sr} Hz, {buf}-frame buffers (all off: {baseline:.2} %) ==");
+                for &p in Pedal::ALL {
+                    if matches!(p, Pedal::Split | Pedal::Merge) {
+                        continue;
+                    }
+                    let mut s = Settings::default();
+                    match p {
+                        Pedal::Drive => s.drive.on = true,
+                        Pedal::Fuzz => s.fuzz.on = true,
+                        Pedal::Reverb => {
+                            s.reverb.on = true;
+                            s.reverb.decay = 1.0;
+                            s.reverb.mix = 1.0;
+                        }
+                        Pedal::Phaser => s.phaser.on = true,
+                        Pedal::Synth => s.synth.on = true,
+                        Pedal::Freeze => s.freeze.on = true,
+                        Pedal::Chorus => s.chorus.on = true,
+                        Pedal::Oct => s.oct.on = true,
+                        Pedal::Comp => s.comp.on = true,
+                        Pedal::Filter => s.filter.on = true,
+                        Pedal::Delay => s.delay.on = true,
+                        Pedal::Eq => s.eq.on = true,
+                        Pedal::Gate => s.gate.on = true,
+                        Pedal::Flanger => s.flanger.on = true,
+                        Pedal::Tremolo => s.tremolo.on = true,
+                        Pedal::Wah => s.wah.on = true,
+                        Pedal::Crush => s.bitcrusher.on = true,
+                        Pedal::Di => s.di.on = true,
+                        Pedal::Multiband => s.multiband.on = true,
+                        Pedal::Pitch => s.pitch.on = true,
+                        Pedal::Overdrive => s.overdrive.on = true,
+                        Pedal::Cab => s.cab.on = true,
+                        Pedal::Nam => s.nam.on = true,
+                        Pedal::Tuner | Pedal::Split | Pedal::Merge => {}
+                    }
+                    // The same pedal in every slot; the slot cost is the rise over the baseline.
+                    let order: Order = [p; SLOTS];
+                    let total = percent_of_a_core(order.into(), &s, sr, buf);
+                    let per_slot = ((total - baseline) / SLOTS as f64).max(0.0);
+                    println!("{:<10} {per_slot:>8.3} % of a core per slot", format!("{p:?}"));
+                }
+            }
+        }
     }
 
     /// Latency on one path without alignment (ADR 0046). Path A is the whole signal delayed by
@@ -3548,5 +3986,67 @@ mod delay_tests {
         };
         let db = 20.0 * (level(true) / level(false)).log10();
         assert!(db.abs() < 1.5, "{db}");
+    }
+}
+
+/// Gain staging (ADR 0052): each nonlinear pedal keeps its level slope, and the bypass is unity.
+#[cfg(test)]
+mod gain_staging_tests {
+    use super::*;
+    use crate::chain::{Layout, Pedal};
+    use std::f32::consts::TAU;
+
+    const SR: f32 = 48_000.0;
+    const FUNDAMENTAL: f32 = 55.0;
+    const DEFAULT: [Pedal; 7] = [Pedal::Comp, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq];
+
+    /// (gain dB, output RMS dBFS) for a sine at `peak_db` through `order`, measured over the
+    /// second second, after one second to settle.
+    fn run(order: [Pedal; 7], edit: impl Fn(&mut Settings), peak_db: f32) -> (f32, f32) {
+        let mut s = Settings::default();
+        edit(&mut s);
+        let mut board = Board::new(SR);
+        board.set_order(&Layout::from(order));
+        board.set_block(&s);
+        let amp = 10f32.powf(peak_db / 20.0);
+        let mut out = Vec::new();
+        for i in 0..(2.0 * SR) as usize {
+            let x = amp * (TAU * FUNDAMENTAL * i as f32 / SR).sin();
+            let mut y = [x];
+            board.process(&mut y);
+            if i >= SR as usize {
+                out.push(y[0] as f64);
+            }
+        }
+        let out_rms = (out.iter().map(|v| v * v).sum::<f64>() / out.len() as f64).sqrt();
+        let in_rms = amp as f64 / 2f64.sqrt();
+        let db = |g: f64| (20.0 * g.max(1e-12).log10()) as f32;
+        (db(out_rms) - db(in_rms), db(out_rms))
+    }
+
+    #[test]
+    fn bypass_is_unity_at_every_level() {
+        for peak in [-36.0, -24.0, -18.0, -12.0, -6.0] {
+            let (gain, _) = run(DEFAULT, |_| {}, peak);
+            assert!(gain.abs() < 0.01, "bypass gain {gain} dB at {peak} dBFS");
+        }
+    }
+
+    #[test]
+    fn the_compressor_adds_gain_when_quiet_and_takes_it_back_when_hot() {
+        let on = |s: &mut Settings| s.comp.on = true;
+        let (quiet, _) = run(DEFAULT, on, -36.0);
+        let (hot, _) = run(DEFAULT, on, -6.0);
+        assert!(quiet - hot > 15.0, "the compressor's slope is {} dB", quiet - hot);
+    }
+
+    #[test]
+    fn a_fuzz_sets_its_own_output_level() {
+        let order = [Pedal::Fuzz, Pedal::Oct, Pedal::Drive, Pedal::Filter, Pedal::Chorus, Pedal::Delay, Pedal::Eq];
+        let on = |s: &mut Settings| s.fuzz.on = true;
+        let (_, quiet_out) = run(order, on, -36.0);
+        let (_, hot_out) = run(order, on, -6.0);
+        // The input is 30 dB louder at the hot end, but the fuzz's output moves by under 12 dB.
+        assert!((hot_out - quiet_out).abs() < 12.0, "fuzz output moved {} dB", hot_out - quiet_out);
     }
 }
