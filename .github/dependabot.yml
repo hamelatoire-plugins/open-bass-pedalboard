@@ -1,0 +1,20 @@
+# Dependabot keeps the crates.io dependencies and the GitHub Actions versions current, weekly.
+# nice-plug is a git dependency pinned to a commit, which Dependabot doesn't move: the Update
+# nice-plug workflow does that.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      crates:
+        patterns: ['*']
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

@@ -33,7 +33,7 @@ jobs:
       release: ${{ steps.next.outputs.release }}
       build: ${{ steps.changes.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -104,7 +104,7 @@ jobs:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.version.outputs.build == 'true'
 
       - name: Install Linux dependencies
@@ -186,7 +186,7 @@ jobs:
           pluginkit -mv -p com.apple.AudioUnit-UI -p com.apple.AudioUnit
           exit 1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.build == 'true'
         with:
           name: open-bass-pedalboard-plugins-${{ matrix.name }}
@@ -251,7 +251,7 @@ jobs:
           [[ $(pkgutil --pkgs="$ids" | wc -l) -eq $(ls target/macos/packages | wc -l) ]] ||
             { echo "::error::Not every package left a receipt"; exit 1; }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
         with:
           name: open-bass-pedalboard-installer-macos
@@ -265,7 +265,7 @@ jobs:
           choco install innosetup -y --no-progress
           ./installer/windows/build.ps1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.build == 'true' && runner.os == 'Windows'
         with:
           name: open-bass-pedalboard-installer-windows
@@ -291,7 +291,7 @@ jobs:
       CLAP_VALIDATOR: clap-validator-0.4.1-127-g152b982
       PLUGINVAL: v1.0.4
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: open-bass-pedalboard-plugins-${{ matrix.name }}
           path: target/bundled
@@ -340,8 +340,8 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: open-bass-pedalboard-plugins-linux
           path: target/bundled
@@ -358,7 +358,7 @@ jobs:
           sudo apt-get remove -y open-bass-pedalboard
           ! test -e /usr/lib/clap/OpenBassPedalboard.clap
           ! test -e /usr/lib/vst3/OpenBassPedalboard.vst3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: open-bass-pedalboard-installer-linux-deb
           path: target/installer/*.deb
@@ -371,8 +371,8 @@ jobs:
     runs-on: ubuntu-22.04
     container: fedora:latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: open-bass-pedalboard-plugins-linux
           path: target/bundled
@@ -391,7 +391,7 @@ jobs:
           dnf remove -y open-bass-pedalboard
           ! test -e /usr/lib/clap/OpenBassPedalboard.clap
           ! test -e /usr/lib/vst3/OpenBassPedalboard.vst3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: open-bass-pedalboard-installer-linux-rpm
           path: target/installer/*.rpm
@@ -404,8 +404,8 @@ jobs:
     runs-on: ubuntu-22.04
     container: archlinux:latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: open-bass-pedalboard-plugins-linux
           path: target/bundled
@@ -427,7 +427,7 @@ jobs:
           pacman -R --noconfirm open-bass-pedalboard
           ! test -e /usr/lib/clap/OpenBassPedalboard.clap
           ! test -e /usr/lib/vst3/OpenBassPedalboard.vst3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: open-bass-pedalboard-installer-linux-arch
           path: target/installer/*.pkg.tar.zst
@@ -441,7 +441,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 

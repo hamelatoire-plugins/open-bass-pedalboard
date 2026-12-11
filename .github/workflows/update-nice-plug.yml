@@ -1,0 +1,74 @@
+# Keeps nice-plug current. Dependabot can't move a git dependency pinned to a commit, so this
+# job does: every Monday it reads the head of the Hamelatoire fork's `hamelatoire` branch
+# (upstream nice-plug plus our patches, synced daily, each result tagged so pins stay
+# reachable). If Cargo.toml pins something else, it opens a pull request that moves both
+# Cargo.toml files and Cargo.lock to it.
+#
+# A pull request opened with GITHUB_TOKEN doesn't trigger other workflows, so the job starts the
+# build on the branch itself (workflow_dispatch). Its checks land on the branch's commit, and
+# those are the ones the ruleset requires.
+name: Update nice-plug
+
+on:
+  schedule:
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare the pin with the fork
+        id: pin
+        run: |
+          latest=$(git ls-remote https://github.com/hamelatoire-plugins/nice-plug.git refs/heads/hamelatoire | cut -f1)
+          current=$(grep -E '^nice-plug = ' Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | grep -oE '[0-9a-f]{40}')
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "nice-plug pinned at ${current:0:7}, fork at ${latest:0:7}"
+          if [[ -n "$latest" && "$latest" != "$current" ]] && ! git ls-remote --exit-code origin "refs/heads/bot/nice-plug-${latest:0:7}" >/dev/null; then
+            echo "bump=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.pin.outputs.bump == 'true'
+
+      - name: Move the pin
+        if: steps.pin.outputs.bump == 'true'
+        env:
+          LATEST: ${{ steps.pin.outputs.latest }}
+        run: |
+          # Any nice-plug git source (upstream or the fork) becomes the fork at the latest commit.
+          for f in Cargo.toml xtask/Cargo.toml; do
+            sed -i -E "s#git = \"https://[^\"]*nice-plug(\.git)?\", rev = \"[0-9a-f]{40}\"#git = \"https://github.com/hamelatoire-plugins/nice-plug.git\", rev = \"$LATEST\"#" "$f"
+          done
+          cargo update -p nice-plug -p nice-plug-egui -p nice-plug-xtask
+          git diff --stat
+
+      - name: Open the pull request and start its build
+        if: steps.pin.outputs.bump == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.pin.outputs.latest }}
+          CURRENT: ${{ steps.pin.outputs.current }}
+        run: |
+          branch="bot/nice-plug-${LATEST:0:7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add Cargo.toml xtask/Cargo.toml Cargo.lock
+          git commit -m "Update nice-plug to ${LATEST:0:7}"
+          git push origin "$branch"
+          gh pr create --base "${{ github.event.repository.default_branch }}" --head "$branch" \
+            --title "Update nice-plug to ${LATEST:0:7}" \
+            --body "Moves nice-plug from \`${CURRENT:0:7}\` to \`${LATEST:0:7}\`, the head of [hamelatoire-plugins/nice-plug](https://github.com/hamelatoire-plugins/nice-plug) \`hamelatoire\`: upstream nice-plug plus our patches. Changes since the last pin: https://github.com/hamelatoire-plugins/nice-plug/compare/${CURRENT}...${LATEST}
+
+          Opened by the weekly Update nice-plug job. The build was started on this branch by the job itself, since a pull request opened by GitHub Actions doesn't trigger it. Check the plugin in a host before merging if the upstream changes touch the editor or the wrappers."
+          gh workflow run build.yml --ref "$branch"
