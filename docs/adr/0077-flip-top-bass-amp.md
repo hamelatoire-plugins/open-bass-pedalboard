@@ -35,7 +35,7 @@ The board already has an amp-style drive with a tone stack (ADR 0016, tightened 
 
 ## Proposed pedal (if option 1 is accepted)
 
-- **Position.** `Pedal` number 27, in the "AMP AND CAB" category of the effect picker, at the end of the numbers (ADR 0013). Number 26 is taken by a parallel plan for a sweepable-mid preamp and is not used here.
+- **Position.** `Pedal` number 27, in the "AMP AND CAB" category of the effect picker, at the end of the numbers (ADR 0013). Number 26 is taken by a parallel plan for a sweepable-mid preamp (ADR 0076) and is not used here.
 - **Controls.** Volume (output level), Drive (preamp gain, 0 to 36 dB), Bass (shelf at 100 Hz, ±12 dB), Treble (shelf at 3 kHz, ±12 dB), Sag (0 to 1, how much the rail drops under load). Footswitch as every pedal.
 - **Defaults.** Volume 0.7, Drive 0.3, Bass 0, Treble 0, Sag 0.5. Sag 0.5 is a guess for a default; the prototype's sag 0 and sag 1 bracket it.
 - **Voicing and DSP (what the prototype builds).**

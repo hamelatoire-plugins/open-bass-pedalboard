@@ -1,4 +1,4 @@
-//! Flip-top amp prototype for ADR 0074: test-only, nothing here ships.
+//! Flip-top amp prototype for ADR 0077: test-only, nothing here ships.
 //!
 //! The circuit is described generically: a single-ended tube preamp stage with a little
 //! bias (so it adds even harmonics), a passive-style two-control tone stack after it, a power
@@ -182,7 +182,7 @@ fn bass_shelf_curve_is_the_stated_boost() {
     assert!(c.magnitude_db(SR, 1_000.0).abs() < 0.5);
 }
 
-/// Prints the numbers ADR 0074 quotes. Run with `--ignored --nocapture`.
+/// Prints the numbers ADR 0077 quotes. Run with `--ignored --nocapture`.
 #[test]
 #[ignore]
 fn print_measurements() {
