@@ -31,7 +31,7 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # User presets (src/user_presets.rs, copied from Open Lo-fi, ADR 0016 there).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-dirs = "6"
+dirs = "7"
 # The update notice (ADR 0051): one GET of a small file on GitHub, only if the player turns it on. MIT or Apache-2.0.
 ureq = "3"
 

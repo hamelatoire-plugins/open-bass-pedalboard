@@ -8,6 +8,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # egui must stay on the version nice-plug-egui uses (see Cargo.toml), so it only moves
+    # together with nice-plug, never on its own.
+    ignore:
+      - dependency-name: egui
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
     groups:
       crates:
         patterns: ['*']
