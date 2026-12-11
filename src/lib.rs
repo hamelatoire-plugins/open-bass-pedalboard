@@ -1377,7 +1377,6 @@ impl Default for BassPedalboardParams {
                 mix: percent("Delay mix", d.delay.mix),
                 low_cut: FloatParam::new("Delay low cut", d.delay.low_cut_hz, FloatRange::Linear { min: 20.0, max: 150.0 })
                     .with_step_size(1.0)
-                    .with_unit(" Hz")
                     .with_value_to_string(Arc::new(|v| if v <= 20.5 { "flat".to_owned() } else { format!("{v:.0} Hz") })),
                 mode: EnumParam::new("Delay mode", if d.delay.bbd { DelayModeParam::Bbd } else { DelayModeParam::Digital }),
                 wobble: FloatParam::new("Delay wobble", d.delay.wobble, FloatRange::Linear { min: 0.0, max: 2.0 })

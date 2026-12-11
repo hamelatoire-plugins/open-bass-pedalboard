@@ -15,3 +15,4 @@ Logic and GarageBand only load Audio Units, and nice-plug doesn't build them. On
 
 - Never change the manufacturer or subtype code: hosts save them in projects to find the plugin again.
 - A clap-wrapper upgrade can change how the AU behaves, so bump the pinned tag deliberately and check `auval` and Logic.
+- The AU needs macOS 11 or later. Current Xcode's libc++ no longer builds for 10.13, which the VST3 and CLAP still target.

@@ -99,7 +99,8 @@ jobs:
           - { name: windows, os: windows-latest }
           - { name: linux, os: ubuntu-22.04 }
           # Built for both Apple Silicon and Intel, then joined into one universal bundle.
-          - { name: macos-universal, os: macos-latest }
+          # Runs on the org's self-hosted Mac (label macos-native), which needs Xcode installed.
+          - { name: macos-universal, os: [self-hosted, macos-native] }
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -147,9 +148,10 @@ jobs:
           fi
 
       # Logic and GarageBand only load Audio Units, so macOS also gets the CLAP wrapped as an AU.
+      # macOS 11 at least: current Xcode's libc++ refuses to build clap-wrapper for 10.13.
       - name: Build the Audio Unit
         if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
-        run: MACOSX_DEPLOYMENT_TARGET=10.13 ./au/build.sh
+        run: MACOSX_DEPLOYMENT_TARGET=11.0 ./au/build.sh
 
       # auval is Apple's own check, the one Logic runs before it lists an Audio Unit.
       - name: Validate the Audio Unit
@@ -159,6 +161,30 @@ jobs:
           cp -R target/bundled/*.component ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           auval -v aufx Bpdl Hmlt
+
+      # The AUv3 (ADR 0073): the same CLAP as an app extension inside a host app. It needs
+      # Xcode, which the macOS runner has.
+      - name: Build the AUv3
+        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        run: ./au/build-auv3.sh
+
+      # macOS registers an AUv3 from its host app, so register the app's extension before auval.
+      - name: Validate the AUv3
+        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        run: |
+          app=$(ls -d target/bundled/*" AUv3.app")
+          cp -R "$app" /Applications/
+          installed="/Applications/$(basename "$app")"
+          pluginkit -a "$installed"/Contents/PlugIns/*.appex
+          open -g "$installed" && sleep 5 && osascript -e "quit app \"$installed\"" || true
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          for attempt in 1 2 3; do
+            auval -v aufx Bpd3 Hmlt && exit 0
+            echo "auval attempt $attempt failed; waiting for the registration"
+            sleep 10
+          done
+          pluginkit -mv -p com.apple.AudioUnit-UI -p com.apple.AudioUnit
+          exit 1
 
       - uses: actions/upload-artifact@v4
         if: needs.version.outputs.build == 'true'
@@ -174,13 +200,35 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: ./installer/macos/build.sh --version "$VERSION"
 
-      # Installs the package on this throwaway runner, first without the CLAP to check that
-      # the format choices work, then whole, and checks that every bundle is in its folder.
+      # Checks that every component package holds one bundle for its folder. Then, where sudo
+      # needs no password (a throwaway runner), installs the package, first without the CLAP to
+      # check that the format choices work, then whole, and checks every bundle is in its folder.
+      # The self-hosted Mac asks for a password, and installing there would change that Mac.
       - name: Check the macOS installer
         if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
         run: |
           pkg=$(ls target/installer/*-macos.pkg)
           installer -pkginfo -pkg "$pkg"
+          paths=()
+          for component in target/macos/packages/*.pkg; do
+            case $component in
+              */vst3.pkg) folder=/Library/Audio/Plug-Ins/VST3 ;;
+              */clap.pkg) folder=/Library/Audio/Plug-Ins/CLAP ;;
+              */au.pkg) folder=/Library/Audio/Plug-Ins/Components ;;
+              */auv3.pkg) folder=/Applications ;;
+              *) echo "::error::No folder for $component"; exit 1 ;;
+            esac
+            # ._ entries carry the bundle's extended attributes, not files of their own.
+            bundles=$(pkgutil --payload-files "$component" | grep -E '^\./[^/]+\.(vst3|clap|component|app)$' | grep -v '^\./\._' || true)
+            [[ -n $bundles && $(wc -l <<< "$bundles") -eq 1 ]] || { echo "::error::$component should hold one bundle"; exit 1; }
+            paths+=("$folder/${bundles#./}")
+          done
+          printf '%s\n' "${paths[@]}"
+
+          if ! sudo -n true 2>/dev/null; then
+            echo "::notice::No passwordless sudo on this runner: the package was checked without installing it"
+            exit 0
+          fi
           ids='com\.hamelatoire\.open-bass-pedalboard\..*'
           cat > "$RUNNER_TEMP/changes.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -197,16 +245,7 @@ jobs:
           for id in $(cat "$RUNNER_TEMP/partial.txt"); do sudo pkgutil --forget "$id" >/dev/null; done
 
           sudo installer -pkg "$pkg" -target /
-          for component in target/macos/packages/*.pkg; do
-            case $component in
-              */vst3.pkg) folder=VST3 ;;
-              */clap.pkg) folder=CLAP ;;
-              */au.pkg) folder=Components ;;
-            esac
-            bundles=$(pkgutil --payload-files "$component" | grep -E '^\./[^/]+\.(vst3|clap|component)$')
-            [[ $(wc -l <<< "$bundles") -eq 1 ]] || { echo "::error::$component should hold one bundle"; exit 1; }
-            path="/Library/Audio/Plug-Ins/$folder/${bundles#./}"
-            echo "$path"
+          for path in "${paths[@]}"; do
             test -f "$path/Contents/Info.plist" || { echo "::error::$path is missing"; exit 1; }
           done
           [[ $(pkgutil --pkgs="$ids" | wc -l) -eq $(ls target/macos/packages | wc -l) ]] ||
