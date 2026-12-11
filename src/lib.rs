@@ -155,6 +155,22 @@ fn store_max(atomic: &AtomicF32, value: f32) {
     }
 }
 
+/// A frequency typed or shown as "190 Hz", "5.7 kHz" or a bare number, in Hz. Hosts turn a
+/// knob's text back into a value with this (CLAP's `text_to_value`, VST3's string conversion).
+fn parse_hz(s: &str) -> Option<f32> {
+    let s = s.trim().to_ascii_lowercase();
+    let (number, scale) = match s.strip_suffix("khz") {
+        Some(n) => (n, 1_000.0),
+        None => (s.strip_suffix("hz").unwrap_or(&s), 1.0),
+    };
+    number.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v * scale)
+}
+
+/// The 0 to 1 knob value that `hz_of` maps to `hz`, for a log mapping `hz = lo * ratio^v`.
+fn log_knob(hz: f32, lo: f32, ratio: f32) -> f32 {
+    ((hz.max(1e-3) / lo).ln() / ratio.ln()).clamp(0.0, 1.0)
+}
+
 fn percent(name: &str, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_smoother(SmoothingStyle::Linear(30.0))
@@ -1284,7 +1300,8 @@ impl Default for BassPedalboardParams {
             expr: ExpressionParams {
                 value: percent("Expression", 0.0),
                 target: IntParam::new("Expression target", 0, IntRange::Linear { min: 0, max: expression::TARGETS.len() as i32 })
-                    .with_value_to_string(Arc::new(|v| expression::target_name(v).to_owned())),
+                    .with_value_to_string(Arc::new(|v| expression::target_name(v).to_owned()))
+                    .with_string_to_value(Arc::new(|s| (0..=expression::TARGETS.len() as i32).find(|&v| expression::target_name(v).eq_ignore_ascii_case(s.trim())).or_else(|| s.trim().parse().ok()))),
                 heel: percent("Expression heel", 0.0),
                 toe: percent("Expression toe", 1.0),
                 curve: FloatParam::new("Expression curve", 1.0, FloatRange::Linear { min: 0.25, max: 4.0 })
@@ -1359,6 +1376,9 @@ impl Default for BassPedalboardParams {
                     .with_smoother(SmoothingStyle::Linear(30.0))
                     .with_value_to_string(Arc::new(|v| {
                         if v >= 0.999 { "flat".to_owned() } else { format!("{:.0} Hz", pedals::chorus_low_cut_hz(v)) }
+                    }))
+                    .with_string_to_value(Arc::new(|s| {
+                        if s.trim().eq_ignore_ascii_case("flat") { Some(1.0) } else { parse_hz(s).map(|hz| log_knob(hz, 500.0, 20.0 / 500.0)) }
                     })),
             },
             delay: DelayParams {
@@ -1374,7 +1394,8 @@ impl Default for BassPedalboardParams {
                 mix: percent("Delay mix", d.delay.mix),
                 low_cut: FloatParam::new("Delay low cut", d.delay.low_cut_hz, FloatRange::Linear { min: 20.0, max: 150.0 })
                     .with_step_size(1.0)
-                    .with_value_to_string(Arc::new(|v| if v <= 20.5 { "flat".to_owned() } else { format!("{v:.0} Hz") })),
+                    .with_value_to_string(Arc::new(|v| if v <= 20.5 { "flat".to_owned() } else { format!("{v:.0} Hz") }))
+                    .with_string_to_value(Arc::new(|s| if s.trim().eq_ignore_ascii_case("flat") { Some(20.0) } else { parse_hz(s) })),
                 mode: EnumParam::new("Delay mode", if d.delay.bbd { DelayModeParam::Bbd } else { DelayModeParam::Digital }),
                 wobble: FloatParam::new("Delay wobble", d.delay.wobble, FloatRange::Linear { min: 0.0, max: 2.0 })
                     .with_unit(" %")
@@ -1487,7 +1508,8 @@ impl Default for BassPedalboardParams {
                 decay: percent("Reverb decay", d.reverb.decay),
                 tone: percent("Reverb tone", d.reverb.tone),
                 low_cut: FloatParam::new("Reverb low cut", d.reverb.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
-                    .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v)))),
+                    .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", effects::reverb_low_cut_hz(v))))
+                    .with_string_to_value(Arc::new(|s| parse_hz(s).map(|hz| log_knob(hz, 20.0, 25.0)))),
                 mix: percent("Reverb mix", d.reverb.mix),
                 legacy_engine: EnumParam::new("Reverb network (v1)", effects::ReverbEngine::Dense).hide(),
                 duck: percent("Reverb duck", d.reverb.duck),
@@ -1522,7 +1544,8 @@ impl Default for BassPedalboardParams {
                     FloatRange::Skewed { min: 1_000.0, max: 22_000.0, factor: FloatRange::skew_factor(-1.0) },
                 )
                 .with_smoother(SmoothingStyle::Logarithmic(30.0))
-                .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", v / 1_000.0))),
+                .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", v / 1_000.0)))
+                .with_string_to_value(Arc::new(|s| parse_hz(if s.to_ascii_lowercase().contains("hz") { s.to_owned() } else { format!("{s} kHz") }.as_str()))),
                 mix: percent("Bitcrusher mix", d.bitcrusher.mix),
                 lows: percent("Bitcrusher lows", d.bitcrusher.lows),
                 level: db_param("Bitcrusher level", d.bitcrusher.level_db, -24.0, 12.0),
@@ -1613,9 +1636,11 @@ impl Default for BassPedalboardParams {
                 mix: percent("Cab mix", d.cab.mix),
                 level: db_param("Cab level", d.cab.level_db, -24.0, 12.0),
                 low_cut: FloatParam::new("Cab low cut", d.cab.low_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
-                    .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", amp::cab_low_cut_hz(v)))),
+                    .with_value_to_string(Arc::new(|v| format!("{:.0} Hz", amp::cab_low_cut_hz(v))))
+                    .with_string_to_value(Arc::new(|s| parse_hz(s).map(|hz| log_knob(hz, 20.0, 10.0)))),
                 high_cut: FloatParam::new("Cab high cut", d.cab.high_cut, FloatRange::Linear { min: 0.0, max: 1.0 })
-                    .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", amp::cab_high_cut_hz(v) / 1000.0))),
+                    .with_value_to_string(Arc::new(|v| format!("{:.1} kHz", amp::cab_high_cut_hz(v) / 1000.0)))
+                    .with_string_to_value(Arc::new(|s| parse_hz(if s.to_ascii_lowercase().contains("hz") { s.to_owned() } else { format!("{s} kHz") }.as_str()).map(|hz| log_knob(hz, 2_000.0, 8.0)))),
                 cab_type: EnumParam::new("Cab speaker", CabTypeParam::from_index(d.cab.cab_type)),
                 enclosure: EnumParam::new("Cab enclosure", CabEnclosureParam::from_index(d.cab.enclosure)),
                 mic: EnumParam::new("Cab mic", CabMicParam::from_index(d.cab.mic)),
@@ -2187,6 +2212,23 @@ mod tests {
         for id in ["eq_b50", "eq_b120", "eq_b400", "eq_b500", "eq_b800", "eq_b4k5", "eq_b10k"] {
             let (_, ptr, _) = map.iter().find(|(i, _, _)| i == id).unwrap_or_else(|| panic!("{id} is gone"));
             assert!(unsafe { ptr.flags() }.contains(ParamFlags::HIDDEN), "{id}");
+        }
+    }
+
+    #[test]
+    fn every_parameter_reads_back_the_text_it_shows() {
+        // What clap-validator's param-conversions test does: show each value as text, with its
+        // unit, and read that text back. A host does the same when you type into a parameter.
+        let params = BassPedalboardParams::default();
+        for (id, ptr, _) in params.param_map() {
+            for i in 0..=20 {
+                let v = i as f32 / 20.0;
+                let text = unsafe { ptr.normalized_value_to_string(v, true) };
+                let back = unsafe { ptr.string_to_normalized_value(&text) };
+                assert!(back.is_some(), "{id}: '{text}' doesn't read back");
+                let again = unsafe { ptr.normalized_value_to_string(back.unwrap(), true) };
+                assert_eq!(again, text, "{id}: '{text}' reads back as '{again}'");
+            }
         }
     }
 
