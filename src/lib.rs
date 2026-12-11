@@ -52,6 +52,9 @@ mod host_tests;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
+// Test-only tone preamp prototype (ADR 0076): nothing here ships.
+#[cfg(test)]
+mod tone_preamp_research;
 // Expression pedal mapping (ADR 0060): the source, the calibration and the target table.
 pub mod expression;
 // Keyboard control and contrast arithmetic for the editor (ADR 0068).
