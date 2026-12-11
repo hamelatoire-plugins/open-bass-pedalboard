@@ -140,12 +140,10 @@ impl PitchShifter {
         self.written = 0;
     }
 
-    /// Runs one frame through the shifter, in place. Off, it's a bit-exact bypass.
+    /// Runs one frame through the shifter, in place. Off, it passes the input through one
+    /// latency late, bit for bit, so the host's latency doesn't move with the footswitch (ADR 0078).
     pub fn process(&mut self, frame: &mut Frame, n: usize) {
         let fade = self.fade.next();
-        if fade == 0.0 {
-            return;
-        }
         let channels = n.min(MAX_CHANNELS);
         let mut clean = [0.0f32; MAX_CHANNELS];
         let mut sum = 0.0;
@@ -158,6 +156,23 @@ impl PitchShifter {
         self.input[slot] = clean;
         self.mono[slot] = sum / channels.max(1) as f32;
         self.written += 1;
+        if fade == 0.0 {
+            // Off: the input, one latency late. The marks and grains wait at the sample being
+            // emitted, so when it comes back on they start from the input it has kept.
+            let emit = self.written - 1 - self.latency() as i64;
+            for c in 0..channels {
+                frame[c] = if emit >= 0 { self.input[self.slot(emit)][c] } else { 0.0 };
+            }
+            if emit >= 0 {
+                let e = self.slot(emit);
+                self.output[e] = [0.0; MAX_CHANNELS];
+                self.norm[e] = 0.0;
+            }
+            self.mark_count = 0;
+            self.next_mark = emit.max(0) as f64;
+            self.synth = emit.max(0) as f64;
+            return;
+        }
 
         if (self.written as usize) % HOP == 0 {
             self.track();
@@ -181,7 +196,7 @@ impl PitchShifter {
         }
         for c in 0..channels {
             let shifted = (1.0 - self.mix) * dry[c] + self.mix * wet[c];
-            frame[c] += (self.level * shifted - frame[c]) * fade;
+            frame[c] = dry[c] + (self.level * shifted - dry[c]) * fade;
         }
     }
 
@@ -426,14 +441,18 @@ mod tests {
     }
 
     #[test]
-    fn off_is_a_bit_exact_bypass() {
+    fn off_is_a_bit_exact_bypass_one_latency_late() {
+        // Off, the input comes out unchanged, delayed by the latency the host is told, so that
+        // doesn't move with the footswitch (ADR 0078).
         let mut shifter = PitchShifter::new(SR);
         shifter.set(&PitchSettings { on: false, ..settings(12.0) });
+        let late = shifter.latency();
+        let x = |i: usize| (i as f32 * 0.02).sin();
         for i in 0..10_000 {
-            let x = (i as f32 * 0.02).sin();
-            let mut frame = [x, -x];
+            let mut frame = [x(i), -x(i)];
             shifter.process(&mut frame, 2);
-            assert_eq!(frame, [x, -x]);
+            let want = if i >= late { x(i - late) } else { 0.0 };
+            assert_eq!(frame, [want, -want], "sample {i}");
         }
     }
 
