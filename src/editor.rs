@@ -245,24 +245,49 @@ impl Files {
 struct Meters {
     input: [f32; 2],
     output: [f32; 2],
+    /// The input's peak hold, per channel: it holds for `HOLD_SECONDS`, then falls like the bar.
+    input_hold: [f32; 2],
+    hold_for: [f32; 2],
+    /// Seconds left on the input's clip light (ADR 0068: lit as well as red).
+    clip_for: f32,
     last: Option<Instant>,
 }
 
+/// The input peak above which the clip light lights, in dBFS.
+const CLIP_DB: f32 = -1.0;
+const HOLD_SECONDS: f32 = 1.5;
+const CLIP_SECONDS: f32 = 1.5;
+
 impl Default for Meters {
     fn default() -> Self {
-        Self { input: [FLOOR_DB; 2], output: [FLOOR_DB; 2], last: None }
+        Self { input: [FLOOR_DB; 2], output: [FLOOR_DB; 2], input_hold: [FLOOR_DB; 2], hold_for: [0.0; 2], clip_for: 0.0, last: None }
     }
 }
 
 impl Meters {
     fn update(&mut self, shared: &Shared) {
         let now = Instant::now();
-        let fall = self.last.map_or(0.0, |t| (now - t).as_secs_f32()) * FALL_DB_PER_SECOND;
+        let secs = self.last.map_or(0.0, |t| (now - t).as_secs_f32());
+        let fall = secs * FALL_DB_PER_SECOND;
         self.last = Some(now);
         for c in 0..2 {
-            self.input[c] = (self.input[c] - fall).max(shared.input_peak[c].swap(FLOOR_DB, Ordering::Relaxed));
+            let peak = shared.input_peak[c].swap(FLOOR_DB, Ordering::Relaxed);
+            self.input[c] = (self.input[c] - fall).max(peak);
+            if self.input[c] >= self.input_hold[c] {
+                self.input_hold[c] = self.input[c];
+                self.hold_for[c] = HOLD_SECONDS;
+            } else {
+                self.hold_for[c] = (self.hold_for[c] - secs).max(0.0);
+                if self.hold_for[c] == 0.0 {
+                    self.input_hold[c] = (self.input_hold[c] - fall).max(self.input[c]);
+                }
+            }
+            if peak >= CLIP_DB {
+                self.clip_for = CLIP_SECONDS;
+            }
             self.output[c] = (self.output[c] - fall).max(shared.output_peak[c].swap(FLOOR_DB, Ordering::Relaxed));
         }
+        self.clip_for = (self.clip_for - secs).max(0.0);
     }
 }
 
@@ -749,14 +774,14 @@ fn pedalboard(ui: &mut egui::Ui, setter: &ParamSetter, area: Rect, p: &BassPedal
     let input = Pos2::new(in_rect.right(), input_y);
     let output = Pos2::new(out_rect.left(), output_y);
     page_cables(ui, &slots, &rows, input, output, gap, row_gap, split_merge);
-    io_column(ui, setter, in_rect, "INPUT", &p.input, "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one. Nominal: a bass DI that peaks near -12 dBFS", &meters.input, shared, input_y, true, None, Some(p), &[]);
+    input_column(ui, setter, in_rect, p, meters, shared, input_y);
     let tools = [
         (&p.rumble, "RUMBLE", "Rumble filter: a 20 Hz high-pass that takes out the sub-bass rumble, and leaves the low E and B alone"),
         (&p.mono_low, "MONO LOW", "Mono below 120 Hz: sums the low end of both channels. Out-of-phase stereo basses cancel when summed, so use it for a mono bass"),
         (&p.small_speaker, "SMALL SPK", "Small speaker: adds harmonics that follow the note, so the bass reads on a phone or laptop speaker. Listen before using it with a full rig"),
         (&p.headphones, "PHONES", "Headphones: crossfeed, so a little of each channel reaches the other ear as it does from speakers, and a mono bass keeps its level"),
     ];
-    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), None, &tools);
+    io_column(ui, setter, out_rect, "OUTPUT", &p.output, "The level out of the last pedal", &meters.output, shared, output_y, false, Some(&p.auto_gain), &tools);
 
     if rows.is_empty() {
         // An empty path says so, and how to fill it.
@@ -1696,7 +1721,6 @@ fn io_column(
     jack_y: f32,
     jack_right: bool,
     auto: Option<&BoolParam>,
-    tuner: Option<&BassPedalboardParams>,
     toggles: &[(&BoolParam, &str, &str)],
 ) {
     let painter = ui.painter();
@@ -1709,10 +1733,6 @@ fn io_column(
 
     // Auto gain's switch, with the gain it's applying (ADR 0022).
     let mut meters_top = knob_area.bottom() + 16.0;
-    if let Some(p) = tuner {
-        let height = input_tuner(ui, setter, knob_area.bottom() + 2.0, rect, p, shared);
-        meters_top = knob_area.bottom() + 2.0 + height + 14.0;
-    }
     if let Some(auto) = auto {
         let on = auto.value();
         let button = Rect::from_center_size(Pos2::new(rect.center().x, knob_area.bottom() + 8.0), Vec2::new(rect.width() - 16.0, 20.0));
@@ -2508,74 +2528,184 @@ fn empty_slot(ui: &egui::Ui, rect: Rect, number: usize) {
     painter.text(centre + Vec2::new(0.0, 34.0), Align2::CENTER_CENTER, "Click to choose an effect", FontId::proportional(11.0), if hovered { LABEL } else { DIM });
 }
 
-/// The built-in tuner, in the Input column (ADR 0026): the note and how far off it is, the TUNE
-/// footswitch and MUTE or THRU. It hears the bass before any pedal. Returns the height it took.
-fn input_tuner(ui: &mut egui::Ui, setter: &ParamSetter, top: f32, column: Rect, p: &BassPedalboardParams, shared: &Shared) -> f32 {
+/// The Input column (ADR 0026, ADR 0049, ADR 0068): the built-in tuner first in the chain, which
+/// hears the bass before any pedal, then TUNE and MUTE, the A4 reference, and the input meter with
+/// the LEVEL knob beside it. The meter and knob match the Output column's, so the two read as a pair.
+fn input_column(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, p: &BassPedalboardParams, meters: &Meters, shared: &Shared, jack_y: f32) {
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 10.0, BODY);
+    painter.rect_stroke(rect, 10.0, Stroke::new(1.0, GRID), StrokeKind::Inside);
+    painter.text(Pos2::new(rect.center().x, rect.top() + 12.0), Align2::CENTER_TOP, "INPUT", FontId::proportional(13.0), TEXT);
+
+    // The tuner display: the note, its octave, the stretch-fit cents and a needle for -50 to +50.
     let on = p.tuner.on.value();
-    let screen_rect = Rect::from_min_size(Pos2::new(column.left() + 8.0, top), Vec2::new(column.width() - 16.0, 44.0));
-    let painter = ui.painter_at(screen_rect);
-    painter.rect_filled(screen_rect, 6.0, SCREEN);
+    let screen = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.top() + 30.0), Vec2::new(rect.width() - 16.0, 94.0));
+    painter.rect_filled(screen, 6.0, SCREEN);
     let hz = if on { shared.tuner_hz.load(Ordering::Relaxed) } else { 0.0 };
     let fit_hz = if on { shared.tuner_fit_hz.load(Ordering::Relaxed) } else { 0.0 };
     let reference = shared.tuner_reference_hz.load(Ordering::Relaxed).max(1.0);
+    // The last note held, so the display never goes blank once a note has been played (dimmed).
+    let memory = ui.scope_id().with("tuner-last");
+    let last: Option<(&'static str, i32)> = ui.data(|d| d.get_temp(memory));
+    let center = screen.center().x;
     if hz > 0.0 {
         // The needle is the fast reading (ADR 0026). The number is the stretch fit's, once the
         // note has held for 0.4 s (ADR 0049); until then it shows a dash.
         let needle = note_at(hz, reference);
-        let needle_cents = needle.2;
         let fit = (fit_hz > 0.0).then(|| note_at(fit_hz, reference));
         let (name, octave) = fit.map_or((needle.0, needle.1), |(n, o, _)| (n, o));
-        let shown = fit.map_or(needle_cents, |(_, _, c)| c);
+        ui.data_mut(|d| d.insert_temp(memory, (name, octave)));
+        let shown = fit.map_or(needle.2, |(_, _, c)| c);
         let color = tune_color(shown);
-        painter.text(Pos2::new(screen_rect.center().x - 4.0, screen_rect.top() + 17.0), Align2::CENTER_CENTER, name, FontId::proportional(22.0), color);
-        painter.text(Pos2::new(screen_rect.center().x + 12.0, screen_rect.top() + 21.0), Align2::LEFT_CENTER, octave.to_string(), FontId::proportional(10.0), LABEL);
+        painter.text(Pos2::new(center - 3.0, screen.top() + 32.0), Align2::CENTER_CENTER, name, FontId::proportional(32.0), color);
+        painter.text(Pos2::new(center + 15.0, screen.top() + 26.0), Align2::LEFT_CENTER, octave.to_string(), FontId::proportional(11.0), LABEL);
         let (text, text_color) = match fit {
             Some((_, _, c)) => (format!("{c:+.1} c"), color),
             None => ("-- c".to_owned(), LABEL),
         };
-        painter.text(Pos2::new(screen_rect.right() - 6.0, screen_rect.top() + 7.0), Align2::RIGHT_CENTER, text, FontId::proportional(10.0), text_color);
-        // A needle for -50 to +50 cents, from the fast reading.
-        let bar = Rect::from_min_max(Pos2::new(screen_rect.left() + 6.0, screen_rect.bottom() - 9.0), Pos2::new(screen_rect.right() - 6.0, screen_rect.bottom() - 5.0));
+        painter.text(Pos2::new(center, screen.top() + 56.0), Align2::CENTER_CENTER, text, FontId::proportional(11.0), text_color);
+        let bar = Rect::from_min_max(Pos2::new(screen.left() + 6.0, screen.bottom() - 14.0), Pos2::new(screen.right() - 6.0, screen.bottom() - 8.0));
         painter.rect_filled(bar, 2.0, Color32::from_gray(30));
-        painter.line_segment([Pos2::new(bar.center().x, bar.top() - 2.0), Pos2::new(bar.center().x, bar.bottom() + 1.0)], Stroke::new(1.0, DIM));
-        let x = bar.center().x + (needle_cents / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
-        painter.line_segment([Pos2::new(x, bar.top() - 3.0), Pos2::new(x, bar.bottom() + 2.0)], Stroke::new(3.0, tune_color(needle_cents)));
+        painter.line_segment([Pos2::new(bar.center().x, bar.top() - 3.0), Pos2::new(bar.center().x, bar.bottom() + 3.0)], Stroke::new(1.0, DIM));
+        let x = bar.center().x + (needle.2 / 50.0).clamp(-1.0, 1.0) * bar.width() / 2.0;
+        painter.line_segment([Pos2::new(x, bar.top() - 4.0), Pos2::new(x, bar.bottom() + 4.0)], Stroke::new(3.0, tune_color(needle.2)));
     } else {
-        painter.text(screen_rect.center(), Align2::CENTER_CENTER, if on { "play a note" } else { "TUNER" }, FontId::proportional(10.0), DIM);
+        // Not tuning: the last note, dimmed, or a dash before any note; a hint while it waits.
+        let (name, octave) = last.map_or(("--", String::new()), |(n, o)| (n, o.to_string()));
+        painter.text(Pos2::new(center - 3.0, screen.top() + 32.0), Align2::CENTER_CENTER, name, FontId::proportional(32.0), DIM);
+        painter.text(Pos2::new(center + 15.0, screen.top() + 26.0), Align2::LEFT_CENTER, octave, FontId::proportional(11.0), DIM);
+        let hint = if on { "play a note" } else { "tuner off" };
+        painter.text(Pos2::new(center, screen.top() + 56.0), Align2::CENTER_CENTER, hint, FontId::proportional(10.0), DIM);
+        let bar = Rect::from_min_max(Pos2::new(screen.left() + 6.0, screen.bottom() - 14.0), Pos2::new(screen.right() - 6.0, screen.bottom() - 8.0));
+        painter.rect_filled(bar, 2.0, Color32::from_gray(24));
     }
-    let tune = Rect::from_min_size(Pos2::new(screen_rect.left(), screen_rect.bottom() + 4.0), Vec2::new(screen_rect.width(), 20.0));
-    let text = egui::RichText::new("TUNE").size(10.0).color(if on { Color32::BLACK } else { LABEL });
-    if ui
-        .put(tune, egui::Button::new(text).fill(if on { TUNER } else { Color32::from_gray(40) }))
-        .on_hover_text("The tuner, always first in the chain: it hears your bass before any pedal, down to a five-string's low B")
-        .clicked()
-    {
+    let _ = ui.interact(screen, ui.scope_id().with("tuner-display"), Sense::hover()).on_hover_text(
+        "The tuner, always first in the chain: it hears your bass before any pedal, down to a five-string's low B. The needle is -50 to +50 cents: green within half a cent, amber within 5, red past that",
+    );
+
+    // TUNE: a lit button that also says ON, so its state isn't colour alone (ADR 0068).
+    let tune = Rect::from_min_size(Pos2::new(screen.left(), screen.bottom() + 5.0), Vec2::new(screen.width(), 26.0));
+    let (label, fill, ink, stroke) = if on {
+        ("TUNE: ON", TUNER, Color32::BLACK, Stroke::new(2.0, TEXT))
+    } else {
+        ("TUNE: OFF", Color32::from_gray(40), LABEL, Stroke::new(1.0, GRID))
+    };
+    let response = ui
+        .put(
+            tune,
+            egui::Button::new(egui::RichText::new(label).size(10.0).strong().color(ink))
+                .fill(fill)
+                .stroke(stroke)
+                .wrap_mode(egui::TextWrapMode::Extend),
+        )
+        .on_hover_text("Turn the tuner on or off. It sits first in the chain, before any pedal");
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, "Tuner, TUNE"));
+    if response.clicked() {
         set(setter, &p.tuner.on, !on);
     }
-    let mute = p.tuner.mute.value();
-    let switch = Rect::from_min_size(Pos2::new(screen_rect.left(), tune.bottom() + 3.0), Vec2::new(screen_rect.width(), 16.0));
-    let text = egui::RichText::new(if mute { "MUTE" } else { "THRU" }).size(9.0).color(if on { TEXT } else { LABEL });
-    if ui
-        .put(switch, egui::Button::new(text).fill(Color32::from_gray(34)))
-        .on_hover_text("MUTE silences the board while the tuner is on, as a tuner pedal does. THRU lets the bass through. Click to switch")
-        .clicked()
-    {
-        set(setter, &p.tuner.mute, !mute);
+
+    // MUTE, a small switch beside TUNE's row: it silences the board while the tuner is on.
+    let mute_row = Rect::from_min_size(Pos2::new(screen.left(), tune.bottom() + 4.0), Vec2::new(screen.width(), 16.0));
+    let mut mute = p.tuner.mute.value();
+    let response = ui
+        .put(mute_row, egui::Checkbox::new(&mut mute, egui::RichText::new("MUTE").size(9.0).color(LABEL)))
+        .on_hover_text("Mute while tuning: silences the board while the tuner is on, as a tuner pedal does. Untick it to let the bass through");
+    if response.changed() {
+        set(setter, &p.tuner.mute, mute);
     }
-    // The A4 reference (ADR 0049), 430 to 450 Hz.
-    let reference_row = Rect::from_min_size(Pos2::new(screen_rect.left(), switch.bottom() + 3.0), Vec2::new(screen_rect.width(), 16.0));
+
+    // The A4 reference (ADR 0049), 430 to 450 Hz: a setting, so smaller, and labelled.
+    let a4_row = Rect::from_min_size(Pos2::new(screen.left(), mute_row.bottom() + 4.0), Vec2::new(screen.width(), 18.0));
     let mut a4 = p.tuner.reference.value();
-    let changed = ui
-        .put(
-            reference_row,
-            egui::DragValue::new(&mut a4).range(430.0..=450.0).speed(0.1).fixed_decimals(1).suffix(" Hz"),
-        )
-        .on_hover_text("The A4 the tuner measures against: 440 Hz by default. Drag to change it")
-        .changed();
-    if changed {
+    let response = ui
+        .scope(|ui| {
+            // Smaller text, for the setting only: the style change stays inside this scope.
+            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+            ui.put(
+                a4_row,
+                egui::DragValue::new(&mut a4)
+                    .range(430.0..=450.0)
+                    .speed(0.1)
+                    .custom_formatter(|v, _| if v.fract().abs() < 0.05 { format!("A4 = {v:.0} Hz") } else { format!("A4 = {v:.1} Hz") })
+                    .custom_parser(|s| s.trim().trim_start_matches("A4").trim_start_matches('=').trim().trim_end_matches("Hz").trim().parse::<f64>().ok()),
+            )
+        })
+        .inner
+        .on_hover_text("The reference pitch the tuner measures against, A4 in Hz: 440 by default. Drag, or type a value from 430 to 450");
+    if response.changed() {
         set(setter, &p.tuner.reference, a4);
     }
-    reference_row.bottom() - top
+
+    // The meter and the LEVEL knob side by side, under the tuner.
+    let top = a4_row.bottom() + 14.0;
+    let channels = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
+    let bars = Rect::from_min_max(
+        Pos2::new(rect.left() + 26.0, top + 16.0),
+        Pos2::new(rect.left() + 48.0, (rect.bottom() - 44.0).min(top + 16.0 + 190.0)),
+    );
+    let y_of = |db: f32| bars.bottom() - ((db - METER_MIN) / (METER_MAX - METER_MIN)).clamp(0.0, 1.0) * bars.height();
+    for db in [0.0, -12.0, -24.0, -36.0, -48.0] {
+        let y = y_of(db);
+        painter.line_segment([Pos2::new(bars.left() - 5.0, y), Pos2::new(bars.left() - 2.0, y)], Stroke::new(1.0, DIM));
+        painter.text(Pos2::new(bars.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{db:.0}"), FontId::proportional(8.5), DIM);
+    }
+    let width = (bars.width() - 3.0 * (channels - 1) as f32) / channels as f32;
+    for (c, &db) in meters.input[..channels].iter().enumerate() {
+
+        let left = bars.left() + c as f32 * (width + 3.0);
+        let bar = Rect::from_min_max(Pos2::new(left, bars.top()), Pos2::new(left + width, bars.bottom()));
+        painter.rect_filled(bar, 2.0, SCREEN);
+        // Green, then amber from -6 dB, then red over 0 dB.
+        for (from, to, color) in [(METER_MIN, -6.0, LEVEL), (-6.0, 0.0, WARM), (0.0, METER_MAX, HOT)] {
+            if db > from {
+                let top = y_of(db.min(to));
+                painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), top), Pos2::new(bar.right(), y_of(from))), 1.0, color);
+            }
+        }
+        // The peak hold: a line that stays a moment at the loudest level, then falls.
+        let hold = meters.input_hold[c];
+        if hold > METER_MIN {
+            let y = y_of(hold);
+            painter.line_segment([Pos2::new(bar.left(), y), Pos2::new(bar.right(), y)], Stroke::new(2.0, TEXT));
+        }
+    }
+    // The clip light: lit near 0 dBFS, and for a moment after.
+    let peak = meters.input[..channels].iter().copied().fold(FLOOR_DB, f32::max);
+    let clip = Pos2::new(bars.center().x, bars.top() - 8.0);
+    let lit = meters.clip_for > 0.0;
+    painter.circle_filled(clip, 4.5, if lit { HOT } else { Color32::from_gray(60) });
+    painter.circle_stroke(clip, 4.5, Stroke::new(1.0, Color32::from_gray(if lit { 240 } else { 110 })));
+    let _ = ui.interact(Rect::from_center_size(clip, Vec2::splat(12.0)), ui.scope_id().with("clip-light"), Sense::hover()).on_hover_text(
+        "Clip light: lights when the input nears 0 dBFS, the level where the signal distorts. Lower the input LEVEL if it lights",
+    );
+    let text = if peak <= METER_MIN { "-∞ dB".to_owned() } else { format!("{peak:.1} dB") };
+    painter.text(
+        Pos2::new(bars.center().x, bars.bottom() + 8.0),
+        Align2::CENTER_TOP,
+        text,
+        FontId::proportional(10.0),
+        if peak > CLIP_DB { HOT } else { TEXT },
+    );
+
+    // Input LEVEL, beside the meter.
+    let knob_area = Rect::from_min_max(Pos2::new(rect.left() + 48.0, top), Pos2::new(rect.right(), top + 62.0));
+    knob(
+        ui,
+        setter,
+        &p.input,
+        "LEVEL",
+        "Level into the first pedal. Raise it for a quiet passive bass, lower it for a hot active one. Nominal: a bass DI that peaks near -12 dBFS",
+        Color32::from_gray(215),
+        p.input.preview_normalized(0.0),
+        28.0,
+        knob_area,
+    );
+
+    // The jack the cable plugs into.
+    let jack = Pos2::new(rect.right(), jack_y);
+    let painter = ui.painter();
+    painter.circle_filled(jack, 9.0, Color32::from_gray(150));
+    painter.circle_filled(jack, 6.0, Color32::from_gray(30));
 }
 
 /// The tuner's colour bands (ADR 0049): green within half a cent, amber within 5 cents, red past.
