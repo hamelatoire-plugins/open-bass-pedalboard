@@ -197,7 +197,6 @@ mod tests {
             Pedal::Cab => "cab_on",
             Pedal::Di => "di_on",
             Pedal::Crush => "crush_on",
-            Pedal::Di => "di_on",
             Pedal::Overdrive => "bod_on",
             Pedal::Pitch => "pitch_on",
             Pedal::Multiband => "multiband_on",
