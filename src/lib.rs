@@ -52,6 +52,9 @@ mod host_tests;
 // Other-platforms measurements (ADR 0071): test-only, nothing here ships.
 #[cfg(test)]
 mod platforms_research;
+// Flip-top amp prototype (ADR 0077): test-only, nothing here ships.
+#[cfg(test)]
+mod fliptop_research;
 // Test-only tone preamp prototype (ADR 0076): nothing here ships.
 #[cfg(test)]
 mod tone_preamp_research;
