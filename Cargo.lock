@@ -1681,7 +1681,7 @@ dependencies = [
 [[package]]
 name = "nice-log"
 version = "0.3.1"
-source = "git+https://codeberg.org/RustAudio/nice-plug.git?rev=93940e8d43c13c909510db089235f3045b02b6a4#93940e8d43c13c909510db089235f3045b02b6a4"
+source = "git+https://github.com/hamelatoire-plugins/nice-plug.git?rev=364434208a5ba055a9a807b384716a7553f59de3#364434208a5ba055a9a807b384716a7553f59de3"
 dependencies = [
  "tracing-appender",
  "windows",
@@ -1690,7 +1690,7 @@ dependencies = [
 [[package]]
 name = "nice-plug"
 version = "0.4.2"
-source = "git+https://codeberg.org/RustAudio/nice-plug.git?rev=93940e8d43c13c909510db089235f3045b02b6a4#93940e8d43c13c909510db089235f3045b02b6a4"
+source = "git+https://github.com/hamelatoire-plugins/nice-plug.git?rev=364434208a5ba055a9a807b384716a7553f59de3#364434208a5ba055a9a807b384716a7553f59de3"
 dependencies = [
  "anyhow",
  "anymap3",
@@ -1730,7 +1730,7 @@ dependencies = [
 [[package]]
 name = "nice-plug-core"
 version = "0.4.2"
-source = "git+https://codeberg.org/RustAudio/nice-plug.git?rev=93940e8d43c13c909510db089235f3045b02b6a4#93940e8d43c13c909510db089235f3045b02b6a4"
+source = "git+https://github.com/hamelatoire-plugins/nice-plug.git?rev=364434208a5ba055a9a807b384716a7553f59de3#364434208a5ba055a9a807b384716a7553f59de3"
 dependencies = [
  "atomic_float",
  "atomic_refcell",
@@ -1751,7 +1751,7 @@ dependencies = [
 [[package]]
 name = "nice-plug-derive"
 version = "0.1.2"
-source = "git+https://codeberg.org/RustAudio/nice-plug.git?rev=93940e8d43c13c909510db089235f3045b02b6a4#93940e8d43c13c909510db089235f3045b02b6a4"
+source = "git+https://github.com/hamelatoire-plugins/nice-plug.git?rev=364434208a5ba055a9a807b384716a7553f59de3#364434208a5ba055a9a807b384716a7553f59de3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1761,7 +1761,7 @@ dependencies = [
 [[package]]
 name = "nice-plug-egui"
 version = "0.6.0"
-source = "git+https://codeberg.org/RustAudio/nice-plug.git?rev=93940e8d43c13c909510db089235f3045b02b6a4#93940e8d43c13c909510db089235f3045b02b6a4"
+source = "git+https://github.com/hamelatoire-plugins/nice-plug.git?rev=364434208a5ba055a9a807b384716a7553f59de3#364434208a5ba055a9a807b384716a7553f59de3"
 dependencies = [
  "crossbeam",
  "egui",
@@ -1775,7 +1775,7 @@ dependencies = [
 [[package]]
 name = "nice-plug-xtask"
 version = "0.1.1"
-source = "git+https://codeberg.org/RustAudio/nice-plug.git?rev=93940e8d43c13c909510db089235f3045b02b6a4#93940e8d43c13c909510db089235f3045b02b6a4"
+source = "git+https://github.com/hamelatoire-plugins/nice-plug.git?rev=364434208a5ba055a9a807b384716a7553f59de3#364434208a5ba055a9a807b384716a7553f59de3"
 dependencies = [
  "anyhow",
  "cargo_metadata",

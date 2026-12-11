@@ -5,4 +5,4 @@ edition = "2021"
 publish = false
 
 [dependencies]
-nice-plug-xtask = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "93940e8d43c13c909510db089235f3045b02b6a4" }
+nice-plug-xtask = { git = "https://github.com/hamelatoire-plugins/nice-plug.git", rev = "364434208a5ba055a9a807b384716a7553f59de3" }

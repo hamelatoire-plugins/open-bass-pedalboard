@@ -18,8 +18,11 @@ name = "bass-pedalboard-standalone"
 path = "src/main.rs"
 
 [dependencies]
-nice-plug = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "93940e8d43c13c909510db089235f3045b02b6a4", features = ["assert_process_allocs", "standalone", "unsafe_standalone_dpi_fix"] }
-nice-plug-egui = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "93940e8d43c13c909510db089235f3045b02b6a4" }
+# nice-plug from the Hamelatoire fork: upstream at codeberg.org/RustAudio/nice-plug 93940e8, plus a
+# fix so a CLAP latency change is only reported from activate, as CLAP 1.2 requires. Go back to
+# upstream once it has the fix.
+nice-plug = { git = "https://github.com/hamelatoire-plugins/nice-plug.git", rev = "364434208a5ba055a9a807b384716a7553f59de3", features = ["assert_process_allocs", "standalone", "unsafe_standalone_dpi_fix"] }
+nice-plug-egui = { git = "https://github.com/hamelatoire-plugins/nice-plug.git", rev = "364434208a5ba055a9a807b384716a7553f59de3" }
 # nice-plug-egui no longer re-exports egui; keep this on the version it uses.
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 # The tuner pedal's pitch detection (src/pitch.rs, from Open Guitar Tuner). MIT or Apache-2.0.
