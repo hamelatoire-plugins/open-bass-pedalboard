@@ -33,6 +33,7 @@ jobs:
       release: ${{ steps.next.outputs.release }}
       build: ${{ steps.changes.outputs.build }}
       macos_runner: ${{ steps.mac.outputs.runner }}
+      macos: ${{ steps.mac.outputs.macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -113,8 +114,17 @@ jobs:
           else
             echo "::warning::Couldn't list the org's runners, so macOS builds on GitHub's macos-latest"
           fi
+          # A pull request doesn't queue for GitHub's macOS runner (10x minutes on a private
+          # repository): it skips the macOS build when the self-hosted Mac is offline. Pushes to
+          # main and tags still build there, since releases need the macOS package.
+          macos=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$runner" == '"macos-latest"' ]]; then
+            macos=false
+            echo "::notice::The self-hosted Mac is offline, so this pull request skips the macOS build"
+          fi
           echo "runner=$runner" >> "$GITHUB_OUTPUT"
-          echo "macOS runner: $runner"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "macOS runner: $runner (build: $macos)"
 
   build:
     needs: version
@@ -134,10 +144,10 @@ jobs:
     runs-on: ${{ matrix.name == 'macos-universal' && fromJSON(needs.version.outputs.macos_runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
 
       - name: Install Linux dependencies
-        if: needs.version.outputs.build == 'true' && runner.os == 'Linux'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libgl-dev libjack-dev libx11-xcb-dev libxcb1-dev \
@@ -145,29 +155,29 @@ jobs:
             libxcb-shape0-dev libxcb-xfixes0-dev
 
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
         with:
           targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
         with:
           key: ${{ matrix.name }}
 
       - name: Set the version
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: python3 .github/set_version.py "$VERSION" || python .github/set_version.py "$VERSION"
 
       - name: Test
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
         run: |
           cargo test --lib
           cargo test --example listen
 
       - name: Bundle VST3 and CLAP
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
         run: |
           if [[ "${{ runner.os }}" == 'macOS' ]]; then
             export MACOSX_DEPLOYMENT_TARGET=10.13
@@ -179,12 +189,12 @@ jobs:
       # Logic and GarageBand only load Audio Units, so macOS also gets the CLAP wrapped as an AU.
       # macOS 11 at least: current Xcode's libc++ refuses to build clap-wrapper for 10.13.
       - name: Build the Audio Unit
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         run: MACOSX_DEPLOYMENT_TARGET=11.0 ./au/build.sh
 
       # auval is Apple's own check, the one Logic runs before it lists an Audio Unit.
       - name: Validate the Audio Unit
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         run: |
           mkdir -p ~/Library/Audio/Plug-Ins/Components
           cp -R target/bundled/*.component ~/Library/Audio/Plug-Ins/Components/
@@ -194,12 +204,12 @@ jobs:
       # The AUv3 (ADR 0073): the same CLAP as an app extension inside a host app. It needs
       # Xcode, which the macOS runner has.
       - name: Build the AUv3
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         run: ./au/build-auv3.sh
 
       # macOS registers an AUv3 from its host app, so register the app's extension before auval.
       - name: Validate the AUv3
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         run: |
           app=$(ls -d target/bundled/*" AUv3.app")
           cp -R "$app" /Applications/
@@ -216,7 +226,7 @@ jobs:
           exit 1
 
       - uses: actions/upload-artifact@v7
-        if: needs.version.outputs.build == 'true'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
         with:
           name: open-bass-pedalboard-plugins-${{ matrix.name }}
           path: target/bundled/
@@ -224,7 +234,7 @@ jobs:
 
       # The macOS installer (ADR 0012): one package with a choice for each format.
       - name: Build the macOS installer
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: ./installer/macos/build.sh --version "$VERSION"
@@ -234,7 +244,7 @@ jobs:
       # check that the format choices work, then whole, and checks every bundle is in its folder.
       # The self-hosted Mac asks for a password, and installing there would change that Mac.
       - name: Check the macOS installer
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         run: |
           pkg=$(ls target/installer/*-macos.pkg)
           installer -pkginfo -pkg "$pkg"
@@ -281,21 +291,21 @@ jobs:
             { echo "::error::Not every package left a receipt"; exit 1; }
 
       - uses: actions/upload-artifact@v7
-        if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'macOS'
         with:
           name: open-bass-pedalboard-installer-macos
           path: target/installer/*-macos.pkg
           if-no-files-found: error
 
       - name: Build the Windows installer
-        if: needs.version.outputs.build == 'true' && runner.os == 'Windows'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
           ./installer/windows/build.ps1
 
       - uses: actions/upload-artifact@v7
-        if: needs.version.outputs.build == 'true' && runner.os == 'Windows'
+        if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true')) && runner.os == 'Windows'
         with:
           name: open-bass-pedalboard-installer-windows
           path: target/installer/*.exe
@@ -321,11 +331,13 @@ jobs:
       PLUGINVAL: v1.0.4
     steps:
       - uses: actions/download-artifact@v8
+        if: github.event_name != 'pull_request' || runner.os == 'Linux'
         with:
           name: open-bass-pedalboard-plugins-${{ matrix.name }}
           path: target/bundled
 
       - name: Download clap-validator
+        if: github.event_name != 'pull_request' || runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/tools"
@@ -338,6 +350,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: Validate the CLAP bundle
+        if: github.event_name != 'pull_request' || runner.os == 'Linux'
         shell: bash
         run: |
           validator=$(find "$RUNNER_TEMP/tools/clap-validator" -type f -name 'clap-validator*' ! -name '*.zip' ! -name '*.tar.gz' | head -n 1)
@@ -345,7 +358,7 @@ jobs:
           "$validator" validate target/bundled/OpenBassPedalboard.clap
 
       - name: Download pluginval
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
         shell: bash
         run: |
           gh release download "$PLUGINVAL" --repo Tracktion/pluginval --pattern pluginval_Windows.zip --dir "$RUNNER_TEMP/tools" --clobber
@@ -354,7 +367,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: Validate the VST3 bundle with pluginval
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
         shell: bash
         run: |
           pluginval=$(find "$RUNNER_TEMP/tools/pluginval" -iname 'pluginval.exe' | head -n 1)
@@ -365,7 +378,7 @@ jobs:
   # removes it and checks they are gone.
   packages-deb:
     name: Linux package (.deb)
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-22.04
     steps:
@@ -395,7 +408,7 @@ jobs:
 
   packages-rpm:
     name: Linux package (.rpm)
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-22.04
     container: fedora:latest
@@ -428,7 +441,7 @@ jobs:
 
   packages-arch:
     name: Linux package (Arch)
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-22.04
     container: archlinux:latest
@@ -468,7 +481,7 @@ jobs:
   # of their own, so the ruleset's required checks are unchanged.
   packages-deb-arm64:
     name: Linux package (.deb, ARM64)
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-22.04-arm
     steps:
@@ -498,7 +511,7 @@ jobs:
 
   packages-rpm-arm64:
     name: Linux package (.rpm, ARM64)
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-22.04-arm
     container: fedora:latest
@@ -531,7 +544,7 @@ jobs:
 
   packages-arch-arm64:
     name: Linux package (Arch, ARM64)
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && github.event_name != 'pull_request'
     needs: [version, build]
     runs-on: ubuntu-22.04
     container: archlinux:latest
