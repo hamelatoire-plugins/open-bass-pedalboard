@@ -34,6 +34,7 @@ jobs:
       build: ${{ steps.changes.outputs.build }}
       macos_runner: ${{ steps.mac.outputs.runner }}
       macos: ${{ steps.mac.outputs.macos }}
+      linux_runner: ${{ steps.linux.outputs.runner }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -126,6 +127,29 @@ jobs:
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
           echo "macOS runner: $runner (build: $macos)"
 
+      # Where the Linux build runs: the org's linux-orbstack runner (an amd64 VM on the Mac) on
+      # pushes to main and tags, when GitHub lists it online. Otherwise, and always on pull
+      # requests, GitHub's ubuntu-22.04. Pull requests stay off the VM: a fork's code would run on it.
+      - id: linux
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: |
+          runner='"ubuntu-22.04"'
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$GH_TOKEN" ]]; then
+            if online=$(gh api --paginate "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners" \
+                --jq '.runners[] | select(.status == "online") | select(any(.labels[]; .name == "linux-orbstack")) | .name'); then
+              if [[ -n "$online" ]]; then
+                runner='["self-hosted","linux-orbstack"]'
+              else
+                echo "::notice::The linux-orbstack runner is offline, so Linux builds on GitHub's ubuntu-22.04"
+              fi
+            else
+              echo "::warning::Couldn't list the org's runners, so Linux builds on GitHub's ubuntu-22.04"
+            fi
+          fi
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "Linux runner: $runner"
+
   build:
     needs: version
     strategy:
@@ -141,7 +165,7 @@ jobs:
           # or on GitHub's macos-latest when that Mac is offline (the Version job decides).
           - { name: macos-universal, os: [self-hosted, macos-native] }
     name: Build ${{ matrix.name }}
-    runs-on: ${{ matrix.name == 'macos-universal' && fromJSON(needs.version.outputs.macos_runner) || matrix.os }}
+    runs-on: ${{ matrix.name == 'macos-universal' && fromJSON(needs.version.outputs.macos_runner) || matrix.name == 'linux' && fromJSON(needs.version.outputs.linux_runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v7
         if: needs.version.outputs.build == 'true' && (github.event_name != 'pull_request' || runner.os == 'Linux' || (runner.os == 'macOS' && needs.version.outputs.macos == 'true'))
