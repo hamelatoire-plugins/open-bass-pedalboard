@@ -1,4 +1,4 @@
-# Dependabot keeps the crates.io dependencies and the GitHub Actions versions current, weekly.
+# Dependabot keeps the crates.io dependencies and the GitHub Actions versions current, monthly.
 # nice-plug is a git dependency pinned to a commit, which Dependabot doesn't move: the Update
 # nice-plug workflow does that.
 version: 2
@@ -9,7 +9,7 @@ updates:
     # publishes a patch release when the pull request merges.
     labels: [dependencies, rust, 'release:patch']
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 5
     # egui must stay on the version nice-plug-egui uses (see Cargo.toml), so it only moves
     # together with nice-plug, never on its own.
@@ -25,7 +25,7 @@ updates:
     # publishes a patch release when the pull request merges.
     labels: [dependencies, github_actions, 'release:patch']
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       actions:
         patterns: ['*']
