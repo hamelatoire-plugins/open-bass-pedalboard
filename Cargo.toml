@@ -40,7 +40,7 @@ ureq = "3"
 nice-assert-no-alloc = "1.0"
 # The listening render (examples/listen.rs, ADR 0067) checks each DI file's SHA-256 against the
 # manifest. MIT or Apache-2.0.
-sha2 = "0.10"
+sha2 = "0.11"
 
 [profile.release]
 lto = "thin"
