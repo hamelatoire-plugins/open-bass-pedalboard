@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Bass Pedalboard: a free bass pedalboard plugin</title>
+  <meta name="description" content="A free, open-source bass pedalboard plugin: a built-in tuner and nineteen bass-voiced effects, from compressor, NAM amp captures and a built-in bass cabinet to synth, fuzz and reverb, any seven on a board you can reorder, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
+  <meta property="og:title" content="Open Bass Pedalboard">
+  <meta property="og:description" content="A free, open-source bass pedalboard plugin: a built-in tuner and nineteen bass-voiced effects, from compressor, NAM amp captures and a built-in bass cabinet to synth, fuzz and reverb, any seven on a board you can reorder, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
+  <meta property="og:image" content="screenshots/builtin-tuner.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="wrap top">
+    <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>Open Bass Pedalboard</a>
+    <nav>
+      <a class="hub" href="https://hamelatoire-plugins.github.io/">&larr; All plugins</a>
+      <a href="#features">Features</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/hamelatoire-plugins/open-bass-pedalboard">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="wrap hero">
+      <div>
+        <h1>Open Bass Pedalboard</h1>
+        <p class="lede">A free bass pedalboard for your DAW: a tuner first in line, then nineteen effects, any seven on the board, each with a footswitch and a live screen, all built to keep your low end solid.</p>
+        <ul class="tags">
+          <li>VST3</li>
+          <li>CLAP</li>
+          <li>Audio Unit</li>
+          <li>Windows</li>
+          <li>macOS</li>
+          <li>Linux</li>
+          <li>Free and open source (GPL)</li>
+        </ul>
+        <div class="actions">
+          <a class="button primary" href="#download">Download</a>
+          <a class="button" href="https://github.com/hamelatoire-plugins/open-bass-pedalboard">Source on GitHub</a>
+        </div>
+      </div>
+      <figure class="shot">
+        <img src="screenshots/builtin-tuner.png" width="1674" height="1033"
+             alt="The board with the tuner in the Input column, a compressor, octaver and amp drive on, an empty slot 4, and chorus, delay and graphic EQ on the second row, with a cable running from the input to the output in signal order">
+        <figcaption>The built-in tuner, then compressor, octaver, amp drive, chorus, delay and graphic EQ</figcaption>
+      </figure>
+    </div>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>What it does</h2>
+        <p class="sub">A board that leaves the low end alone.</p>
+        <div class="grid">
+          <div class="card">
+            <h3>Nineteen effects, seven slots</h3>
+            <p>Compressor, noise gate, octaver, amp drive, fuzz, bitcrusher, envelope filter, synth, wah, freeze, chorus, phaser, flanger, tremolo, delay, reverb, graphic EQ, a NAM amp and a cabinet: pick any seven, all voiced for bass. Drag them into any order, like moving stompboxes on a real board, and drag the borders between them to make room for the ones you tweak most.</p>
+          </div>
+          <div class="card">
+            <h3>NAM amp and a built-in cabinet</h3>
+            <p>Load a Neural Amp Modeler capture of a bass amp, with a crossover that keeps the lows below it clean like a DI beside the amp, and a readout of the capture&rsquo;s input level. The Cab pedal is a bass cabinet with no file needed (8x10, 4x10, 1x15 or 2x12, ported or sealed, four mic positions), or plays your own impulse response.</p>
+          </div>
+          <div class="card">
+            <h3>Two paths</h3>
+            <p>A Split pedal sends the bass down two paths, as a crossover (clean lows on one, effects on the highs) or whole to both, and a Merge pedal joins them with a level, pan and phase flip for each.</p>
+          </div>
+          <div class="card">
+            <h3>Presets and auto gain</h3>
+            <p>Save the whole board as a preset, effects, order and widths included. Auto gain keeps the board as loud as your bass going in, so switching a pedal on changes the tone, not the volume, and it catches up quickly when you switch one off.</p>
+          </div>
+          <div class="card">
+            <h3>Octaver</h3>
+            <p>One octave up and one or two down beside your original note, each with its own level. The octaves down track the lowest note of a chord and stop when the note does.</p>
+          </div>
+          <div class="card">
+            <h3>Drive, fuzz and bitcrusher</h3>
+            <p>An amp-style drive with a Tight control and a bass, mid and treble tone stack, a fuzz whose bias sags so a fading note sputters, and a bitcrusher. All three keep clean lows under the grit.</p>
+          </div>
+          <div class="card">
+            <h3>Envelope filter</h3>
+            <p>A band-pass that opens or closes with how hard you play, with a clean low under it so the note keeps its body, and Dry, FX, Decay, Q and Sens.</p>
+          </div>
+          <div class="card">
+            <h3>Modulation that keeps the lows</h3>
+            <p>A bucket-brigade chorus with a steep low filter, a JFET phaser above 120&nbsp;Hz, a flanger and a dense reverb with the lows kept out, and a tremolo that keeps the bass steady while the top pulses, synced to your tempo if you like. The delay has a low cut in its repeats, a BBD mode, ducking and tempo sync.</p>
+          </div>
+          <div class="card">
+            <h3>Tuner and synth</h3>
+            <p>A tuner built in before every pedal that reads down to a five-string&rsquo;s low B, to 0.1 cent, true on stiff strings, with an A4 reference from 430 to 450&nbsp;Hz. And a synth that tracks your note without jumping octaves, with eleven voices from Saw and Square to Wobble, Glide and Ghost.</p>
+          </div>
+          <div class="card">
+            <h3>Gate, wah and freeze</h3>
+            <p>A noise gate with hold, range and a mains-hum filter, a wah with a bass range that keeps the low E, and a freeze that loops the note you just played without a ripple, with an octave layer.</p>
+          </div>
+          <div class="card">
+            <h3>Footswitches that don&rsquo;t click</h3>
+            <p>Each pedal fades in and out in 10&nbsp;ms. With everything off, the sound passes through unchanged.</p>
+          </div>
+          <div class="card">
+            <h3>Compressor and graphic EQ</h3>
+            <p>A compressor with an RMS detector, a two-stage release and a Blend for parallel compression, and a seven-band graphic EQ at bass centres from 40&nbsp;Hz to 10&nbsp;kHz.</p>
+          </div>
+          <div class="card">
+            <h3>See what it does</h3>
+            <p>Every pedal has a screen: the compressor&rsquo;s curve and gain reduction, the clipping curve, the filter&rsquo;s live sweep, the echoes, the EQ curve, and input and output meters.</p>
+          </div>
+          <div class="card">
+            <h3>No latency</h3>
+            <p>Nothing in the chain delays the sound, so it&rsquo;s fine for playing live. The one exception: a NAM capture trained at another sample rate is resampled, which adds a few samples, and the plugin tells your DAW.</p>
+          </div>
+          <div class="card">
+            <h3>Free, for good</h3>
+            <p>Licensed GPL-3.0-or-later. Read it, build it, change it.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="formats">
+      <div class="wrap">
+        <h2>Formats</h2>
+        <p class="sub">All three formats run the same pedalboard.</p>
+        <div class="grid">
+          <div class="card">
+            <h3>VST3</h3>
+            <p>For most DAWs: Ableton Live, Cubase, Studio One, Reaper, FL Studio, Bitwig and more.</p>
+          </div>
+          <div class="card">
+            <h3>CLAP</h3>
+            <p>For DAWs with CLAP support, such as Bitwig, Reaper and Studio One.</p>
+          </div>
+          <div class="card">
+            <h3>Audio Unit</h3>
+            <p>For Logic Pro and GarageBand on macOS, which only load Audio Units.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="wrap">
+        <h2>Download</h2>
+        <p class="sub">Every download comes from the
+          <a href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">latest release on GitHub</a>.</p>
+
+        <!--
+          Each link with data-asset points at releases/latest/download/<asset>, so it works with
+          no script. download.js checks the latest release: if there isn't one, the links fall
+          back to the releases page; if there is, links to files it doesn't have are hidden, and
+          links with data-asset-pattern (file names that carry the version) are filled in.
+          A link with data-fallback stays, pointing at the latest release page, when the file
+          isn't found.
+        -->
+        <div class="grid">
+          <div class="card platform">
+            <h3>Windows <small>64-bit</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset-pattern="-windows-setup\.exe$" data-fallback
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Installer</strong><span>Installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset="open-bass-pedalboard-plugins-windows.zip"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest/download/open-bass-pedalboard-plugins-windows.zip">
+                  <strong>VST3 and CLAP</strong><span>open-bass-pedalboard-plugins-windows.zip</span></a>
+              </li>
+            </ul>
+          </div>
+          <div class="card platform">
+            <h3>macOS <small>Apple Silicon and Intel</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset-pattern="-macos\.pkg$"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Installer</strong><span>Installs the VST3, CLAP and Audio Unit plugins</span></a>
+              </li>
+              <li>
+                <a data-asset="open-bass-pedalboard-plugins-macos-universal.zip"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest/download/open-bass-pedalboard-plugins-macos-universal.zip">
+                  <strong>VST3, CLAP and Audio Unit</strong><span>open-bass-pedalboard-plugins-macos-universal.zip</span></a>
+              </li>
+            </ul>
+          </div>
+          <div class="card platform">
+            <h3>Linux <small>x86-64</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset-pattern="-linux-amd64\.deb$" data-fallback
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Debian and Ubuntu</strong><span>A .deb package: installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset-pattern="-linux-x86_64\.rpm$" data-fallback
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Fedora</strong><span>An .rpm package: installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset-pattern="-linux-x86_64\.pkg\.tar\.zst$" data-fallback
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Arch</strong><span>A pacman package: installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset="open-bass-pedalboard-plugins-linux.zip"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest/download/open-bass-pedalboard-plugins-linux.zip">
+                  <strong>VST3 and CLAP</strong><span>open-bass-pedalboard-plugins-linux.zip</span></a>
+              </li>
+            </ul>
+          </div>
+          <!-- ARM64 Linux (Raspberry Pi, Asahi Linux, ARM laptops): download.js shows this card
+               once the latest release has one of its files. -->
+          <div class="card platform" id="linux-arm64" hidden>
+            <h3>Linux <small>ARM64</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset-pattern="-linux-arm64\.deb$"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Debian and Ubuntu</strong><span>A .deb package: installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset-pattern="-linux-aarch64\.rpm$"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Fedora</strong><span>An .rpm package: installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset-pattern="-linux-aarch64\.pkg\.tar\.zst$"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest">
+                  <strong>Arch</strong><span>A pacman package: installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset="open-bass-pedalboard-plugins-linux-arm64.zip"
+                   href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases/latest/download/open-bass-pedalboard-plugins-linux-arm64.zip">
+                  <strong>VST3 and CLAP</strong><span>open-bass-pedalboard-plugins-linux-arm64.zip</span></a>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <p class="release-note" id="release-note">Can't find your file? See
+          <a href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/releases">all releases</a>.</p>
+
+        <div class="install">
+          <h3>Installing the plugins</h3>
+          <p>On Windows and macOS, the installers put the plugins in the right folders for you, and on
+            Linux the packages do. Otherwise,
+            unzip and copy the <code>.vst3</code> and <code>.clap</code> bundles into your plugin
+            folders, then rescan plugins in your DAW. On macOS, the Audio Unit
+            (<code>.component</code>) goes in <code>~/Library/Audio/Plug-Ins/Components</code>.</p>
+          <table>
+            <thead>
+              <tr><th>System</th><th>VST3</th><th>CLAP</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Windows</td><td><code>C:\Program Files\Common Files\VST3</code></td><td><code>C:\Program Files\Common Files\CLAP</code></td></tr>
+              <tr><td>macOS</td><td><code>~/Library/Audio/Plug-Ins/VST3</code></td><td><code>~/Library/Audio/Plug-Ins/CLAP</code></td></tr>
+              <tr><td>Linux</td><td><code>~/.vst3</code></td><td><code>~/.clap</code></td></tr>
+            </tbody>
+          </table>
+          <p>On Linux, install the package for your distribution with
+            <code>sudo apt install ./&lt;file&gt;.deb</code>, <code>sudo dnf install ./&lt;file&gt;.rpm</code>
+            or <code>sudo pacman -U ./&lt;file&gt;.pkg.tar.zst</code>. It puts the plugins in
+            <code>/usr/lib/vst3</code> and <code>/usr/lib/clap</code>, where DAWs look by default, and
+            the same package manager removes them (<code>open-bass-pedalboard</code>). Without root, use
+            the zip and the folders above instead.</p>
+          <p>The macOS zips aren't signed, so macOS blocks them at first. After copying them,
+            clear the quarantine flag with <code>xattr -dr com.apple.quarantine</code> on each
+            bundle.</p>
+          <p>The macOS installer isn't signed yet either. On macOS 15 and later, open it once,
+            then choose Open Anyway under System Settings → Privacy &amp; Security. On earlier
+            versions, Control-click it and choose Open.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      Open Bass Pedalboard is free software under the
+      <a href="https://github.com/hamelatoire-plugins/open-bass-pedalboard/blob/main/COPYING">GPL-3.0-or-later</a>.
+      Source, issues and build instructions are on
+      <a href="https://github.com/hamelatoire-plugins/open-bass-pedalboard">GitHub</a>.
+      It's one of the free <a href="https://hamelatoire-plugins.github.io/">Hamelatoire audio plugins</a>.
+      VST is a trademark of Steinberg Media Technologies GmbH.
+    </div>
+  </footer>
+
+  <script src="download.js" defer></script>
+</body>
+</html>
