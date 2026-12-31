@@ -14,6 +14,6 @@ permissions:
 jobs:
   assign-author:
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux-orbstack]
+    runs-on: ubuntu-22.04
     steps:
       - uses: toshimaru/auto-author-assign@v3.1.1

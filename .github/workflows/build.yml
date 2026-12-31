@@ -24,7 +24,7 @@ jobs:
   # the next patch version.
   version:
     name: Version
-    runs-on: [self-hosted, linux-orbstack]
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
       pull-requests: read
@@ -95,9 +95,8 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "Version: $version (released: $release)"
 
-      # Where each build runs. macOS on the org's Mac mini (macos-native) and Linux on the
-      # OrbStack VMs on it (linux-orbstack, amd64, and linux-orbstack-arm64), never on GitHub's
-      # macOS or Linux runners: a build waits in the queue while its machine is offline.
+      # Where each build runs. macOS on the org's Mac mini (macos-native): a build waits in the
+      # queue while it's offline. Linux on GitHub's runners, since the OrbStack VMs are gone.
       # Pull requests from forks stay off those machines: their Linux builds use GitHub's runners
       # and their macOS check passes on ubuntu-latest without building. (A fork can still edit
       # this file in its pull request, so the repository's setting that requires approval before
@@ -110,8 +109,8 @@ jobs:
           if [[ "$SAME_REPO" == true ]]; then
             mac='["self-hosted","macos-native"]'
             macos=true
-            linux='["self-hosted","linux-orbstack"]'
-            arm='["self-hosted","linux-orbstack-arm64"]'
+            linux='"ubuntu-22.04"'
+            arm='"ubuntu-22.04-arm"'
           else
             mac='"ubuntu-latest"'
             macos=false
@@ -609,7 +608,7 @@ jobs:
     name: Release
     if: needs.version.outputs.release == 'true'
     needs: [version, build, packages-deb, packages-rpm, packages-arch, packages-deb-arm64, packages-rpm-arm64, packages-arch-arm64]
-    runs-on: [self-hosted, linux-orbstack]
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
